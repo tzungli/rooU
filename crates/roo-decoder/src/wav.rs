@@ -121,11 +121,19 @@ pub fn read_wav_pcm(path: &str, start_sec: f64, max_duration_sec: f64) -> Result
 
 /// Stream decoded WAV PCM samples in bounded chunks so callers can analyze arbitrarily
 /// long audio files in O(1) memory and abort early if `on_chunk` returns `false`.
-pub fn stream_wav_pcm<F>(path: &str, mut on_chunk: F) -> Result<u32>
+pub fn stream_wav_pcm<F>(path: &str, on_chunk: F) -> Result<u32>
 where
     F: FnMut(u32, &[f64], &[f64]) -> bool,
 {
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
+    stream_wav_pcm_reader(file, on_chunk)
+}
+
+pub fn stream_wav_pcm_reader<R, F>(mut file: R, mut on_chunk: F) -> Result<u32>
+where
+    R: Read + Seek,
+    F: FnMut(u32, &[f64], &[f64]) -> bool,
+{
     let header = parse_wav(&mut file)?;
     if header.bits_per_sample == 0 || header.channels == 0 || header.sample_rate == 0 {
         anyhow::bail!("Invalid WAV header parameters");

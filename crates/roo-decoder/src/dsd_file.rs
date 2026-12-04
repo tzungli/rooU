@@ -181,11 +181,19 @@ pub fn decimate_dsf_to_pcm(path: &str, start_sec: f64, max_duration_sec: f64) ->
 }
 
 /// Stream decimated DSF PCM blocks sequentially with O(1) memory and cancellation support.
-pub fn stream_dsf_pcm<F>(path: &str, mut on_chunk: F) -> Result<u32>
+pub fn stream_dsf_pcm<F>(path: &str, on_chunk: F) -> Result<u32>
 where
     F: FnMut(u32, &[f64], &[f64]) -> bool,
 {
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
+    stream_dsf_pcm_reader(file, on_chunk)
+}
+
+pub fn stream_dsf_pcm_reader<R, F>(mut file: R, mut on_chunk: F) -> Result<u32>
+where
+    R: Read + Seek,
+    F: FnMut(u32, &[f64], &[f64]) -> bool,
+{
     let info = parse_dsf(&mut file)?;
 
     let block_size = info.block_size;

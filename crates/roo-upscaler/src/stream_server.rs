@@ -7,9 +7,9 @@ use std::time::Duration;
 use anyhow::Result;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{any, get, post};
 use axum::Router;
 use bytes::Bytes;
 use futures_util::stream;
@@ -17,6 +17,8 @@ use roo_dsp::build_dsf_header;
 use roo_dsp::live_bridge::build_streaming_wav24_header;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
+
+use crate::dlna_receiver::DlnaReceiverController;
 
 const HEAD_CACHE_CAP: usize = 256 * 1024;
 const STREAM_CHUNK_BYTES: usize = 32 * 1024;
@@ -216,9 +218,15 @@ impl LiveHttpStream {
     }
 }
 
+#[derive(Clone)]
+struct ServerState {
+    active_stream: Arc<Mutex<Option<Arc<LiveHttpStream>>>>,
+    dlna_rx: Arc<Mutex<Option<Arc<DlnaReceiverController>>>>,
+}
+
 pub struct StreamServer {
     port: u16,
-    active_stream: Arc<Mutex<Option<Arc<LiveHttpStream>>>>,
+    state: ServerState,
     seq: AtomicU64,
 }
 
@@ -229,10 +237,13 @@ impl StreamServer {
         std_listener.set_nonblocking(true)?;
         let port = std_listener.local_addr()?.port();
 
-        let active_stream = Arc::new(Mutex::new(None));
+        let state = ServerState {
+            active_stream: Arc::new(Mutex::new(None)),
+            dlna_rx: Arc::new(Mutex::new(None)),
+        };
         let server = Arc::new(Self {
             port,
-            active_stream: Arc::clone(&active_stream),
+            state: state.clone(),
             seq: AtomicU64::new(1),
         });
 
@@ -241,7 +252,11 @@ impl StreamServer {
                 "/stream/{token}/{filename}",
                 get(handle_stream_request).head(handle_stream_request),
             )
-            .with_state(Arc::clone(&active_stream));
+            .route("/dlna-rx/device.xml", get(handle_dlna_rx_device_xml))
+            .route("/dlna-rx/scpd/{name}", get(handle_dlna_rx_scpd))
+            .route("/dlna-rx/control/{svc}", post(handle_dlna_rx_control))
+            .route("/dlna-rx/event/{svc}", any(handle_dlna_rx_event))
+            .with_state(state);
 
         runtime.spawn(async move {
             let Ok(listener) = TcpListener::from_std(std_listener) else {
@@ -261,11 +276,15 @@ impl StreamServer {
         self.port
     }
 
+    pub fn set_dlna_receiver(&self, rx: Arc<DlnaReceiverController>) {
+        *self.state.dlna_rx.lock().unwrap() = Some(rx);
+    }
+
     pub fn create_stream(&self, kind: StreamKind, max_ring_bytes: usize) -> Arc<LiveHttpStream> {
         let id = self.seq.fetch_add(1, Ordering::Relaxed);
         let token = format!("s-{}", id);
         let stream = LiveHttpStream::new(token, kind, max_ring_bytes);
-        let mut guard = self.active_stream.lock().unwrap();
+        let mut guard = self.state.active_stream.lock().unwrap();
         if let Some(prev) = guard.take() {
             prev.close();
         }
@@ -274,7 +293,7 @@ impl StreamServer {
     }
 
     pub fn close_active(&self) {
-        if let Some(prev) = self.active_stream.lock().unwrap().take() {
+        if let Some(prev) = self.state.active_stream.lock().unwrap().take() {
             prev.close();
         }
     }
@@ -296,10 +315,10 @@ async fn handle_stream_request(
     method: Method,
     Path((token, _filename)): Path<(String, String)>,
     headers: HeaderMap,
-    State(active_stream): State<Arc<Mutex<Option<Arc<LiveHttpStream>>>>>,
+    State(state): State<ServerState>,
 ) -> Response {
     let stream_opt = {
-        let guard = active_stream.lock().unwrap();
+        let guard = state.active_stream.lock().unwrap();
         guard.as_ref().filter(|s| s.token == token).cloned()
     };
 
@@ -334,6 +353,77 @@ async fn handle_stream_request(
     });
 
     (StatusCode::OK, resp_headers, Body::from_stream(byte_stream)).into_response()
+}
+
+fn dispatch_dlna_rx(
+    state: &ServerState,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &str,
+) -> Response {
+    let rx_opt = state.dlna_rx.lock().unwrap().clone();
+    let Some(rx) = rx_opt else {
+        return (StatusCode::NOT_FOUND, "DLNA receiver unavailable").into_response();
+    };
+    let soap_action = headers.get("soapaction").and_then(|v| v.to_str().ok());
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let resp = rx.handle_http(method.as_str(), path, soap_action, host, body);
+
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
+    let mut out_headers = HeaderMap::new();
+    if let Ok(ct) = HeaderValue::from_str(resp.content_type) {
+        out_headers.insert(header::CONTENT_TYPE, ct);
+    }
+    for (k, v) in resp.headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) {
+            out_headers.insert(name, val);
+        }
+    }
+    (status, out_headers, resp.body).into_response()
+}
+
+async fn handle_dlna_rx_device_xml(
+    method: Method,
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+) -> Response {
+    dispatch_dlna_rx(&state, &method, "/dlna-rx/device.xml", &headers, "")
+}
+
+async fn handle_dlna_rx_scpd(
+    method: Method,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+) -> Response {
+    let path = format!("/dlna-rx/scpd/{}", name);
+    dispatch_dlna_rx(&state, &method, &path, &headers, "")
+}
+
+async fn handle_dlna_rx_control(
+    method: Method,
+    Path(svc): Path<String>,
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+    body: String,
+) -> Response {
+    let path = format!("/dlna-rx/control/{}", svc);
+    dispatch_dlna_rx(&state, &method, &path, &headers, &body)
+}
+
+async fn handle_dlna_rx_event(
+    method: Method,
+    Path(svc): Path<String>,
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+    body: String,
+) -> Response {
+    let path = format!("/dlna-rx/event/{}", svc);
+    dispatch_dlna_rx(&state, &method, &path, &headers, &body)
 }
 
 #[cfg(test)]
@@ -404,5 +494,55 @@ mod tests {
             assert_eq!(&bytes[0..4], b"DSD ");
             assert_eq!(&bytes[92..], dsf_block.as_slice());
         });
+    }
+
+    #[test]
+    fn test_http_server_routes_dlna_receiver_xml_and_soap() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = StreamServer::start(&rt, 0).unwrap();
+        let rx = DlnaReceiverController::new(server.port());
+        server.set_dlna_receiver(Arc::clone(&rx));
+        rx.start(&rt);
+
+        let base = format!("http://127.0.0.1:{}", server.port());
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let dev_xml = client
+                .get(format!("{}/dlna-rx/device.xml", base))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(dev_xml.contains("MediaRenderer:1"));
+            assert!(dev_xml.contains("rooUpscaler"));
+
+            let scpd = client
+                .get(format!("{}/dlna-rx/scpd/AVTransport.xml", base))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(scpd.contains("SetAVTransportURI"));
+
+            let soap_resp = client
+                .post(format!("{}/dlna-rx/control/connectionmanager", base))
+                .header(
+                    "SOAPAction",
+                    "\"urn:schemas-upnp-org:service:ConnectionManager:1#GetProtocolInfo\"",
+                )
+                .body("")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(soap_resp.status(), reqwest::StatusCode::OK);
+            let soap_text = soap_resp.text().await.unwrap();
+            assert!(soap_text.contains("audio/flac"));
+            assert!(soap_text.contains("audio/x-dsf"));
+        });
+        rx.stop(&rt);
     }
 }

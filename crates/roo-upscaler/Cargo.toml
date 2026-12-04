@@ -18,6 +18,13 @@ bytes = { workspace = true }
 futures-util = { workspace = true }
 roxmltree = { workspace = true }
 socket2 = { workspace = true }
+symphonia = { workspace = true }
+byteorder = { workspace = true }
+rsa = { workspace = true }
+sha1 = { workspace = true }
+aes = { workspace = true }
+cbc = { workspace = true }
+base64 = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

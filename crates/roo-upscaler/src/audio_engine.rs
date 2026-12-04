@@ -2,9 +2,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::mpsc as std_mpsc;
+use std::time::{Duration, Instant};
 
-use roo_decoder::{pack_dsd_pair_to_dop_frames, stream_pcm_chunks};
+use roo_decoder::{pack_dsd_pair_to_dop_frames, stream_pcm_chunks, stream_pcm_from_reader};
 use roo_dsp::live_bridge::{
     parse_query_rate, register_live_reader_factory, LiveAudioRingFeed,
 };
@@ -15,10 +16,14 @@ use roo_output::{
     list_render_devices, probe_exclusive_device, ExclusiveController, ExclusiveStartOptions,
     ProbeResult, RenderAudioDevice, SharedOutputController, SharedStartOptions,
 };
+use tokio::sync::mpsc;
 
+use crate::airplay_receiver::{AirPlayPcmQueue, AirPlayReceiverController, AirPlayRxCommand};
 use crate::dlna_client::{
     detect_lan_ipv4_for_target, discover_dlna_renderers, DlnaDevice, UpnpClient,
 };
+use crate::dlna_receiver::{DlnaReceiverController, DlnaRxCommand};
+use crate::http_source::open_http_audio_stream;
 use crate::stream_server::{LiveHttpStream, StreamKind, StreamServer};
 
 const LIVE_PATH_KEY: &str = "/upscaler/live.wav";
@@ -45,6 +50,103 @@ pub enum OutputTarget {
     WasapiExclusive { device_id: String },
     WasapiShared { device_id: String },
     Dlna(DlnaDevice),
+}
+
+#[derive(Debug, Clone)]
+pub enum AudioSource {
+    LocalFile {
+        path: PathBuf,
+    },
+    DlnaUrl {
+        session_id: u64,
+        uri: String,
+        title: String,
+        artist: String,
+        album: String,
+    },
+    AirPlayStream {
+        session_id: u64,
+        client_name: String,
+        codec: String,
+        title: String,
+        artist: String,
+        album: String,
+    },
+}
+
+impl AudioSource {
+    pub fn display_title(&self) -> String {
+        match self {
+            Self::LocalFile { path } => path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_string(),
+            Self::DlnaUrl {
+                title,
+                artist,
+                album,
+                ..
+            } => match (artist.is_empty(), album.is_empty()) {
+                (true, true) => title.clone(),
+                (false, true) => format!("{} — {}", title, artist),
+                (true, false) => format!("{} · {}", title, album),
+                (false, false) => format!("{} — {} ({})", title, artist, album),
+            },
+            Self::AirPlayStream {
+                client_name,
+                codec,
+                title,
+                artist,
+                album,
+                ..
+            } => {
+                if title.is_empty() {
+                    if client_name.is_empty() {
+                        format!("AirPlay ({})", codec)
+                    } else {
+                        format!("{} ({})", client_name, codec)
+                    }
+                } else {
+                    match (artist.is_empty(), album.is_empty()) {
+                        (true, true) => title.clone(),
+                        (false, true) => format!("{} — {}", title, artist),
+                        (true, false) => format!("{} · {}", title, album),
+                        (false, false) => format!("{} — {} ({})", title, artist, album),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Self::LocalFile { .. } => "本機檔案",
+            Self::DlnaUrl { .. } => "DLNA 接收",
+            Self::AirPlayStream { .. } => "AirPlay 接收",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RoutingConfig {
+    pub target_format: TargetFormat,
+    pub dsp_enabled: bool,
+    pub filter_id: String,
+    pub headroom_db: f64,
+    pub dsd_order: u8,
+    pub output_target: OutputTarget,
+}
+
+impl RoutingConfig {
+    pub fn dsp_config(&self) -> RealtimeDspConfig {
+        self.target_format.to_dsp_config(
+            self.dsp_enabled,
+            &self.filter_id,
+            self.headroom_db,
+            self.dsd_order,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,8 +258,9 @@ impl PlaybackStatus {
 #[derive(Debug, Clone)]
 pub struct EngineSnapshot {
     pub status: PlaybackStatus,
-    pub file_path: Option<PathBuf>,
+    pub source_kind: String,
     pub file_name: String,
+    pub has_source: bool,
     pub input_rate: u32,
     pub output_rate: u32,
     pub dsd_rate: u32,
@@ -168,14 +271,17 @@ pub struct EngineSnapshot {
     pub output_mode: OutputMode,
     pub dlna_target_name: String,
     pub stream_url: String,
+    pub dlna_rx_enabled: bool,
+    pub airplay_rx_enabled: bool,
 }
 
 impl Default for EngineSnapshot {
     fn default() -> Self {
         Self {
             status: PlaybackStatus::Idle,
-            file_path: None,
+            source_kind: String::new(),
             file_name: "尚未載入音檔".to_string(),
+            has_source: false,
             input_rate: 0,
             output_rate: 0,
             dsd_rate: 0,
@@ -186,19 +292,34 @@ impl Default for EngineSnapshot {
             output_mode: OutputMode::WasapiExclusive,
             dlna_target_name: String::new(),
             stream_url: String::new(),
+            dlna_rx_enabled: false,
+            airplay_rx_enabled: false,
         }
     }
+}
+
+#[derive(Default)]
+struct DlnaPendingTracks {
+    current: Option<AudioSource>,
+    queued_next: Option<AudioSource>,
 }
 
 pub struct AudioEngine {
     runtime: Arc<tokio::runtime::Runtime>,
     stream_server: Arc<StreamServer>,
+    dlna_rx: Arc<DlnaReceiverController>,
+    airplay_rx: Arc<AirPlayReceiverController>,
+    airplay_cmd_tx: std_mpsc::Sender<AirPlayRxCommand>,
+    airplay_flush_epoch: Arc<AtomicU64>,
     upnp: UpnpClient,
     exclusive: Arc<ExclusiveController>,
     shared: Arc<SharedOutputController>,
     feed: Arc<LiveAudioRingFeed>,
     active_dlna: Arc<Mutex<Option<DlnaDevice>>>,
     snapshot: Arc<Mutex<EngineSnapshot>>,
+    routing: Arc<Mutex<RoutingConfig>>,
+    active_source: Arc<Mutex<Option<AudioSource>>>,
+    dlna_pending: Arc<Mutex<DlnaPendingTracks>>,
     volume_bits: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -215,6 +336,14 @@ impl AudioEngine {
         );
         let stream_server =
             StreamServer::start(&runtime, 39840).expect("start HTTP stream server");
+        let dlna_rx = DlnaReceiverController::new(stream_server.port());
+        stream_server.set_dlna_receiver(Arc::clone(&dlna_rx));
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<DlnaRxCommand>();
+        dlna_rx.set_command_sender(cmd_tx);
+
+        let airplay_rx = Arc::new(AirPlayReceiverController::new());
+        let (airplay_cmd_tx, airplay_cmd_rx) = std_mpsc::channel::<AirPlayRxCommand>();
 
         let feed = LiveAudioRingFeed::new(44_100, 1024 * 1024);
         let feed_ref = Arc::clone(&feed);
@@ -226,23 +355,89 @@ impl AudioEngine {
             }),
         );
 
-        Arc::new(Self {
+        let default_routing = RoutingConfig {
+            target_format: TargetFormat::Pcm192k,
+            dsp_enabled: true,
+            filter_id: "precise-linear".to_string(),
+            headroom_db: -3.0,
+            dsd_order: 5,
+            output_target: OutputTarget::WasapiExclusive {
+                device_id: String::new(),
+            },
+        };
+
+        let engine = Arc::new(Self {
             runtime,
             stream_server,
+            dlna_rx,
+            airplay_rx,
+            airplay_cmd_tx,
+            airplay_flush_epoch: Arc::new(AtomicU64::new(0)),
             upnp: UpnpClient::new(),
             exclusive: Arc::new(ExclusiveController::new()),
             shared: Arc::new(SharedOutputController::new()),
             feed,
             active_dlna: Arc::new(Mutex::new(None)),
             snapshot: Arc::new(Mutex::new(EngineSnapshot::default())),
+            routing: Arc::new(Mutex::new(default_routing)),
+            active_source: Arc::new(Mutex::new(None)),
+            dlna_pending: Arc::new(Mutex::new(DlnaPendingTracks::default())),
             volume_bits: Arc::new(AtomicU64::new(1.0f64.to_bits())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
-        })
+        });
+
+        // Start DLNA & AirPlay receivers by default so LAN controllers discover rooUpscaler immediately.
+        engine.set_dlna_receiver_enabled(true);
+        engine.set_airplay_receiver_enabled(true);
+
+        let engine_cmd = Arc::clone(&engine);
+        thread::Builder::new()
+            .name("roo-dlna-rx-cmd".to_string())
+            .spawn(move || {
+                run_dlna_command_loop(engine_cmd, cmd_rx);
+            })
+            .expect("spawn dlna rx command loop");
+
+        let engine_airplay = Arc::clone(&engine);
+        thread::Builder::new()
+            .name("roo-airplay-rx-cmd".to_string())
+            .spawn(move || {
+                run_airplay_command_loop(engine_airplay, airplay_cmd_rx);
+            })
+            .expect("spawn airplay rx command loop");
+
+        engine
     }
 
     pub fn stream_port(&self) -> u16 {
         self.stream_server.port()
+    }
+
+    pub fn set_dlna_receiver_enabled(&self, enabled: bool) {
+        if enabled {
+            self.dlna_rx.start(&self.runtime);
+        } else {
+            self.dlna_rx.stop(&self.runtime);
+        }
+        self.snapshot.lock().unwrap().dlna_rx_enabled = enabled;
+    }
+
+    pub fn set_airplay_receiver_enabled(&self, enabled: bool) {
+        if enabled {
+            let ok = self
+                .airplay_rx
+                .start("rooUpscaler", self.airplay_cmd_tx.clone())
+                .is_ok();
+            self.snapshot.lock().unwrap().airplay_rx_enabled = ok;
+        } else {
+            self.airplay_rx.stop();
+            self.snapshot.lock().unwrap().airplay_rx_enabled = false;
+        }
+    }
+
+    pub fn update_routing(&self, routing: RoutingConfig) {
+        *self.routing.lock().unwrap() = routing;
     }
 
     pub fn list_filters() -> Vec<FilterDescriptor> {
@@ -299,7 +494,7 @@ impl AudioEngine {
         }
         let mut snap = self.snapshot.lock().unwrap();
         if !matches!(snap.status, PlaybackStatus::Error(_)) {
-            snap.status = if snap.file_path.is_some() {
+            snap.status = if snap.has_source {
                 PlaybackStatus::Stopped
             } else {
                 PlaybackStatus::Idle
@@ -308,6 +503,7 @@ impl AudioEngine {
         snap.position_sec = 0.0;
         snap.buffered_ms = 0;
         snap.stream_url.clear();
+        self.dlna_rx.update_playback_progress("STOPPED", 0.0, None);
     }
 
     pub fn toggle_pause(&self) {
@@ -368,31 +564,71 @@ impl AudioEngine {
         } else {
             PlaybackStatus::Playing
         };
+        let dlna_st = if is_paused { "PAUSED_PLAYBACK" } else { "PLAYING" };
+        self.dlna_rx
+            .update_playback_progress(dlna_st, snap.position_sec, None);
     }
 
-    pub fn play_file(
-        &self,
-        path: PathBuf,
-        target_format: TargetFormat,
-        dsp_cfg: RealtimeDspConfig,
-        target: OutputTarget,
-    ) {
+    fn set_paused_explicit(&self, want_paused: bool) {
+        let currently_paused =
+            matches!(self.snapshot.lock().unwrap().status, PlaybackStatus::Paused);
+        if currently_paused != want_paused {
+            self.toggle_pause();
+        }
+    }
+
+    pub fn play_file(&self, path: PathBuf, routing: RoutingConfig) {
+        let source = AudioSource::LocalFile { path };
+        self.play_source(source, 0.0, routing);
+    }
+
+    pub fn play_or_replay_active(&self, routing: RoutingConfig) {
+        self.update_routing(routing.clone());
+        let src_opt = self.active_source.lock().unwrap().clone();
+        if let Some(src) = src_opt {
+            if let AudioSource::AirPlayStream { session_id, .. } = &src {
+                if self.airplay_rx.status().session_id != *session_id {
+                    return;
+                }
+            }
+            self.play_source(src, 0.0, routing);
+        }
+    }
+
+    pub fn restart_if_active(&self, routing: RoutingConfig) {
+        self.update_routing(routing.clone());
+        let active = matches!(
+            self.snapshot.lock().unwrap().status,
+            PlaybackStatus::Playing | PlaybackStatus::Decoding | PlaybackStatus::Paused
+        );
+        if active {
+            self.play_or_replay_active(routing);
+        }
+    }
+
+    pub fn play_source(&self, source: AudioSource, start_sec: f64, routing: RoutingConfig) {
+        self.update_routing(routing.clone());
+        *self.active_source.lock().unwrap() = Some(source.clone());
         self.stop();
 
-        let (output_mode, dlna_name) = match &target {
+        let dsp_cfg = routing.dsp_config();
+        let (output_mode, dlna_name) = match &routing.output_target {
             OutputTarget::WasapiExclusive { .. } => (OutputMode::WasapiExclusive, String::new()),
             OutputTarget::WasapiShared { .. } => (OutputMode::WasapiShared, String::new()),
             OutputTarget::Dlna(dev) => (OutputMode::DlnaRenderer, dev.name.clone()),
         };
 
-        if output_mode != OutputMode::DlnaRenderer && dsp_cfg.enabled && target_format.is_native_dsd() {
+        let display_name = source.display_title();
+        let kind_label = source.kind_label().to_string();
+
+        if output_mode != OutputMode::DlnaRenderer
+            && dsp_cfg.enabled
+            && routing.target_format.is_native_dsd()
+        {
             let mut snap = self.snapshot.lock().unwrap();
-            snap.file_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-            snap.file_path = Some(path);
+            snap.source_kind = kind_label;
+            snap.file_name = display_name;
+            snap.has_source = true;
             snap.output_mode = output_mode;
             snap.dlna_target_name = dlna_name;
             snap.status = PlaybackStatus::Error(
@@ -404,12 +640,9 @@ impl AudioEngine {
 
         if output_mode == OutputMode::WasapiShared && !dsp_cfg.dsd_mode.trim().is_empty() {
             let mut snap = self.snapshot.lock().unwrap();
-            snap.file_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-            snap.file_path = Some(path);
+            snap.source_kind = kind_label;
+            snap.file_name = display_name;
+            snap.has_source = true;
             snap.output_mode = output_mode;
             snap.dlna_target_name = dlna_name;
             snap.status = PlaybackStatus::Error(
@@ -419,22 +652,17 @@ impl AudioEngine {
             return;
         }
 
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-
         {
             let mut snap = self.snapshot.lock().unwrap();
             snap.status = PlaybackStatus::Decoding;
-            snap.file_path = Some(path.clone());
-            snap.file_name = file_name.clone();
+            snap.source_kind = kind_label;
+            snap.file_name = display_name.clone();
+            snap.has_source = true;
             snap.input_rate = 0;
             snap.output_rate = 0;
             snap.dsd_rate = 0;
             snap.stream_rate = 0;
-            snap.position_sec = 0.0;
+            snap.position_sec = start_sec.max(0.0);
             snap.underruns = 0;
             snap.buffered_ms = 0;
             snap.output_mode = output_mode;
@@ -443,9 +671,14 @@ impl AudioEngine {
         }
 
         self.stop_flag.store(false, Ordering::SeqCst);
+        self.dlna_rx
+            .update_playback_progress("TRANSITIONING", start_sec.max(0.0), None);
 
         let runtime = Arc::clone(&self.runtime);
         let stream_server = Arc::clone(&self.stream_server);
+        let dlna_rx = Arc::clone(&self.dlna_rx);
+        let airplay_pcm_queue = self.airplay_rx.pcm_queue();
+        let airplay_flush_epoch = Arc::clone(&self.airplay_flush_epoch);
         let upnp = self.upnp.clone();
         let exclusive = Arc::clone(&self.exclusive);
         let shared = Arc::clone(&self.shared);
@@ -454,32 +687,252 @@ impl AudioEngine {
         let snapshot = Arc::clone(&self.snapshot);
         let volume_bits = Arc::clone(&self.volume_bits);
         let stop_flag = Arc::clone(&self.stop_flag);
+        let dlna_pending = Arc::clone(&self.dlna_pending);
+        let routing_arc = Arc::clone(&self.routing);
+        let active_source_arc = Arc::clone(&self.active_source);
 
         let handle = thread::Builder::new()
             .name("roo-upscaler-dsp".to_string())
             .spawn(move || {
                 roo_dsp::set_macos_dsp_thread_qos();
-                run_file_upscale_worker(
-                    path,
-                    file_name,
-                    target_format,
-                    dsp_cfg,
-                    target,
-                    runtime,
-                    stream_server,
-                    upnp,
-                    exclusive,
-                    shared,
-                    feed,
-                    active_dlna,
-                    snapshot,
-                    volume_bits,
-                    stop_flag,
-                );
+                let mut current_source = source;
+                let mut current_start = start_sec;
+                let mut current_routing = routing;
+
+                loop {
+                    let completed_naturally = run_upscale_worker(
+                        &current_source,
+                        current_start,
+                        &display_name_for(&current_source),
+                        current_routing.target_format,
+                        current_routing.dsp_config(),
+                        &current_routing.output_target,
+                        &runtime,
+                        &stream_server,
+                        &dlna_rx,
+                        &airplay_pcm_queue,
+                        &airplay_flush_epoch,
+                        &upnp,
+                        &exclusive,
+                        &shared,
+                        &feed,
+                        &active_dlna,
+                        &snapshot,
+                        &volume_bits,
+                        &stop_flag,
+                    );
+
+                    if !completed_naturally || stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+
+                    let next_src = dlna_pending.lock().unwrap().queued_next.take();
+                    let Some(next) = next_src else {
+                        break;
+                    };
+
+                    current_source = next.clone();
+                    current_start = 0.0;
+                    current_routing = routing_arc.lock().unwrap().clone();
+                    *active_source_arc.lock().unwrap() = Some(next.clone());
+                    {
+                        let mut snap = snapshot.lock().unwrap();
+                        snap.source_kind = current_source.kind_label().to_string();
+                        snap.file_name = current_source.display_title();
+                        snap.position_sec = 0.0;
+                    }
+                }
             })
             .expect("spawn audio engine worker");
 
         *self.worker.lock().unwrap() = Some(handle);
+    }
+}
+
+fn display_name_for(source: &AudioSource) -> String {
+    source.display_title()
+}
+
+fn run_dlna_command_loop(
+    engine: Arc<AudioEngine>,
+    mut cmd_rx: mpsc::UnboundedReceiver<DlnaRxCommand>,
+) {
+    while let Some(cmd) = cmd_rx.blocking_recv() {
+        match cmd {
+            DlnaRxCommand::LoadTrack {
+                session_id,
+                uri,
+                title,
+                artist,
+                album,
+            } => {
+                let src = AudioSource::DlnaUrl {
+                    session_id,
+                    uri,
+                    title,
+                    artist,
+                    album,
+                };
+                {
+                    let mut p = engine.dlna_pending.lock().unwrap();
+                    p.current = Some(src.clone());
+                    p.queued_next = None;
+                }
+                *engine.active_source.lock().unwrap() = Some(src.clone());
+                let mut snap = engine.snapshot.lock().unwrap();
+                snap.source_kind = src.kind_label().to_string();
+                snap.file_name = src.display_title();
+                snap.has_source = true;
+            }
+            DlnaRxCommand::QueueNext {
+                uri,
+                title,
+                artist,
+                album,
+            } => {
+                let sid = engine.dlna_rx.state_snapshot().session_id;
+                engine.dlna_pending.lock().unwrap().queued_next = Some(AudioSource::DlnaUrl {
+                    session_id: sid,
+                    uri,
+                    title,
+                    artist,
+                    album,
+                });
+            }
+            DlnaRxCommand::Play { session_id } => {
+                let is_paused_same = {
+                    let st = engine.snapshot.lock().unwrap();
+                    let active = engine.active_source.lock().unwrap().clone();
+                    matches!(st.status, PlaybackStatus::Paused)
+                        && matches!(active, Some(AudioSource::DlnaUrl { session_id: sid, .. }) if sid == session_id)
+                };
+                if is_paused_same {
+                    engine.set_paused_explicit(false);
+                } else {
+                    let pending = engine.dlna_pending.lock().unwrap().current.clone();
+                    if let Some(src) = pending {
+                        let routing = engine.routing.lock().unwrap().clone();
+                        engine.play_source(src, 0.0, routing);
+                    }
+                }
+            }
+            DlnaRxCommand::Pause => {
+                engine.set_paused_explicit(true);
+            }
+            DlnaRxCommand::Stop => {
+                engine.stop();
+            }
+            DlnaRxCommand::Seek { seconds } => {
+                let src = engine.active_source.lock().unwrap().clone();
+                if let Some(src @ AudioSource::DlnaUrl { .. }) = src {
+                    let routing = engine.routing.lock().unwrap().clone();
+                    engine.play_source(src, seconds, routing);
+                }
+            }
+            DlnaRxCommand::Volume(vol) => {
+                engine.set_volume_gain(vol as f64 / 100.0);
+            }
+            DlnaRxCommand::Mute(muted) => {
+                if muted {
+                    engine.set_volume_gain(0.0);
+                } else {
+                    let vol = engine.dlna_rx.state_snapshot().volume;
+                    engine.set_volume_gain(vol as f64 / 100.0);
+                }
+            }
+        }
+    }
+}
+
+fn run_airplay_command_loop(
+    engine: Arc<AudioEngine>,
+    cmd_rx: std_mpsc::Receiver<AirPlayRxCommand>,
+) {
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            AirPlayRxCommand::StartStream {
+                session_id,
+                client_name,
+                codec,
+            } => {
+                let src = AudioSource::AirPlayStream {
+                    session_id,
+                    client_name,
+                    codec,
+                    title: String::new(),
+                    artist: String::new(),
+                    album: String::new(),
+                };
+                let routing = engine.routing.lock().unwrap().clone();
+                engine.play_source(src, 0.0, routing);
+            }
+            AirPlayRxCommand::Flush {
+                session_id,
+                flush_epoch,
+            } => {
+                let is_active = matches!(
+                    &*engine.active_source.lock().unwrap(),
+                    Some(AudioSource::AirPlayStream { session_id: sid, .. }) if *sid == session_id
+                );
+                if is_active {
+                    engine
+                        .airplay_flush_epoch
+                        .store(flush_epoch, Ordering::SeqCst);
+                }
+            }
+            AirPlayRxCommand::Metadata {
+                session_id,
+                title,
+                artist,
+                album,
+            } => {
+                let updated_title = {
+                    let mut guard = engine.active_source.lock().unwrap();
+                    if let Some(AudioSource::AirPlayStream {
+                        session_id: sid,
+                        title: t,
+                        artist: a,
+                        album: al,
+                        ..
+                    }) = guard.as_mut()
+                    {
+                        if *sid == session_id {
+                            *t = title;
+                            *a = artist;
+                            *al = album;
+                            Some(AudioSource::AirPlayStream {
+                                session_id: *sid,
+                                client_name: String::new(),
+                                codec: String::new(),
+                                title: t.clone(),
+                                artist: a.clone(),
+                                album: al.clone(),
+                            }
+                            .display_title())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(name) = updated_title {
+                    engine.snapshot.lock().unwrap().file_name = name;
+                }
+            }
+            AirPlayRxCommand::Volume(linear) => {
+                engine.set_volume_gain(linear);
+            }
+            AirPlayRxCommand::StopStream { session_id } => {
+                let should_stop = matches!(
+                    &*engine.active_source.lock().unwrap(),
+                    Some(AudioSource::AirPlayStream { session_id: sid, .. }) if *sid == session_id
+                );
+                if should_stop {
+                    engine.stop();
+                }
+            }
+        }
     }
 }
 
@@ -517,69 +970,222 @@ fn pack_dsf_blocks_to_dop(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_file_upscale_worker(
-    path: PathBuf,
-    file_name: String,
-    target_format: TargetFormat,
+struct UpscalePump<'a> {
+    start_sec: f64,
+    track_title: &'a str,
     dsp_cfg: RealtimeDspConfig,
-    target: OutputTarget,
-    runtime: Arc<tokio::runtime::Runtime>,
-    stream_server: Arc<StreamServer>,
-    upnp: UpnpClient,
-    exclusive: Arc<ExclusiveController>,
-    shared: Arc<SharedOutputController>,
-    feed: Arc<LiveAudioRingFeed>,
-    active_dlna: Arc<Mutex<Option<DlnaDevice>>>,
-    snapshot: Arc<Mutex<EngineSnapshot>>,
-    volume_bits: Arc<AtomicU64>,
-    stop_flag: Arc<AtomicBool>,
-) {
-    let path_str = path.to_string_lossy().to_string();
-    let mut pipeline: Option<RealtimeDspPipeline> = None;
-    let mut active_gen: u64 = 0;
-    let mut http_stream: Option<Arc<LiveHttpStream>> = None;
-    let mut stream_bps: u64 = 1;
-    let mut high_water_bytes: usize = 512 * 1024;
-    let mut dsp_buf = Vec::<u8>::new();
-    let mut dop_buf = Vec::<u8>::new();
-    let mut dop_frame_idx: usize = 0;
-    let is_dlna = matches!(target, OutputTarget::Dlna(_));
-    let dlna_native_dsd = is_dlna && dsp_cfg.enabled && target_format.is_native_dsd();
+    target: &'a OutputTarget,
+    runtime: &'a Arc<tokio::runtime::Runtime>,
+    stream_server: &'a Arc<StreamServer>,
+    dlna_rx: &'a Arc<DlnaReceiverController>,
+    upnp: &'a UpnpClient,
+    exclusive: &'a Arc<ExclusiveController>,
+    shared: &'a Arc<SharedOutputController>,
+    feed: &'a Arc<LiveAudioRingFeed>,
+    active_dlna: &'a Arc<Mutex<Option<DlnaDevice>>>,
+    snapshot: &'a Arc<Mutex<EngineSnapshot>>,
+    volume_bits: &'a Arc<AtomicU64>,
+    stop_flag: &'a Arc<AtomicBool>,
+    pipeline: Option<RealtimeDspPipeline>,
+    active_gen: u64,
+    http_stream: Option<Arc<LiveHttpStream>>,
+    stream_bps: u64,
+    high_water_bytes: usize,
+    dsp_buf: Vec<u8>,
+    dop_buf: Vec<u8>,
+    dop_frame_idx: usize,
+    skipped_frames: u64,
+    is_dlna: bool,
+    dlna_native_dsd: bool,
+}
 
-    let decode_res = stream_pcm_chunks(&path_str, |in_rate, left, right| {
-        if stop_flag.load(Ordering::SeqCst) {
+impl<'a> UpscalePump<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        start_sec: f64,
+        track_title: &'a str,
+        target_format: TargetFormat,
+        dsp_cfg: RealtimeDspConfig,
+        target: &'a OutputTarget,
+        runtime: &'a Arc<tokio::runtime::Runtime>,
+        stream_server: &'a Arc<StreamServer>,
+        dlna_rx: &'a Arc<DlnaReceiverController>,
+        upnp: &'a UpnpClient,
+        exclusive: &'a Arc<ExclusiveController>,
+        shared: &'a Arc<SharedOutputController>,
+        feed: &'a Arc<LiveAudioRingFeed>,
+        active_dlna: &'a Arc<Mutex<Option<DlnaDevice>>>,
+        snapshot: &'a Arc<Mutex<EngineSnapshot>>,
+        volume_bits: &'a Arc<AtomicU64>,
+        stop_flag: &'a Arc<AtomicBool>,
+    ) -> Self {
+        let is_dlna = matches!(target, OutputTarget::Dlna(_));
+        let dlna_native_dsd = is_dlna && dsp_cfg.enabled && target_format.is_native_dsd();
+        Self {
+            start_sec,
+            track_title,
+            dsp_cfg,
+            target,
+            runtime,
+            stream_server,
+            dlna_rx,
+            upnp,
+            exclusive,
+            shared,
+            feed,
+            active_dlna,
+            snapshot,
+            volume_bits,
+            stop_flag,
+            pipeline: None,
+            active_gen: 0,
+            http_stream: None,
+            stream_bps: 1,
+            high_water_bytes: 512 * 1024,
+            dsp_buf: Vec::new(),
+            dop_buf: Vec::new(),
+            dop_frame_idx: 0,
+            skipped_frames: 0,
+            is_dlna,
+            dlna_native_dsd,
+        }
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        if let Some(live) = &self.http_stream {
+            live.buffered_bytes()
+        } else {
+            self.feed.buffered_bytes()
+        }
+    }
+
+    fn buffered_ms(&self) -> u32 {
+        ((self.buffered_bytes() as u64 * 1000) / self.stream_bps.max(1)) as u32
+    }
+
+    fn is_initialized(&self) -> bool {
+        self.pipeline.is_some()
+    }
+
+    fn on_airplay_flush(&mut self) {
+        self.dop_frame_idx = 0;
+        if let Some(p) = self.pipeline.as_mut() {
+            p.reset();
+            if self.http_stream.is_none() && p.dsd_rate() == 0 {
+                let sr = calc_stream_rate(p);
+                let cap = (self.stream_bps as usize).saturating_mul(4).max(512 * 1024);
+                self.feed.clear_for_rate_change(sr, cap);
+            }
+        }
+    }
+
+    fn update_airplay_clock_drift(&mut self, integral_ppm: &mut f64, last_ppm: &mut f64) {
+        let has_http = self.http_stream.is_some();
+        let dlna_buf_ms = if has_http {
+            self.buffered_ms() as f64
+        } else {
+            0.0
+        };
+        let wasapi_buf_ms = if !has_http {
+            self.feed.consumer_buffer_ms()
+        } else {
+            None
+        };
+        let Some(p) = self.pipeline.as_mut() else {
+            return;
+        };
+        if p.dsd_rate() > 0 {
+            return;
+        }
+        let next_ppm = if has_http {
+            const DLNA_TARGET_MS: f64 = 1200.0;
+            let err_ms = dlna_buf_ms - DLNA_TARGET_MS;
+            if err_ms.abs() <= 350.0 {
+                *integral_ppm
+            } else {
+                *integral_ppm = (*integral_ppm + err_ms * 0.03).clamp(-350.0, 350.0);
+                let p_ppm = (err_ms * 0.2).clamp(-200.0, 200.0);
+                (*integral_ppm + p_ppm).clamp(-450.0, 450.0)
+            }
+        } else if let Some(buf_ms) = wasapi_buf_ms {
+            const WASAPI_TARGET_MS: f64 = 400.0;
+            let err_ms = buf_ms as f64 - WASAPI_TARGET_MS;
+            if err_ms.abs() <= 120.0 {
+                *integral_ppm
+            } else {
+                *integral_ppm = (*integral_ppm + err_ms * 0.08).clamp(-600.0, 600.0);
+                let p_ppm = (err_ms * 0.6).clamp(-400.0, 400.0);
+                (*integral_ppm + p_ppm).clamp(-800.0, 800.0)
+            }
+        } else {
+            *integral_ppm = 0.0;
+            0.0
+        };
+
+        if (next_ppm - *last_ppm).abs() >= 10.0 {
+            p.set_clock_drift_ppm(next_ppm);
+            *last_ppm = next_ppm;
+        }
+    }
+
+    fn push_pcm(&mut self, in_rate: u32, left_in: &[f64], right_in: &[f64]) -> bool {
+        if self.stop_flag.load(Ordering::SeqCst) {
             return false;
         }
 
-        if pipeline.is_none() {
-            let p = RealtimeDspPipeline::new(in_rate, &dsp_cfg);
-            let sr = if dlna_native_dsd && p.dsd_rate() > 0 {
+        let (left, right) = if self.start_sec > 0.0 {
+            let skip_target = (self.start_sec * in_rate as f64).round() as u64;
+            if self.skipped_frames < skip_target {
+                let need_skip = (skip_target - self.skipped_frames) as usize;
+                let chunk_len = left_in.len().min(right_in.len());
+                if need_skip >= chunk_len {
+                    self.skipped_frames += chunk_len as u64;
+                    return true;
+                }
+                self.skipped_frames += need_skip as u64;
+                (&left_in[need_skip..], &right_in[need_skip..])
+            } else {
+                (left_in, right_in)
+            }
+        } else {
+            (left_in, right_in)
+        };
+
+        if left.is_empty() || right.is_empty() {
+            return true;
+        }
+
+        if self.pipeline.is_none() {
+            let p = RealtimeDspPipeline::new(in_rate, &self.dsp_cfg);
+            let sr = if self.dlna_native_dsd && p.dsd_rate() > 0 {
                 p.dsd_rate()
             } else {
                 calc_stream_rate(&p)
             };
 
             {
-                let mut snap = snapshot.lock().unwrap();
+                let mut snap = self.snapshot.lock().unwrap();
                 snap.input_rate = p.input_rate();
                 snap.output_rate = p.output_rate();
                 snap.dsd_rate = p.dsd_rate();
                 snap.stream_rate = sr;
             }
 
-            match &target {
+            match self.target {
                 OutputTarget::WasapiExclusive { device_id }
                 | OutputTarget::WasapiShared { device_id } => {
-                    stream_bps = (sr as u64).saturating_mul(6).max(1);
-                    let ring_cap = (stream_bps as usize).saturating_mul(4).max(512 * 1024);
-                    high_water_bytes = (stream_bps as usize).saturating_mul(2).max(256 * 1024);
-                    let gen = feed.reset_stream(sr, ring_cap);
-                    active_gen = gen;
+                    self.stream_bps = (sr as u64).saturating_mul(6).max(1);
+                    let ring_cap = (self.stream_bps as usize).saturating_mul(4).max(512 * 1024);
+                    self.high_water_bytes =
+                        (self.stream_bps as usize).saturating_mul(2).max(256 * 1024);
+                    let gen = self.feed.reset_stream(sr, ring_cap);
+                    self.active_gen = gen;
 
                     let url = format!("http://127.0.0.1:0{}?rate={}", LIVE_PATH_KEY, sr);
-                    let snap_ev = Arc::clone(&snapshot);
-                    let stop_ev = Arc::clone(&stop_flag);
+                    let snap_ev = Arc::clone(self.snapshot);
+                    let stop_ev = Arc::clone(self.stop_flag);
+                    let dlna_rx_ev = Arc::clone(self.dlna_rx);
+                    let start_sec = self.start_sec;
                     let emit_event = move |ev: serde_json::Value| {
                         let kind = ev.get("ev").and_then(|v| v.as_str()).unwrap_or("");
                         let mut snap = snap_ev.lock().unwrap();
@@ -587,11 +1193,25 @@ fn run_file_upscale_worker(
                             "ready" => {
                                 if !matches!(snap.status, PlaybackStatus::Paused) {
                                     snap.status = PlaybackStatus::Playing;
+                                    dlna_rx_ev.update_playback_progress(
+                                        "PLAYING",
+                                        snap.position_sec,
+                                        None,
+                                    );
                                 }
                             }
                             "pos" => {
                                 if let Some(sec) = ev.get("sec").and_then(|v| v.as_f64()) {
-                                    snap.position_sec = sec;
+                                    snap.position_sec = start_sec.max(0.0) + sec;
+                                    dlna_rx_ev.update_playback_progress(
+                                        if matches!(snap.status, PlaybackStatus::Paused) {
+                                            "PAUSED_PLAYBACK"
+                                        } else {
+                                            "PLAYING"
+                                        },
+                                        snap.position_sec,
+                                        None,
+                                    );
                                 }
                                 if let Some(u) = ev.get("underruns").and_then(|v| v.as_u64()) {
                                     snap.underruns = u;
@@ -599,6 +1219,7 @@ fn run_file_upscale_worker(
                             }
                             "eof" => {
                                 snap.status = PlaybackStatus::Stopped;
+                                dlna_rx_ev.update_playback_progress("STOPPED", 0.0, None);
                             }
                             "fail" => {
                                 let msg = ev
@@ -608,13 +1229,14 @@ fn run_file_upscale_worker(
                                     .to_string();
                                 snap.status = PlaybackStatus::Error(msg);
                                 stop_ev.store(true, Ordering::SeqCst);
+                                dlna_rx_ev.update_playback_progress("STOPPED", 0.0, None);
                             }
                             _ => {}
                         }
                     };
 
-                    let start_res = match &target {
-                        OutputTarget::WasapiExclusive { .. } => exclusive.start(
+                    let start_res = match self.target {
+                        OutputTarget::WasapiExclusive { .. } => self.exclusive.start(
                             ExclusiveStartOptions {
                                 url,
                                 rate: sr,
@@ -623,7 +1245,7 @@ fn run_file_upscale_worker(
                             },
                             emit_event,
                         ),
-                        OutputTarget::WasapiShared { .. } => shared.start(
+                        OutputTarget::WasapiShared { .. } => self.shared.start(
                             SharedStartOptions {
                                 url,
                                 rate: sr,
@@ -636,44 +1258,44 @@ fn run_file_upscale_worker(
                     };
 
                     if let Err(err_msg) = start_res {
-                        snapshot.lock().unwrap().status = PlaybackStatus::Error(err_msg);
-                        stop_flag.store(true, Ordering::SeqCst);
+                        self.snapshot.lock().unwrap().status = PlaybackStatus::Error(err_msg);
+                        self.stop_flag.store(true, Ordering::SeqCst);
                         return false;
                     }
                 }
                 OutputTarget::Dlna(dev) => {
-                    let stream_kind = if dlna_native_dsd && p.dsd_rate() > 0 {
-                        // 2 channels * 1 bit/sample = dsd_rate / 4 bytes/sec
-                        stream_bps = (p.dsd_rate() as u64 / 4).max(1);
+                    let stream_kind = if self.dlna_native_dsd && p.dsd_rate() > 0 {
+                        self.stream_bps = (p.dsd_rate() as u64 / 4).max(1);
                         StreamKind::Dsf {
                             dsd_rate: p.dsd_rate(),
                         }
                     } else {
-                        stream_bps = (sr as u64).saturating_mul(6).max(1);
+                        self.stream_bps = (sr as u64).saturating_mul(6).max(1);
                         StreamKind::Wav24 { rate: sr }
                     };
 
-                    let ring_cap = (stream_bps as usize).saturating_mul(5).max(1024 * 1024);
-                    high_water_bytes = (stream_bps as usize).saturating_mul(3).max(512 * 1024);
-                    let live = stream_server.create_stream(stream_kind, ring_cap);
+                    let ring_cap = (self.stream_bps as usize).saturating_mul(5).max(1024 * 1024);
+                    self.high_water_bytes =
+                        (self.stream_bps as usize).saturating_mul(3).max(512 * 1024);
+                    let live = self.stream_server.create_stream(stream_kind, ring_cap);
 
                     let lan_ip = detect_lan_ipv4_for_target(&dev.ip);
                     let url = format!(
                         "http://{}:{}/stream/{}/{}",
                         lan_ip,
-                        stream_server.port(),
+                        self.stream_server.port(),
                         live.token,
                         stream_kind.filename()
                     );
 
-                    snapshot.lock().unwrap().stream_url = url.clone();
-                    *active_dlna.lock().unwrap() = Some(dev.clone());
+                    self.snapshot.lock().unwrap().stream_url = url.clone();
+                    *self.active_dlna.lock().unwrap() = Some(dev.clone());
 
                     let dev_clone = dev.clone();
-                    let upnp_clone = upnp.clone();
+                    let upnp_clone = self.upnp.clone();
                     let proto = stream_kind.protocol_info();
-                    let title = file_name.clone();
-                    let push_res = runtime.block_on(async move {
+                    let title = self.track_title.to_string();
+                    let push_res = self.runtime.block_on(async move {
                         let _ = upnp_clone.stop(&dev_clone).await;
                         upnp_clone
                             .set_av_transport_uri(&dev_clone, &url, &title, &proto)
@@ -682,151 +1304,282 @@ fn run_file_upscale_worker(
                     });
 
                     if let Err(e) = push_res {
-                        snapshot.lock().unwrap().status =
+                        self.snapshot.lock().unwrap().status =
                             PlaybackStatus::Error(format!("DLNA 推送失敗: {}", e));
-                        *active_dlna.lock().unwrap() = None;
-                        stream_server.close_active();
-                        stop_flag.store(true, Ordering::SeqCst);
+                        *self.active_dlna.lock().unwrap() = None;
+                        self.stream_server.close_active();
+                        self.stop_flag.store(true, Ordering::SeqCst);
                         return false;
                     }
 
-                    snapshot.lock().unwrap().status = PlaybackStatus::Playing;
-                    http_stream = Some(live);
+                    self.snapshot.lock().unwrap().status = PlaybackStatus::Playing;
+                    self.dlna_rx
+                        .update_playback_progress("PLAYING", self.start_sec.max(0.0), None);
+                    self.http_stream = Some(live);
                 }
             }
 
-            pipeline = Some(p);
+            self.pipeline = Some(p);
         }
 
-        // Backpressure loop so decoding/DSP stays ahead without growing unbounded memory.
         loop {
-            if stop_flag.load(Ordering::SeqCst) {
+            if self.stop_flag.load(Ordering::SeqCst) {
                 return false;
             }
-            let buffered = if let Some(live) = &http_stream {
-                live.buffered_bytes()
-            } else {
-                feed.buffered_bytes()
-            };
-            snapshot.lock().unwrap().buffered_ms =
-                ((buffered as u64 * 1000) / stream_bps) as u32;
-            if buffered <= high_water_bytes {
+            let buffered = self.buffered_bytes();
+            self.snapshot.lock().unwrap().buffered_ms =
+                ((buffered as u64 * 1000) / self.stream_bps) as u32;
+            if buffered <= self.high_water_bytes {
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
 
-        // For DLNA Native DSD, gain is still applied via headroom_gain in Stage 1; volume slider maps to UPnP SetVolume.
-        let gain = if is_dlna {
+        let gain = if self.is_dlna {
             1.0
         } else {
-            f64::from_bits(volume_bits.load(Ordering::Relaxed))
+            f64::from_bits(self.volume_bits.load(Ordering::Relaxed))
         };
 
-        if let Some(p) = pipeline.as_mut() {
-            p.process_to_output_into(left, right, gain, &mut dsp_buf);
-            if p.dsd_rate() > 0 && !dlna_native_dsd {
-                pack_dsf_blocks_to_dop(&dsp_buf, &mut dop_frame_idx, &mut dop_buf);
-                if let Some(live) = &http_stream {
-                    live.push_bytes(&dop_buf);
+        if let Some(p) = self.pipeline.as_mut() {
+            p.process_to_output_into(left, right, gain, &mut self.dsp_buf);
+            let dlna_native = self.dlna_native_dsd;
+            let dsd_active = p.dsd_rate() > 0;
+            if dsd_active && !dlna_native {
+                pack_dsf_blocks_to_dop(&self.dsp_buf, &mut self.dop_frame_idx, &mut self.dop_buf);
+                if let Some(live) = &self.http_stream {
+                    live.push_bytes(&self.dop_buf);
                 } else {
-                    feed.push_bytes(active_gen, &dop_buf);
+                    self.feed.push_bytes(self.active_gen, &self.dop_buf);
                 }
-            } else if let Some(live) = &http_stream {
-                live.push_bytes(&dsp_buf);
+            } else if let Some(live) = &self.http_stream {
+                live.push_bytes(&self.dsp_buf);
             } else {
-                feed.push_bytes(active_gen, &dsp_buf);
+                self.feed.push_bytes(self.active_gen, &self.dsp_buf);
             }
 
-            let buffered = if let Some(live) = &http_stream {
-                live.buffered_bytes()
-            } else {
-                feed.buffered_bytes()
-            };
-            snapshot.lock().unwrap().buffered_ms =
-                ((buffered as u64 * 1000) / stream_bps) as u32;
+            let buffered = self.buffered_bytes();
+            self.snapshot.lock().unwrap().buffered_ms =
+                ((buffered as u64 * 1000) / self.stream_bps) as u32;
         }
 
         true
-    });
-
-    if let Err(e) = decode_res {
-        snapshot.lock().unwrap().status = PlaybackStatus::Error(format!("解碼失敗: {}", e));
-        feed.close_stream();
-        stream_server.close_active();
-        exclusive.stop();
-        shared.stop();
-        return;
     }
 
-    if let Some(live) = http_stream {
-        live.mark_eof();
-        // Poll DLNA renderer transport & elapsed time until it stops or user stops.
-        let dlna_dev = active_dlna.lock().unwrap().clone();
-        while !stop_flag.load(Ordering::SeqCst) {
-            let buffered = live.buffered_bytes();
-            snapshot.lock().unwrap().buffered_ms =
-                ((buffered as u64 * 1000) / stream_bps) as u32;
+    fn finish(self, decode_res: anyhow::Result<()>) -> bool {
+        if let Err(e) = decode_res {
+            self.snapshot.lock().unwrap().status =
+                PlaybackStatus::Error(format!("解碼失敗: {}", e));
+            self.feed.close_stream();
+            self.stream_server.close_active();
+            self.exclusive.stop();
+            self.shared.stop();
+            self.dlna_rx.update_playback_progress("STOPPED", 0.0, None);
+            return false;
+        }
 
-            if let Some(dev) = &dlna_dev {
-                let (state_res, pos_res) = runtime.block_on(async {
-                    let st = upnp.get_transport_state(dev).await;
-                    let pos = upnp.get_position_secs(dev).await;
-                    (st, pos)
-                });
-                if let Ok(Some(sec)) = pos_res {
-                    snapshot.lock().unwrap().position_sec = sec;
+        if let Some(live) = self.http_stream {
+            live.mark_eof();
+            let dlna_dev = self.active_dlna.lock().unwrap().clone();
+            while !self.stop_flag.load(Ordering::SeqCst) {
+                let buffered = live.buffered_bytes();
+                self.snapshot.lock().unwrap().buffered_ms =
+                    ((buffered as u64 * 1000) / self.stream_bps.max(1)) as u32;
+
+                if let Some(dev) = &dlna_dev {
+                    let (state_res, pos_res) = self.runtime.block_on(async {
+                        let st = self.upnp.get_transport_state(dev).await;
+                        let pos = self.upnp.get_position_secs(dev).await;
+                        (st, pos)
+                    });
+                    if let Ok(Some(sec)) = pos_res {
+                        let total_pos = self.start_sec.max(0.0) + sec;
+                        self.snapshot.lock().unwrap().position_sec = total_pos;
+                        self.dlna_rx
+                            .update_playback_progress("PLAYING", total_pos, None);
+                    }
+                    if let Ok(st) = state_res {
+                        let upper = st.to_ascii_uppercase();
+                        if upper == "STOPPED" && buffered == 0 {
+                            self.snapshot.lock().unwrap().status = PlaybackStatus::Stopped;
+                            self.dlna_rx.update_playback_progress("STOPPED", 0.0, None);
+                            break;
+                        } else if upper == "PAUSED_PLAYBACK" {
+                            self.snapshot.lock().unwrap().status = PlaybackStatus::Paused;
+                            self.dlna_rx.update_playback_progress(
+                                "PAUSED_PLAYBACK",
+                                self.snapshot.lock().unwrap().position_sec,
+                                None,
+                            );
+                        } else if upper == "PLAYING" {
+                            self.snapshot.lock().unwrap().status = PlaybackStatus::Playing;
+                        }
+                    }
+                } else if buffered == 0 {
+                    break;
                 }
-                if let Ok(st) = state_res {
-                    let upper = st.to_ascii_uppercase();
-                    if upper == "STOPPED" && buffered == 0 {
-                        snapshot.lock().unwrap().status = PlaybackStatus::Stopped;
+                thread::sleep(Duration::from_millis(500));
+            }
+            *self.active_dlna.lock().unwrap() = None;
+        } else {
+            while !self.stop_flag.load(Ordering::SeqCst) && self.feed.buffered_bytes() > 0 {
+                let busy = match self.target {
+                    OutputTarget::WasapiExclusive { .. } => self.exclusive.is_busy(),
+                    OutputTarget::WasapiShared { .. } => self.shared.is_busy(),
+                    OutputTarget::Dlna(_) => false,
+                };
+                if !busy {
+                    break;
+                }
+                let buffered = self.feed.buffered_bytes();
+                self.snapshot.lock().unwrap().buffered_ms =
+                    ((buffered as u64 * 1000) / self.stream_bps.max(1)) as u32;
+                thread::sleep(Duration::from_millis(20));
+            }
+
+            if !self.stop_flag.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(120));
+            }
+            self.feed.close_stream();
+
+            while !self.stop_flag.load(Ordering::SeqCst) {
+                let busy = match self.target {
+                    OutputTarget::WasapiExclusive { .. } => self.exclusive.is_busy(),
+                    OutputTarget::WasapiShared { .. } => self.shared.is_busy(),
+                    OutputTarget::Dlna(_) => false,
+                };
+                if !busy {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            self.dlna_rx.update_playback_progress("STOPPED", 0.0, None);
+        }
+
+        !self.stop_flag.load(Ordering::SeqCst)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_upscale_worker(
+    source: &AudioSource,
+    start_sec: f64,
+    track_title: &str,
+    target_format: TargetFormat,
+    dsp_cfg: RealtimeDspConfig,
+    target: &OutputTarget,
+    runtime: &Arc<tokio::runtime::Runtime>,
+    stream_server: &Arc<StreamServer>,
+    dlna_rx: &Arc<DlnaReceiverController>,
+    airplay_pcm_queue: &Arc<AirPlayPcmQueue>,
+    airplay_flush_epoch: &Arc<AtomicU64>,
+    upnp: &UpnpClient,
+    exclusive: &Arc<ExclusiveController>,
+    shared: &Arc<SharedOutputController>,
+    feed: &Arc<LiveAudioRingFeed>,
+    active_dlna: &Arc<Mutex<Option<DlnaDevice>>>,
+    snapshot: &Arc<Mutex<EngineSnapshot>>,
+    volume_bits: &Arc<AtomicU64>,
+    stop_flag: &Arc<AtomicBool>,
+) -> bool {
+    let mut pump = UpscalePump::new(
+        start_sec,
+        track_title,
+        target_format,
+        dsp_cfg,
+        target,
+        runtime,
+        stream_server,
+        dlna_rx,
+        upnp,
+        exclusive,
+        shared,
+        feed,
+        active_dlna,
+        snapshot,
+        volume_bits,
+        stop_flag,
+    );
+
+    let decode_res = match source {
+        AudioSource::LocalFile { path } => {
+            let path_str = path.to_string_lossy().to_string();
+            stream_pcm_chunks(&path_str, |rate, l, r| pump.push_pcm(rate, l, r))
+        }
+        AudioSource::DlnaUrl { uri, .. } => {
+            match open_http_audio_stream(runtime, uri, Arc::clone(stop_flag)) {
+                Ok((reader, known_len, ext_hint)) => {
+                    stream_pcm_from_reader(reader, known_len, ext_hint.as_deref(), |rate, l, r| {
+                        pump.push_pcm(rate, l, r)
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        }
+        AudioSource::AirPlayStream { session_id, .. } => {
+            let silence = vec![0.0f64; 4410];
+            let is_dlna_out = matches!(target, OutputTarget::Dlna(_));
+            let mut total_input_frames: u64 = 0;
+            let mut seen_epoch = airplay_flush_epoch.load(Ordering::Acquire);
+            let mut drift_integral_ppm = 0.0f64;
+            let mut last_applied_ppm = 0.0f64;
+            let mut last_drift_update = Instant::now();
+            let mut last_packet_at = Instant::now();
+            let mut last_keepalive_at = Instant::now();
+
+            while !stop_flag.load(Ordering::SeqCst) {
+                let req_epoch = airplay_flush_epoch.load(Ordering::Acquire);
+                if req_epoch != seen_epoch {
+                    seen_epoch = req_epoch;
+                    pump.on_airplay_flush();
+                    drift_integral_ppm = 0.0;
+                    last_applied_ppm = 0.0;
+                }
+
+                let (chunk_opt, q_epoch, alive) =
+                    airplay_pcm_queue.pop_wait(*session_id, Duration::from_millis(25));
+                if q_epoch != seen_epoch {
+                    seen_epoch = q_epoch;
+                    pump.on_airplay_flush();
+                    drift_integral_ppm = 0.0;
+                    last_applied_ppm = 0.0;
+                }
+
+                if let Some(chunk) = chunk_opt {
+                    last_packet_at = Instant::now();
+                    total_input_frames += chunk.left.len() as u64;
+                    if !pump.push_pcm(44_100, &chunk.left, &chunk.right) {
                         break;
-                    } else if upper == "PAUSED_PLAYBACK" {
-                        snapshot.lock().unwrap().status = PlaybackStatus::Paused;
-                    } else if upper == "PLAYING" {
-                        snapshot.lock().unwrap().status = PlaybackStatus::Playing;
+                    }
+                    if is_dlna_out {
+                        snapshot.lock().unwrap().position_sec =
+                            total_input_frames as f64 / 44_100.0;
+                    }
+                    if last_drift_update.elapsed() >= Duration::from_millis(120) {
+                        last_drift_update = Instant::now();
+                        pump.update_airplay_clock_drift(
+                            &mut drift_integral_ppm,
+                            &mut last_applied_ppm,
+                        );
+                    }
+                } else if !alive {
+                    break;
+                } else if pump.is_initialized()
+                    && last_packet_at.elapsed() >= Duration::from_millis(240)
+                    && last_keepalive_at.elapsed() >= Duration::from_millis(200)
+                    && pump.buffered_ms() < 250
+                {
+                    last_keepalive_at = Instant::now();
+                    if !pump.push_pcm(44_100, &silence, &silence) {
+                        break;
                     }
                 }
-            } else if buffered == 0 {
-                break;
             }
-            thread::sleep(Duration::from_millis(500));
+            Ok(44_100)
         }
-        *active_dlna.lock().unwrap() = None;
-    } else {
-        while !stop_flag.load(Ordering::SeqCst) && feed.buffered_bytes() > 0 {
-            let busy = match &target {
-                OutputTarget::WasapiExclusive { .. } => exclusive.is_busy(),
-                OutputTarget::WasapiShared { .. } => shared.is_busy(),
-                OutputTarget::Dlna(_) => false,
-            };
-            if !busy {
-                break;
-            }
-            let buffered = feed.buffered_bytes();
-            snapshot.lock().unwrap().buffered_ms =
-                ((buffered as u64 * 1000) / stream_bps) as u32;
-            thread::sleep(Duration::from_millis(20));
-        }
+    };
 
-        if !stop_flag.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(120));
-        }
-        feed.close_stream();
-
-        while !stop_flag.load(Ordering::SeqCst) {
-            let busy = match &target {
-                OutputTarget::WasapiExclusive { .. } => exclusive.is_busy(),
-                OutputTarget::WasapiShared { .. } => shared.is_busy(),
-                OutputTarget::Dlna(_) => false,
-            };
-            if !busy {
-                break;
-            }
-            thread::sleep(Duration::from_millis(30));
-        }
-    }
+    pump.finish(decode_res.map(|_| ()))
 }
 
 #[cfg(test)]

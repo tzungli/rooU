@@ -380,6 +380,9 @@ pub async fn discover_dlna_renderers(wait_dur: Duration) -> Vec<DlnaDevice> {
     let mut by_udn: HashMap<String, DlnaDevice> = HashMap::new();
     while let Some(res) = fetch_tasks.join_next().await {
         if let Ok(Some(dev)) = res {
+            if dev.udn == crate::dlna_receiver::DLNA_RX_UDN {
+                continue;
+            }
             by_udn.entry(dev.udn.clone()).or_insert(dev);
         }
     }

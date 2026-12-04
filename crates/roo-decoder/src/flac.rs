@@ -1,10 +1,11 @@
 use std::fs::File;
+use std::io::{Read, Seek};
 use std::path::Path;
 use anyhow::{bail, Context, Result};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
@@ -102,9 +103,57 @@ where
     stream_symphonia_pcm_from_file(file, path, on_chunk)
 }
 
+struct GenericMediaSource<R> {
+    inner: R,
+    len: Option<u64>,
+}
+
+impl<R: Read + Seek + Send + Sync> Read for GenericMediaSource<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl<R: Read + Seek + Send + Sync> Seek for GenericMediaSource<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+impl<R: Read + Seek + Send + Sync> MediaSource for GenericMediaSource<R> {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.len
+    }
+}
+
+pub fn stream_symphonia_pcm_reader<R, F>(
+    reader: R,
+    known_len: Option<u64>,
+    ext_hint: Option<&str>,
+    on_chunk: F,
+) -> Result<u32>
+where
+    R: Read + Seek + Send + Sync + 'static,
+    F: FnMut(u32, &[f64], &[f64]) -> bool,
+{
+    let src = GenericMediaSource {
+        inner: reader,
+        len: known_len,
+    };
+    let mss = MediaSourceStream::new(
+        Box::new(src),
+        MediaSourceStreamOptions { buffer_len: 262_144 },
+    );
+    stream_symphonia_from_mss(mss, ext_hint, on_chunk)
+}
+
 /// Same as `stream_symphonia_pcm`, reusing an already-opened `File` handle with a 256 KB read buffer
 /// to eliminate double-open overhead on SMB/NAS shares and reduce read syscalls.
-pub fn stream_symphonia_pcm_from_file<F>(file: File, path: &str, mut on_chunk: F) -> Result<u32>
+pub fn stream_symphonia_pcm_from_file<F>(file: File, path: &str, on_chunk: F) -> Result<u32>
 where
     F: FnMut(u32, &[f64], &[f64]) -> bool,
 {
@@ -112,10 +161,23 @@ where
         Box::new(file),
         MediaSourceStreamOptions { buffer_len: 262_144 },
     );
+    let ext = Path::new(path).extension().and_then(|s| s.to_str());
+    stream_symphonia_from_mss(mss, ext, on_chunk)
+}
 
+fn stream_symphonia_from_mss<F>(
+    mss: MediaSourceStream,
+    ext_hint: Option<&str>,
+    mut on_chunk: F,
+) -> Result<u32>
+where
+    F: FnMut(u32, &[f64], &[f64]) -> bool,
+{
     let mut hint = Hint::new();
-    if let Some(ext) = Path::new(path).extension().and_then(|s| s.to_str()) {
-        hint.with_extension(ext);
+    if let Some(ext) = ext_hint {
+        if !ext.is_empty() {
+            hint.with_extension(ext);
+        }
     }
 
     let probed = symphonia::default::get_probe()

@@ -7,7 +7,7 @@
 - `crates/roo-dsp` — 高精度多相 FIR / Hermite 升頻濾波器、線性／最小相位轉換、5 階／7 階 DSD 調變器、Dither、PEQ、捲積與即時串流管線（`RealtimeDspPipeline`）。
 - `crates/roo-decoder` — 本機音檔串流解碼（支援 `WAV`、`AIFF`、`FLAC`、`DSF`、ISO-BMFF CMAF）。
 - `crates/roo-output` — Windows WASAPI 獨占（Exclusive）與共用（Shared）輸出控制器及裝置探測。
-- `crates/roo-upscaler` — 原生 GPUI 桌面介面、統一音訊引擎（`AudioEngine`）、HTTP WAV/DSF 串流伺服器，以及區網 SSDP/UPnP DLNA 控制端。
+- `crates/roo-upscaler` — 原生 GPUI 桌面介面、統一音訊引擎（`AudioEngine`）、HTTP WAV/DSF 串流伺服器、DLNA `MediaRenderer` 接收端／控制端，以及 AirPlay 1 (`RAOP`) mDNS／RTSP／RTP 接收端。
 
 ## 目前開發進度
 
@@ -19,8 +19,13 @@
 - **Step 2（已完成）**：
   - 內建 `axum` HTTP 即時串流伺服器（支援 `HEAD` / `GET`、`256 KB` 首部重播快取與背壓控制），可輸出 `audio/wav`（PCM / DoP）與 `audio/x-dsf`（Native DSD）位元流。
   - 區網 SSDP `MediaRenderer` 探索與 UPnP `AVTransport` / `RenderingControl` 控制（播放、暫停、停止、音量與 DSD 能力偵測）。
-- **Step 3（規劃中）**：DLNA MediaRenderer 接收端（接收手機／電腦推播音訊進行升頻輸出）。
-- **Step 4（規劃中）**：AirPlay 接收端（mDNS + RTSP/RTP + ALAC 即時接收與時鐘漂移補償）。
+- **Step 3（已完成）**：
+  - 純 Rust 區網 `MediaRenderer:1` DLNA 接收端（多網卡 SSDP 廣播／回應、`AVTransport:1` / `RenderingControl:1` / `ConnectionManager:1` SOAP 處理）。
+  - 漸進式 HTTP 音訊串流讀取器與自動升頻橋接，支援從手機／電腦 DLNA 控制器接收音訊並升頻輸出至 `WASAPI` 或另一台 `DLNA` 音響設備。
+- **Step 4（已完成）**：
+  - 從零實作純 Rust AirPlay 1 (`RAOP`) 接收端：包含 `_raop._tcp.local.` mDNS 廣播回應（含離線 Goodbye 封包）、RTSP 工作階段交握（`OPTIONS` / `ANNOUNCE` / `SETUP` / `RECORD` / `SET_PARAMETER` / `GET_PARAMETER` / `FLUSH` / `TEARDOWN`）、NTP 校時回應、AES-128-CBC 解密、`ALAC` 與 16-bit `LPCM` 解碼、`DMAP` 曲目資訊解析，以及序列亂序重組 Jitter Buffer。
+  - 整合即時 `set_clock_drift_ppm` 閉迴路時鐘漂移補償（ASRC），可將接收的 AirPlay 串流即時升頻輸出至 `WASAPI` 獨占／共用或區網 `DLNA` 音響設備。
+  - 支援執行期動態載入 `raop_airport.key`（可置於執行檔同目錄、`%LOCALAPPDATA%\rooU\raop_airport.key` 或設定環境變數 `ROOU_RAOP_KEY_PEM`）；偵測到金鑰時自動廣播 `et=0,1`，未置放時以 `et=0` 待命（不含任何私有金鑰於版本庫中）。
 
 ## 建置與測試
 

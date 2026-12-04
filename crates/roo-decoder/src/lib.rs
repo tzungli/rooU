@@ -89,6 +89,43 @@ where
     }
 }
 
+/// Stream decoded stereo `f64` PCM chunks from any seekable reader (such as a progressive HTTP cache).
+/// Automatically sniffs magic header bytes (`RIFF`, `FORM`, `DSD `) before falling back to Symphonia.
+pub fn stream_pcm_from_reader<R, F>(
+    mut reader: R,
+    known_len: Option<u64>,
+    ext_hint: Option<&str>,
+    on_chunk: F,
+) -> Result<u32>
+where
+    R: std::io::Read + std::io::Seek + Send + Sync + 'static,
+    F: FnMut(u32, &[f64], &[f64]) -> bool,
+{
+    use std::io::SeekFrom;
+    let mut magic = [0u8; 4];
+    let n = reader.read(&mut magic).unwrap_or(0);
+    reader.seek(SeekFrom::Start(0))?;
+
+    if n == 4 {
+        if &magic == b"RIFF" {
+            return stream_wav_pcm_reader(reader, on_chunk);
+        }
+        if &magic == b"FORM" {
+            return stream_aiff_pcm_reader(reader, on_chunk);
+        }
+        if &magic == b"DSD " {
+            return stream_dsf_pcm_reader(reader, on_chunk);
+        }
+    }
+
+    match ext_hint.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("wav") => stream_wav_pcm_reader(reader, on_chunk),
+        Some("aiff" | "aif" | "aifc") => stream_aiff_pcm_reader(reader, on_chunk),
+        Some("dsf") => stream_dsf_pcm_reader(reader, on_chunk),
+        _ => stream_symphonia_pcm_reader(reader, known_len, ext_hint, on_chunk),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

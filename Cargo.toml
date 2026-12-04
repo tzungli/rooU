@@ -24,6 +24,11 @@ bytes = "1.12"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 roxmltree = "0.20"
 socket2 = { version = "0.6", features = ["all"] }
+rsa = { version = "0.9", features = ["sha1"] }
+sha1 = "0.10"
+aes = "0.8"
+cbc = "0.1"
+base64 = "0.22"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",

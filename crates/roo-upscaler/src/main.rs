@@ -1,7 +1,11 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod airplay_mdns;
+mod airplay_receiver;
 mod audio_engine;
 mod dlna_client;
+mod dlna_receiver;
+mod http_source;
 mod stream_server;
 
 use std::borrow::Cow;
@@ -10,7 +14,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use audio_engine::{
-    AudioEngine, EngineSnapshot, OutputMode, OutputTarget, PlaybackStatus, TargetFormat,
+    AudioEngine, EngineSnapshot, OutputMode, OutputTarget, PlaybackStatus, RoutingConfig,
+    TargetFormat,
 };
 use dlna_client::DlnaDevice;
 use gpui::{
@@ -126,6 +131,7 @@ impl RooUpscalerApp {
             volume_pct: 100,
             loaded_file: None,
         };
+        app.sync_routing();
         app.scan_dlna(cx);
         app
     }
@@ -145,55 +151,61 @@ impl RooUpscalerApp {
             .or_else(|| self.dlna_devices.first())
     }
 
-    fn current_dsp_config(&self) -> roo_dsp::RealtimeDspConfig {
-        self.target_format.to_dsp_config(
-            self.dsp_enabled,
-            &self.selected_filter_id,
-            self.headroom_db,
-            self.dsd_order,
-        )
+    fn build_output_target(&self) -> Option<OutputTarget> {
+        match self.output_mode {
+            OutputMode::WasapiExclusive => Some(OutputTarget::WasapiExclusive {
+                device_id: self.selected_device_id.clone(),
+            }),
+            OutputMode::WasapiShared => Some(OutputTarget::WasapiShared {
+                device_id: self.selected_device_id.clone(),
+            }),
+            OutputMode::DlnaRenderer => self.selected_dlna_device().cloned().map(OutputTarget::Dlna),
+        }
+    }
+
+    fn build_routing(&self) -> Option<RoutingConfig> {
+        let output_target = self.build_output_target()?;
+        Some(RoutingConfig {
+            target_format: self.target_format,
+            dsp_enabled: self.dsp_enabled,
+            filter_id: self.selected_filter_id.clone(),
+            headroom_db: self.headroom_db,
+            dsd_order: self.dsd_order,
+            output_target,
+        })
+    }
+
+    fn sync_routing(&self) {
+        if let Some(routing) = self.build_routing() {
+            self.engine.update_routing(routing);
+        }
     }
 
     fn start_loaded_file(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.loaded_file.clone() else {
+        let Some(routing) = self.build_routing() else {
+            self.snapshot.status =
+                PlaybackStatus::Error("尚未選擇區網 DLNA 音響，請先掃描並點選裝置".into());
+            cx.notify();
             return;
         };
 
-        let target = match self.output_mode {
-            OutputMode::WasapiExclusive => OutputTarget::WasapiExclusive {
-                device_id: self.selected_device_id.clone(),
-            },
-            OutputMode::WasapiShared => OutputTarget::WasapiShared {
-                device_id: self.selected_device_id.clone(),
-            },
-            OutputMode::DlnaRenderer => {
-                let Some(dev) = self.selected_dlna_device().cloned() else {
-                    self.snapshot.status =
-                        PlaybackStatus::Error("尚未選擇區網 DLNA 音響，請先掃描並點選裝置".into());
-                    cx.notify();
-                    return;
-                };
-                OutputTarget::Dlna(dev)
-            }
-        };
-
-        let cfg = self.current_dsp_config();
-        self.engine
-            .play_file(path, self.target_format, cfg, target);
+        if let Some(path) = self.loaded_file.clone() {
+            self.engine.play_file(path, routing);
+        } else {
+            self.engine.play_or_replay_active(routing);
+        }
         self.snapshot = self.engine.snapshot();
         cx.notify();
     }
 
     fn restart_if_active(&mut self, cx: &mut Context<Self>) {
-        let active = matches!(
-            self.snapshot.status,
-            PlaybackStatus::Playing | PlaybackStatus::Decoding | PlaybackStatus::Paused
-        );
-        if active && self.loaded_file.is_some() {
-            self.start_loaded_file(cx);
+        if let Some(routing) = self.build_routing() {
+            self.engine.restart_if_active(routing);
+            self.snapshot = self.engine.snapshot();
         } else {
-            cx.notify();
+            self.sync_routing();
         }
+        cx.notify();
     }
 
     fn open_audio_file(&mut self, cx: &mut Context<Self>) {
@@ -257,6 +269,7 @@ impl RooUpscalerApp {
                         .unwrap_or_default();
                 }
                 view.dlna_scanning = false;
+                view.sync_routing();
                 cx.notify();
             });
         })
@@ -546,6 +559,34 @@ impl Render for RooUpscalerApp {
                             .items_center()
                             .gap_2()
                             .child(
+                                Self::render_pill_button(
+                                    "btn-airplay-rx",
+                                    "AirPlay 接收",
+                                    snap.airplay_rx_enabled,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.snapshot.airplay_rx_enabled;
+                                    this.engine.set_airplay_receiver_enabled(next);
+                                    this.snapshot = this.engine.snapshot();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Self::render_pill_button(
+                                    "btn-dlna-rx",
+                                    "DLNA 接收",
+                                    snap.dlna_rx_enabled,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.snapshot.dlna_rx_enabled;
+                                    this.engine.set_dlna_receiver_enabled(next);
+                                    this.snapshot = this.engine.snapshot();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
                                 div()
                                     .id("btn-open-file")
                                     .px_4()
@@ -567,10 +608,16 @@ impl Render for RooUpscalerApp {
                                     "btn-play",
                                     "icons/play.svg",
                                     matches!(snap.status, PlaybackStatus::Playing),
-                                    self.loaded_file.is_none(),
+                                    !snap.has_source && self.loaded_file.is_none(),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_loaded_file(cx);
+                                    if let Some(routing) = this.build_routing() {
+                                        this.engine.play_or_replay_active(routing);
+                                        this.snapshot = this.engine.snapshot();
+                                        cx.notify();
+                                    } else {
+                                        this.start_loaded_file(cx);
+                                    }
                                 })),
                             )
                             .child(
@@ -632,9 +679,14 @@ impl Render for RooUpscalerApp {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
                                     .child(if snap.input_rate > 0 {
-                                        format!("本機檔案 @ {}", Self::format_rate_khz(snap.input_rate))
+                                        format!("{} @ {}", snap.source_kind, Self::format_rate_khz(snap.input_rate))
                                     } else {
-                                        "—".to_string()
+                                        match (snap.airplay_rx_enabled, snap.dlna_rx_enabled) {
+                                            (true, true) => "AirPlay · DLNA 接收待命".to_string(),
+                                            (true, false) => "AirPlay 接收待命".to_string(),
+                                            (false, true) => "DLNA 接收待命".to_string(),
+                                            (false, false) => "—".to_string(),
+                                        }
                                     }),
                             ),
                     )
@@ -1241,6 +1293,8 @@ fn main() {
         .run(move |cx: &mut App| {
             cx.on_window_closed(move |cx| {
                 if cx.windows().is_empty() {
+                    engine_on_close.set_airplay_receiver_enabled(false);
+                    engine_on_close.set_dlna_receiver_enabled(false);
                     engine_on_close.stop();
                     cx.quit();
                 }
