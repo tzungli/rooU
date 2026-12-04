@@ -33,6 +33,58 @@ use tray::{activate_existing_instance, try_acquire_single_instance, TrayControll
 const PLAY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000000" d="M8.5 5.14v13.72a1 1 0 0 0 1.54.84l10.29-6.86a1 1 0 0 0 0-1.68L10.04 4.3A1 1 0 0 0 8.5 5.14z"/></svg>"##;
 const PAUSE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="6" y="4.5" width="4.2" height="15" rx="1.2" fill="#000000"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.2" fill="#000000"/></svg>"##;
 const STOP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="5.5" y="5.5" width="13" height="13" rx="2" fill="#000000"/></svg>"##;
+const PREV_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000000" d="M6 5h2.2v14H6V5zm3.6 7 10 6.8V5.2L9.6 12z"/></svg>"##;
+const NEXT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000000" d="M15.8 5H18v14h-2.2V5zm-1.4 7-10 6.8V5.2l10 6.8z"/></svg>"##;
+const QUEUE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="2.4" rx="1.2" fill="#000000"/><rect x="4" y="10.8" width="16" height="2.4" rx="1.2" fill="#000000"/><rect x="4" y="16.1" width="16" height="2.4" rx="1.2" fill="#000000"/></svg>"##;
+
+fn is_supported_audio_file(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "wav"
+                | "flac"
+                | "dsf"
+                | "aiff"
+                | "aif"
+                | "aifc"
+                | "mp3"
+                | "m4a"
+                | "aac"
+                | "ogg"
+                | "opus"
+                | "alac"
+        )
+    )
+}
+
+fn scan_audio_folder_top_level(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|res| res.ok())
+        .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .map(|entry| entry.path())
+        .filter(|path| is_supported_audio_file(path))
+        .collect();
+    files.sort_by(|a, b| {
+        let a_name = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let b_name = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        a_name.cmp(&b_name).then_with(|| a.cmp(b))
+    });
+    files
+}
 
 struct EmbeddedAssets;
 
@@ -42,6 +94,9 @@ impl AssetSource for EmbeddedAssets {
             "icons/play.svg" => Some(PLAY_SVG),
             "icons/pause.svg" => Some(PAUSE_SVG),
             "icons/stop.svg" => Some(STOP_SVG),
+            "icons/prev.svg" => Some(PREV_SVG),
+            "icons/next.svg" => Some(NEXT_SVG),
+            "icons/queue.svg" => Some(QUEUE_SVG),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -52,6 +107,9 @@ impl AssetSource for EmbeddedAssets {
             "icons/play.svg".into(),
             "icons/pause.svg".into(),
             "icons/stop.svg".into(),
+            "icons/prev.svg".into(),
+            "icons/next.svg".into(),
+            "icons/queue.svg".into(),
         ])
     }
 }
@@ -82,6 +140,10 @@ struct RooUpscalerApp {
     volume_pct: u8,
 
     loaded_file: Option<PathBuf>,
+    play_queue: Vec<PathBuf>,
+    queue_index: Option<usize>,
+    show_queue_panel: bool,
+    queue_auto_advance_armed: bool,
 }
 
 impl RooUpscalerApp {
@@ -153,28 +215,58 @@ impl RooUpscalerApp {
         } else {
             -3.0
         };
-        let dsd_order = if initial.dsd_order == 7 { 7 } else { 5 };
+        let dsd_order = match initial.dsd_order {
+            7 | 50 | 70 => initial.dsd_order,
+            _ => 5,
+        };
         let volume_pct = initial.volume_pct.min(100);
         engine.set_volume_gain(volume_pct as f64 / 100.0);
 
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
-            let keep_going = this
-                .update(cx, |view, cx| {
-                    if view.tray.drain_restore_requested() {
-                        cx.activate(true);
-                    }
-                    let next = view.engine.snapshot();
-                    if next != view.snapshot {
-                        view.snapshot = next;
-                        cx.notify();
-                    }
-                })
-                .is_ok();
-            if !keep_going {
-                break;
+        cx.spawn(async move |this, cx| {
+            let mut poll_ms = 200u64;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(poll_ms))
+                    .await;
+                let mut next_poll_ms = 750u64;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if view.tray.drain_restore_requested() {
+                            cx.activate(true);
+                        }
+                        let was_active = matches!(
+                            view.snapshot.status,
+                            PlaybackStatus::Playing | PlaybackStatus::Decoding
+                        );
+                        let next = view.engine.snapshot();
+                        let active_now = matches!(
+                            next.status,
+                            PlaybackStatus::Playing | PlaybackStatus::Decoding
+                        );
+                        next_poll_ms = if active_now { 150 } else { 750 };
+                        if next != view.snapshot {
+                            let finished_naturally =
+                                was_active && matches!(next.status, PlaybackStatus::Stopped);
+                            view.snapshot = next;
+                            if finished_naturally && view.queue_auto_advance_armed {
+                                if let Some(idx) = view.queue_index {
+                                    if idx + 1 < view.play_queue.len() {
+                                        view.play_queue_index(idx + 1, cx);
+                                    } else {
+                                        view.queue_auto_advance_armed = false;
+                                    }
+                                } else {
+                                    view.queue_auto_advance_armed = false;
+                                }
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+                poll_ms = next_poll_ms;
             }
         })
         .detach();
@@ -201,6 +293,10 @@ impl RooUpscalerApp {
             dsd_order,
             volume_pct,
             loaded_file: None,
+            play_queue: Vec::new(),
+            queue_index: None,
+            show_queue_panel: false,
+            queue_auto_advance_armed: false,
         };
         app.sync_routing();
         app.scan_dlna(cx);
@@ -299,20 +395,57 @@ impl RooUpscalerApp {
         cx.notify();
     }
 
-    fn open_audio_file(&mut self, cx: &mut Context<Self>) {
+    fn play_queue_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.play_queue.get(idx).cloned() else {
+            return;
+        };
+        self.queue_index = Some(idx);
+        self.loaded_file = Some(path);
+        self.queue_auto_advance_armed = true;
+        self.start_loaded_file(cx);
+    }
+
+    fn play_prev_in_queue(&mut self, cx: &mut Context<Self>) {
+        if let Some(idx) = self.queue_index {
+            if idx > 0 {
+                self.play_queue_index(idx - 1, cx);
+            }
+        }
+    }
+
+    fn play_next_in_queue(&mut self, cx: &mut Context<Self>) {
+        if let Some(idx) = self.queue_index {
+            if idx + 1 < self.play_queue.len() {
+                self.play_queue_index(idx + 1, cx);
+            }
+        }
+    }
+
+    fn open_audio_folder(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: false,
+            directories: true,
             multiple: false,
-            prompt: Some("選擇本機音檔 (WAV / FLAC / AIFF / DSF)".into()),
+            prompt: Some("選擇音檔資料夾".into()),
         });
 
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(path) = paths.into_iter().next() {
+                if let Some(dir) = paths.into_iter().next() {
+                    let tracks = cx
+                        .background_executor()
+                        .spawn(async move { scan_audio_folder_top_level(&dir) })
+                        .await;
                     let _ = this.update(cx, |view, cx| {
-                        view.loaded_file = Some(path);
-                        view.start_loaded_file(cx);
+                        if tracks.is_empty() {
+                            view.snapshot.status =
+                                PlaybackStatus::Error("所選資料夾第一層找不到支援的音檔".into());
+                            cx.notify();
+                        } else {
+                            view.play_queue = tracks;
+                            view.queue_index = Some(0);
+                            view.play_queue_index(0, cx);
+                        }
                     });
                 }
             }
@@ -355,6 +488,7 @@ impl RooUpscalerApp {
             return;
         };
         self.selected_capture_id = dev.id.clone();
+        self.queue_auto_advance_armed = false;
         self.persist_settings();
         self.engine.start_external_capture(
             dev.id.clone(),
@@ -423,6 +557,15 @@ impl RooUpscalerApp {
         .detach();
     }
 
+    fn dsd_modulator_label(order: u8) -> &'static str {
+        match order {
+            7 => "7階",
+            50 => "ASDM5EC",
+            70 => "ASDM7EC",
+            _ => "5階",
+        }
+    }
+
     fn format_rate_khz(rate: u32) -> String {
         if rate == 0 {
             "—".to_string()
@@ -488,7 +631,7 @@ impl RooUpscalerApp {
 
         div()
             .id(id)
-            .w(px(40.0))
+            .w(px(36.0))
             .h(px(36.0))
             .flex_shrink_0()
             .flex()
@@ -527,15 +670,48 @@ impl Render for RooUpscalerApp {
             _ => (rgb(0xf1f5f9), rgb(0x475569)),
         };
 
+        let input_stage_text: SharedString = if snap.input_rate > 0 {
+            if !snap.file_name.is_empty() && snap.file_name != "尚未載入音檔" {
+                format!("{} @ {}", snap.file_name, Self::format_rate_khz(snap.input_rate))
+            } else {
+                format!("{} @ {}", snap.source_kind, Self::format_rate_khz(snap.input_rate))
+            }
+        } else if snap.has_source
+            && !snap.file_name.is_empty()
+            && snap.file_name != "尚未載入音檔"
+        {
+            format!("{}：{}", snap.source_kind, snap.file_name)
+        } else if let Some(cap) = self
+            .capture_devices
+            .iter()
+            .find(|d| d.id == self.selected_capture_id)
+        {
+            if cap.sample_rate > 0 {
+                format!("{} ({})", cap.name, Self::format_rate_khz(cap.sample_rate))
+            } else {
+                cap.name.clone()
+            }
+        } else {
+            match (snap.airplay_rx_enabled, snap.dlna_rx_enabled) {
+                (true, true) => "AirPlay · DLNA 接收待命".to_string(),
+                (true, false) => "AirPlay 接收待命".to_string(),
+                (false, true) => "DLNA 接收待命".to_string(),
+                (false, false) => "—".to_string(),
+            }
+        }
+        .into();
+
         let dsp_stage_text: SharedString =
-            if !self.dsp_enabled || self.target_format == TargetFormat::Native {
+            if snap.file_name.to_ascii_lowercase().ends_with(".dsf") && snap.dsd_rate > 0 {
+                "DSF 原生直通 (無 DSP)".to_string().into()
+            } else if !self.dsp_enabled || self.target_format == TargetFormat::Native {
                 "直出 Bypass (1x 原音)".to_string().into()
             } else if self.target_format.is_dsd() {
                 format!(
-                    "{} | {} (階數 {}) | {:.1} dB",
+                    "{} | {} ({}) | {:.1} dB",
                     self.target_format.label(),
                     self.selected_filter_id,
-                    self.dsd_order,
+                    Self::dsd_modulator_label(self.dsd_order),
                     self.headroom_db
                 )
                 .into()
@@ -582,20 +758,45 @@ impl Render for RooUpscalerApp {
                 }
             }
             OutputMode::WasapiExclusive | OutputMode::WasapiShared => {
+                let selected_wasapi_name = self
+                    .devices
+                    .iter()
+                    .find(|d| d.id == self.selected_device_id)
+                    .map(|d| d.name.as_str());
                 if snap.dsd_rate > 0 {
-                    format!(
-                        "{} @ DSD ({} DoP)",
-                        self.output_mode.label(),
-                        Self::format_rate_khz(snap.stream_rate)
-                    )
+                    if let Some(name) = selected_wasapi_name {
+                        format!(
+                            "{} ({}) @ DSD ({} DoP)",
+                            self.output_mode.label(),
+                            name,
+                            Self::format_rate_khz(snap.stream_rate)
+                        )
+                    } else {
+                        format!(
+                            "{} @ DSD ({} DoP)",
+                            self.output_mode.label(),
+                            Self::format_rate_khz(snap.stream_rate)
+                        )
+                    }
                     .into()
                 } else if snap.stream_rate > 0 {
-                    format!(
-                        "{} @ {}",
-                        self.output_mode.label(),
-                        Self::format_rate_khz(snap.stream_rate)
-                    )
+                    if let Some(name) = selected_wasapi_name {
+                        format!(
+                            "{} ({}) @ {}",
+                            self.output_mode.label(),
+                            name,
+                            Self::format_rate_khz(snap.stream_rate)
+                        )
+                    } else {
+                        format!(
+                            "{} @ {}",
+                            self.output_mode.label(),
+                            Self::format_rate_khz(snap.stream_rate)
+                        )
+                    }
                     .into()
+                } else if let Some(name) = selected_wasapi_name {
+                    format!("{}：{}", self.output_mode.label(), name).into()
                 } else {
                     self.output_mode.label().into()
                 }
@@ -641,6 +842,7 @@ impl Render for RooUpscalerApp {
         let stream_port = self.engine.stream_port();
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -648,13 +850,17 @@ impl Render for RooUpscalerApp {
             .text_color(rgb(0x0f172a))
             .p_5()
             .gap_4()
-            // Top Header & File / Transport Controls (fixed 2-row header so text length never shifts buttons)
+            // Top Header (Title / Status / Receiver Controls)
             .child(
                 div()
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_4()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
                     .rounded_lg()
                     .bg(rgb(0xffffff))
                     .border_1()
@@ -664,176 +870,98 @@ impl Render for RooUpscalerApp {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .justify_between()
                             .gap_3()
-                            .w_full()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_3()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_2xl()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(0x0f172a))
-                                            .child("rooUpscaler"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_base()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x0284c7))
-                                            .child(format_display_version(env!("CARGO_PKG_VERSION"))),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(status_bg)
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_base()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(status_fg)
-                                            .child(snap.status.label()),
-                                    ),
+                                    .flex_shrink_0()
+                                    .text_2xl()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0x0f172a))
+                                    .child("rooUpscaler"),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
                                     .flex_shrink_0()
-                                    .child(
-                                        Self::render_pill_button(
-                                            "btn-airplay-rx",
-                                            "AirPlay 接收",
-                                            snap.airplay_rx_enabled,
-                                            false,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let next = !this.snapshot.airplay_rx_enabled;
-                                            this.engine.set_airplay_receiver_enabled(next);
-                                            this.snapshot = this.engine.snapshot();
-                                            this.persist_settings();
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        Self::render_pill_button(
-                                            "btn-dlna-rx",
-                                            "DLNA 接收",
-                                            snap.dlna_rx_enabled,
-                                            false,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let next = !this.snapshot.dlna_rx_enabled;
-                                            this.engine.set_dlna_receiver_enabled(next);
-                                            this.snapshot = this.engine.snapshot();
-                                            this.persist_settings();
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        Self::render_pill_button(
-                                            "btn-close-to-tray",
-                                            "關閉至工作列",
-                                            self.close_to_tray,
-                                            false,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let next = !this.close_to_tray;
-                                            this.close_to_tray = next;
-                                            this.tray.set_close_to_tray(next);
-                                            this.persist_settings();
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("btn-open-file")
-                                            .px_4()
-                                            .py_2()
-                                            .rounded_md()
-                                            .bg(rgb(0x0284c7))
-                                            .hover(|s| s.bg(rgb(0x0369a1)))
-                                            .cursor_pointer()
-                                            .whitespace_nowrap()
-                                            .flex_shrink_0()
-                                            .text_base()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xffffff))
-                                            .child("開啟本機音檔 (WAV/FLAC/DSF)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_audio_file(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Self::render_icon_button(
-                                            "btn-play",
-                                            "icons/play.svg",
-                                            matches!(snap.status, PlaybackStatus::Playing),
-                                            !snap.has_source && self.loaded_file.is_none(),
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let Some(routing) = this.build_routing() {
-                                                this.engine.play_or_replay_active(routing);
-                                                this.snapshot = this.engine.snapshot();
-                                                cx.notify();
-                                            } else {
-                                                this.start_loaded_file(cx);
-                                            }
-                                        })),
-                                    )
-                                    .child(
-                                        Self::render_icon_button(
-                                            "btn-pause",
-                                            "icons/pause.svg",
-                                            matches!(snap.status, PlaybackStatus::Paused),
-                                            !is_playing_or_paused,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.engine.toggle_pause();
-                                            this.snapshot = this.engine.snapshot();
-                                            cx.notify();
-                                        })),
-                                    )
-                                    .child(
-                                        Self::render_icon_button(
-                                            "btn-stop",
-                                            "icons/stop.svg",
-                                            false,
-                                            !is_playing_or_paused,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.engine.stop();
-                                            this.snapshot = this.engine.snapshot();
-                                            cx.notify();
-                                        })),
-                                    ),
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0284c7))
+                                    .child(format_display_version(env!("CARGO_PKG_VERSION"))),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(status_bg)
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(status_fg)
+                                    .child(snap.status.label()),
                             ),
                     )
                     .child(
                         div()
-                            .w_full()
-                            .min_w_0()
-                            .truncate()
-                            .text_base()
-                            .text_color(rgb(0x64748b))
-                            .child(format!("來源：{}    |    {}", snap.file_name, pos_text)),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(
+                                Self::render_pill_button(
+                                    "btn-airplay-rx",
+                                    "AirPlay 接收",
+                                    snap.airplay_rx_enabled,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.snapshot.airplay_rx_enabled;
+                                    this.engine.set_airplay_receiver_enabled(next);
+                                    this.snapshot = this.engine.snapshot();
+                                    this.persist_settings();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Self::render_pill_button(
+                                    "btn-dlna-rx",
+                                    "DLNA 接收",
+                                    snap.dlna_rx_enabled,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.snapshot.dlna_rx_enabled;
+                                    this.engine.set_dlna_receiver_enabled(next);
+                                    this.snapshot = this.engine.snapshot();
+                                    this.persist_settings();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Self::render_pill_button(
+                                    "btn-close-to-tray",
+                                    "關閉至工作列",
+                                    self.close_to_tray,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.close_to_tray;
+                                    this.close_to_tray = next;
+                                    this.tray.set_close_to_tray(next);
+                                    this.persist_settings();
+                                    cx.notify();
+                                })),
+                            ),
                     ),
             )
             // Signal Path Banner
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -860,21 +988,14 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .min_w_0()
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
-                                    .child(if snap.input_rate > 0 {
-                                        format!("{} @ {}", snap.source_kind, Self::format_rate_khz(snap.input_rate))
-                                    } else {
-                                        match (snap.airplay_rx_enabled, snap.dlna_rx_enabled) {
-                                            (true, true) => "AirPlay · DLNA 接收待命".to_string(),
-                                            (true, false) => "AirPlay 接收待命".to_string(),
-                                            (false, true) => "DLNA 接收待命".to_string(),
-                                            (false, false) => "—".to_string(),
-                                        }
-                                    }),
+                                    .child(input_stage_text),
                             ),
                     )
                     .child(div().flex_shrink_0().text_xl().text_color(rgb(0x0284c7)).child("➔"))
@@ -893,8 +1014,10 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .min_w_0()
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
@@ -917,8 +1040,10 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .min_w_0()
-                                    .truncate()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
@@ -1282,10 +1407,16 @@ impl Render for RooUpscalerApp {
                                         div()
                                             .flex()
                                             .flex_row()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap_2()
                                             .child(div().text_base().text_color(rgb(0x475569)).child("DSD 調變器:"))
-                                            .children([(5u8, "5 階 CIFF/ASDM5"), (7u8, "7 階 ASDM7")].into_iter().map(|(ord, lbl)| {
+                                            .children([
+                                                (5u8, "5階"),
+                                                (7u8, "7階"),
+                                                (50u8, "ASDM5EC"),
+                                                (70u8, "ASDM7EC"),
+                                            ].into_iter().map(|(ord, lbl)| {
                                                 Self::render_pill_button(
                                                     SharedString::from(format!("ord-{}", ord)),
                                                     lbl,
@@ -1640,7 +1771,7 @@ impl Render for RooUpscalerApp {
                                                                 .child(if dev.supports_dsd {
                                                                     "DSD/PCM"
                                                                 } else {
-                                                                    "PCM/DoP"
+                                                                    "PCM"
                                                                 }),
                                                         ),
                                                 )
@@ -1684,6 +1815,296 @@ impl Render for RooUpscalerApp {
                             }),
                     ),
             )
+            // Bottom Playback Bar
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .rounded_lg()
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(0xe2e8f0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_base()
+                                    .text_color(rgb(0x64748b))
+                                    .child(format!("來源：{}    |    {}", snap.file_name, pos_text)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .flex_shrink_0()
+                            .child(
+                                Self::render_icon_button(
+                                    "btn-prev",
+                                    "icons/prev.svg",
+                                    false,
+                                    self.queue_index.is_none_or(|i| i == 0),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.play_prev_in_queue(cx);
+                                })),
+                            )
+                            .child(
+                                Self::render_icon_button(
+                                    "btn-play",
+                                    "icons/play.svg",
+                                    matches!(snap.status, PlaybackStatus::Playing),
+                                    !snap.has_source
+                                        && self.loaded_file.is_none()
+                                        && self.play_queue.is_empty(),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.loaded_file.is_none() && !this.play_queue.is_empty() {
+                                        this.play_queue_index(0, cx);
+                                    } else {
+                                        if this.queue_index.is_some() && this.loaded_file.is_some()
+                                        {
+                                            this.queue_auto_advance_armed = true;
+                                        }
+                                        if let Some(routing) = this.build_routing() {
+                                            this.engine.play_or_replay_active(routing);
+                                            this.snapshot = this.engine.snapshot();
+                                            cx.notify();
+                                        } else {
+                                            this.start_loaded_file(cx);
+                                        }
+                                    }
+                                })),
+                            )
+                            .child(
+                                Self::render_icon_button(
+                                    "btn-pause",
+                                    "icons/pause.svg",
+                                    matches!(snap.status, PlaybackStatus::Paused),
+                                    !is_playing_or_paused,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.engine.toggle_pause();
+                                    this.snapshot = this.engine.snapshot();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Self::render_icon_button(
+                                    "btn-stop",
+                                    "icons/stop.svg",
+                                    false,
+                                    !is_playing_or_paused,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.queue_auto_advance_armed = false;
+                                    this.engine.stop();
+                                    this.snapshot = this.engine.snapshot();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Self::render_icon_button(
+                                    "btn-next",
+                                    "icons/next.svg",
+                                    false,
+                                    self.queue_index
+                                        .is_none_or(|i| i + 1 >= self.play_queue.len()),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.play_next_in_queue(cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("btn-open-file")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgb(0x0284c7))
+                                    .hover(|s| s.bg(rgb(0x0369a1)))
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child("開啟音檔資料夾")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_audio_folder(cx);
+                                    })),
+                            )
+                            .child(
+                                Self::render_icon_button(
+                                    "btn-queue",
+                                    "icons/queue.svg",
+                                    self.show_queue_panel,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_queue_panel = !this.show_queue_panel;
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+            .when(self.show_queue_panel, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(88.0))
+                        .right(px(20.0))
+                        .w(px(410.0))
+                        .p_4()
+                        .rounded_lg()
+                        .bg(rgb(0xffffff))
+                        .border_1()
+                        .border_color(rgb(0xcbd5e1))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x0284c7))
+                                        .child(format!("播放佇列 ({})", self.play_queue.len())),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            Self::render_pill_button(
+                                                "btn-queue-clear",
+                                                "清空",
+                                                false,
+                                                self.play_queue.is_empty(),
+                                            )
+                                            .when(!self.play_queue.is_empty(), |btn| {
+                                                btn.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.play_queue.clear();
+                                                    this.queue_index = None;
+                                                    this.queue_auto_advance_armed = false;
+                                                    cx.notify();
+                                                }))
+                                            }),
+                                        )
+                                        .child(
+                                            Self::render_pill_button(
+                                                "btn-queue-close",
+                                                "關閉",
+                                                false,
+                                                false,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_queue_panel = false;
+                                                cx.notify();
+                                            })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("queue-list-scroll")
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .max_h(px(340.0))
+                                .overflow_y_scroll()
+                                .when(self.play_queue.is_empty(), |list| {
+                                    list.child(
+                                        div()
+                                            .py_4()
+                                            .text_base()
+                                            .text_color(rgb(0x64748b))
+                                            .child("佇列為空"),
+                                    )
+                                })
+                                .children(self.play_queue.iter().enumerate().map(|(idx, path)| {
+                                    let is_cur = self.queue_index == Some(idx);
+                                    let file_name = path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("未知音檔");
+                                    div()
+                                        .id(SharedString::from(format!("queue-item-{}", idx)))
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(if is_cur {
+                                            rgb(0x0284c7)
+                                        } else {
+                                            rgb(0xe2e8f0)
+                                        })
+                                        .bg(if is_cur {
+                                            rgb(0xe0f2fe)
+                                        } else {
+                                            rgb(0xf8fafc)
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(0xf0f9ff)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.play_queue_index(idx, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_base()
+                                                .font_weight(if is_cur {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .text_color(if is_cur {
+                                                    rgb(0x0369a1)
+                                                } else {
+                                                    rgb(0x0f172a)
+                                                })
+                                                .child(format!("{:02}. {}", idx + 1, file_name)),
+                                        )
+                                })),
+                        ),
+                )
+            })
     }
 }
 
@@ -1743,8 +2164,13 @@ fn main() {
                         }
                     }
                     let tray_close = tray_for_win.clone();
+                    let engine_on_should_close = Arc::clone(&engine_for_win);
                     window.on_window_should_close(cx, move |_window, _cx| {
-                        !tray_close.intercept_window_close()
+                        let should_close = !tray_close.intercept_window_close();
+                        if should_close {
+                            engine_on_should_close.stop();
+                        }
+                        should_close
                     });
                     let settings_for_app = app_settings.clone();
                     cx.new(|cx| {
@@ -1766,5 +2192,35 @@ mod tests {
         assert_eq!(format_display_version("0.1.0"), "v0.1");
         assert_eq!(format_display_version("0.2.0"), "v0.2");
         assert_eq!(format_display_version("1.0.0"), "v1.0");
+    }
+
+    #[test]
+    fn scan_audio_folder_top_level_filters_and_sorts_first_level_only() {
+        let unique = format!(
+            "roo_upscaler_scan_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        std::fs::write(root.join("02_track.wav"), b"").unwrap();
+        std::fs::write(root.join("01_track.FLAC"), b"").unwrap();
+        std::fs::write(root.join("03_track.dsf"), b"").unwrap();
+        std::fs::write(root.join("notes.txt"), b"").unwrap();
+        std::fs::write(nested.join("00_nested.flac"), b"").unwrap();
+
+        let scanned = scan_audio_folder_top_level(&root);
+        let names: Vec<String> = scanned
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["01_track.FLAC", "02_track.wav", "03_track.dsf"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

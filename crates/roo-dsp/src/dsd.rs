@@ -463,6 +463,10 @@ pub struct DsdModulator {
     beam5_r: [TrellisPath5; EC_BEAM_WIDTH],
     beam7_l: [TrellisPath7; EC_BEAM_WIDTH],
     beam7_r: [TrellisPath7; EC_BEAM_WIDTH],
+
+    // Reusable per-channel output buffers (avoids per-call heap allocations at DSD256/DSD512)
+    left_out: Vec<u8>,
+    right_out: Vec<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -1214,6 +1218,8 @@ impl DsdModulator {
             beam5_r: TrellisPath5::init_beam(),
             beam7_l: TrellisPath7::init_beam(),
             beam7_r: TrellisPath7::init_beam(),
+            left_out: Vec::new(),
+            right_out: Vec::new(),
         }
     }
 
@@ -1279,8 +1285,10 @@ impl DsdModulator {
         let mut st_r = ChanState5 { s1: self.s1_r, s2: self.s2_r, s3: self.s3_r, s4: self.s4_r, s5: self.s5_r, y: self.y_r };
 
         let ch_bytes = num_blocks * DSD_BLOCK_SIZE;
-        let mut left_out = vec![0u8; ch_bytes];
-        let mut right_out = vec![0u8; ch_bytes];
+        self.left_out.resize(ch_bytes, 0);
+        self.right_out.resize(ch_bytes, 0);
+        let left_out = self.left_out.as_mut_slice();
+        let right_out = self.right_out.as_mut_slice();
 
         let dither_type = self.dither_type;
         let gf = self.gf.as_ref();
@@ -1296,25 +1304,25 @@ impl DsdModulator {
                     modulate_channel5(
                         left, in_len, start_bit, num_blocks, inv_ratio, p,
                         dither_type, dither_l, gf, poly_phases, phase_name,
-                        w_period, &mut st_l, &mut left_out,
+                        w_period, &mut st_l, left_out,
                     );
                 });
                 modulate_channel5(
                     right, in_len, start_bit, num_blocks, inv_ratio, p,
                     dither_type, dither_r, gf, poly_phases, phase_name,
-                    w_period, &mut st_r, &mut right_out,
+                    w_period, &mut st_r, right_out,
                 );
             });
         } else {
             modulate_channel5(
                 left, in_len, start_bit, num_blocks, inv_ratio, p,
                 dither_type, dither_l, gf, poly_phases, phase_name,
-                w_period, &mut st_l, &mut left_out,
+                w_period, &mut st_l, left_out,
             );
             modulate_channel5(
                 right, in_len, start_bit, num_blocks, inv_ratio, p,
                 dither_type, dither_r, gf, poly_phases, phase_name,
-                w_period, &mut st_r, &mut right_out,
+                w_period, &mut st_r, right_out,
             );
         }
 
@@ -1356,8 +1364,10 @@ impl DsdModulator {
         };
 
         let ch_bytes = num_blocks * DSD_BLOCK_SIZE;
-        let mut left_out = vec![0u8; ch_bytes];
-        let mut right_out = vec![0u8; ch_bytes];
+        self.left_out.resize(ch_bytes, 0);
+        self.right_out.resize(ch_bytes, 0);
+        let left_out = self.left_out.as_mut_slice();
+        let right_out = self.right_out.as_mut_slice();
 
         let dither_type = self.dither_type;
         let gf = self.gf.as_ref();
@@ -1373,25 +1383,25 @@ impl DsdModulator {
                     modulate_channel7(
                         left, in_len, start_bit, num_blocks, inv_ratio, p,
                         dither_type, dither_l, gf, poly_phases, phase_name,
-                        w_period, &mut st_l, &mut left_out,
+                        w_period, &mut st_l, left_out,
                     );
                 });
                 modulate_channel7(
                     right, in_len, start_bit, num_blocks, inv_ratio, p,
                     dither_type, dither_r, gf, poly_phases, phase_name,
-                    w_period, &mut st_r, &mut right_out,
+                    w_period, &mut st_r, right_out,
                 );
             });
         } else {
             modulate_channel7(
                 left, in_len, start_bit, num_blocks, inv_ratio, p,
                 dither_type, dither_l, gf, poly_phases, phase_name,
-                w_period, &mut st_l, &mut left_out,
+                w_period, &mut st_l, left_out,
             );
             modulate_channel7(
                 right, in_len, start_bit, num_blocks, inv_ratio, p,
                 dither_type, dither_r, gf, poly_phases, phase_name,
-                w_period, &mut st_r, &mut right_out,
+                w_period, &mut st_r, right_out,
             );
         }
 
@@ -1434,8 +1444,10 @@ impl DsdModulator {
         let mut beam_r = self.beam5_r;
 
         let ch_bytes = num_blocks * DSD_BLOCK_SIZE;
-        let mut left_out = vec![0u8; ch_bytes];
-        let mut right_out = vec![0u8; ch_bytes];
+        self.left_out.resize(ch_bytes, 0);
+        self.right_out.resize(ch_bytes, 0);
+        let left_out = self.left_out.as_mut_slice();
+        let right_out = self.right_out.as_mut_slice();
 
         let dither_type = self.dither_type;
         let gf = self.gf.as_ref();
@@ -1451,25 +1463,25 @@ impl DsdModulator {
                     modulate_channel5_ec(
                         left, in_len, start_bit, num_blocks, inv_ratio, p,
                         dither_type, dither_l, gf, poly_phases, phase_name,
-                        w_period, &mut beam_l, &mut left_out,
+                        w_period, &mut beam_l, left_out,
                     );
                 });
                 modulate_channel5_ec(
                     right, in_len, start_bit, num_blocks, inv_ratio, p,
                     dither_type, dither_r, gf, poly_phases, phase_name,
-                    w_period, &mut beam_r, &mut right_out,
+                    w_period, &mut beam_r, right_out,
                 );
             });
         } else {
             modulate_channel5_ec(
                 left, in_len, start_bit, num_blocks, inv_ratio, p,
                 dither_type, dither_l, gf, poly_phases, phase_name,
-                w_period, &mut beam_l, &mut left_out,
+                w_period, &mut beam_l, left_out,
             );
             modulate_channel5_ec(
                 right, in_len, start_bit, num_blocks, inv_ratio, p,
                 dither_type, dither_r, gf, poly_phases, phase_name,
-                w_period, &mut beam_r, &mut right_out,
+                w_period, &mut beam_r, right_out,
             );
         }
 
@@ -1513,8 +1525,10 @@ impl DsdModulator {
         let mut beam_r = self.beam7_r;
 
         let ch_bytes = num_blocks * DSD_BLOCK_SIZE;
-        let mut left_out = vec![0u8; ch_bytes];
-        let mut right_out = vec![0u8; ch_bytes];
+        self.left_out.resize(ch_bytes, 0);
+        self.right_out.resize(ch_bytes, 0);
+        let left_out = self.left_out.as_mut_slice();
+        let right_out = self.right_out.as_mut_slice();
 
         let dither_type = self.dither_type;
         let gf = self.gf.as_ref();
@@ -1530,25 +1544,25 @@ impl DsdModulator {
                     modulate_channel7_ec(
                         left, in_len, start_bit, num_blocks, inv_ratio, p,
                         dither_type, dither_l, gf, poly_phases, phase_name,
-                        w_period, &mut beam_l, &mut left_out,
+                        w_period, &mut beam_l, left_out,
                     );
                 });
                 modulate_channel7_ec(
                     right, in_len, start_bit, num_blocks, inv_ratio, p,
                     dither_type, dither_r, gf, poly_phases, phase_name,
-                    w_period, &mut beam_r, &mut right_out,
+                    w_period, &mut beam_r, right_out,
                 );
             });
         } else {
             modulate_channel7_ec(
                 left, in_len, start_bit, num_blocks, inv_ratio, p,
                 dither_type, dither_l, gf, poly_phases, phase_name,
-                w_period, &mut beam_l, &mut left_out,
+                w_period, &mut beam_l, left_out,
             );
             modulate_channel7_ec(
                 right, in_len, start_bit, num_blocks, inv_ratio, p,
                 dither_type, dither_r, gf, poly_phases, phase_name,
-                w_period, &mut beam_r, &mut right_out,
+                w_period, &mut beam_r, right_out,
             );
         }
 

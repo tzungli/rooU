@@ -1,39 +1,38 @@
 # rooU（rooUpscaler）
 
-基於 **Rust + GPUI** 開發的獨立高音質升頻與串流音訊橋接程式，可接收 **AirPlay / DLNA** 或本機音訊來源，透過即時多相濾波器與 DSD 調變器處理後，輸出至 **本機 WASAPI 音效卡（獨占／共用）** 或串流至 **區網 DLNA 音響設備**。
+基於 **Rust + GPUI** 開發的獨立高音質升頻與串流音訊橋接程式，可接收 **AirPlay / DLNA**、**外部音訊擷取** 或 **本機音檔資料夾** 來源，透過即時多相濾波器與 DSD 調變器處理後，輸出至 **本機 WASAPI 音效卡（獨占／共用）** 或串流至 **區網 DLNA 音響設備**。
 
 ## 專案架構
 
-- `crates/roo-dsp` — 高精度多相 FIR / Hermite 升頻濾波器、線性／最小相位轉換、5 階／7 階 DSD 調變器、Dither、PEQ、捲積與即時串流管線（`RealtimeDspPipeline`）。
-- `crates/roo-decoder` — 本機音檔串流解碼（支援 `WAV`、`AIFF`、`FLAC`、`DSF`、ISO-BMFF CMAF）。
-- `crates/roo-output` — Windows WASAPI 獨占（Exclusive）與共用（Shared）輸出控制器及裝置探測。
-- `crates/roo-upscaler` — 原生 GPUI 桌面介面、統一音訊引擎（`AudioEngine`）、HTTP WAV/DSF 串流伺服器、DLNA `MediaRenderer` 接收端／控制端，以及 AirPlay 1 (`RAOP`) mDNS／RTSP／RTP 接收端。
+- `crates/roo-dsp` — 高精度多相 FIR / Hermite 升頻濾波器、線性／最小相位轉換、5 階／7 階／`ASDM5EC`／`ASDM7EC` DSD 調變器、Dither、PEQ、捲積與即時串流管線（`RealtimeDspPipeline`），支援 DSD 零配置緩衝與執行緒高優先權排程。
+- `crates/roo-decoder` — 本機與串流音檔解碼（支援 `WAV`、`AIFF`、`FLAC`、`DSF`、ISO-BMFF CMAF 及常見音訊格式）。
+- `crates/roo-output` — Windows WASAPI 獨占（Exclusive）與共用（Shared）輸出控制器、裝置探測與虛擬音效卡／系統音訊擷取。
+- `crates/roo-upscaler` — 原生 GPUI 桌面介面、統一音訊引擎（`AudioEngine`）、HTTP WAV/DSF/封面串流伺服器、DLNA `MediaRenderer` 接收端／控制端，以及 AirPlay 1 (`RAOP`) mDNS／RTSP／RTP 接收端。
 
-## 目前開發進度
+## 主要功能
 
-- **Step 1（已完成）**：
-  - 本機音檔串流解碼播放（`WAV` / `FLAC` / `DSF` / `AIFF`）。
-  - 整合 `roo-dsp` 升頻與調變選項：`原音直出 (1x)`、`PCM 2x (88.2 / 96 kHz)`、`PCM 4x (176.4 / 192 kHz)`、`DSD64 (DoP)`、`DSD64 / DSD128 / DSD256 (Native DSD)`、Headroom 與 5/7 階 DSD 調變器切換。
-  - 支援 Windows `WASAPI 獨占` 與 `WASAPI 共用` 模式切換及裝置格式探測。
-  - 潔淨白底 GPUI 桌面介面、向量圖示播放控制列與軟體圖示。
-- **Step 2（已完成）**：
-  - 內建 `axum` HTTP 即時串流伺服器（支援 `HEAD` / `GET`、`256 KB` 首部重播快取與背壓控制），可輸出 `audio/wav`（PCM / DoP）與 `audio/x-dsf`（Native DSD）位元流。
-  - 區網 SSDP `MediaRenderer` 探索與 UPnP `AVTransport` / `RenderingControl` 控制（播放、暫停、停止、音量與 DSD 能力偵測）。
-- **Step 3（已完成）**：
-  - 純 Rust 區網 `MediaRenderer:1` DLNA 接收端（多網卡 SSDP 廣播／回應、`AVTransport:1` / `RenderingControl:1` / `ConnectionManager:1` SOAP 處理）。
-  - 漸進式 HTTP 音訊串流讀取器與自動升頻橋接，支援從手機／電腦 DLNA 控制器接收音訊並升頻輸出至 `WASAPI` 或另一台 `DLNA` 音響設備。
-- **Step 4（已完成）**：
-  - 從零實作純 Rust AirPlay 1 (`RAOP`) 接收端：包含 `_raop._tcp.local.` mDNS 廣播回應（含離線 Goodbye 封包）、RTSP 工作階段交握（`OPTIONS` / `ANNOUNCE` / `SETUP` / `RECORD` / `SET_PARAMETER` / `GET_PARAMETER` / `FLUSH` / `TEARDOWN`）、NTP 校時回應、AES-128-CBC 解密、`ALAC` 與 16-bit `LPCM` 解碼、`DMAP` 曲目資訊解析，以及序列亂序重組 Jitter Buffer。
-  - 整合即時 `set_clock_drift_ppm` 閉迴路時鐘漂移補償（ASRC），可將接收的 AirPlay 串流即時升頻輸出至 `WASAPI` 獨占／共用或區網 `DLNA` 音響設備。
-  - 支援執行期動態載入 `raop_airport.key`（可置於執行檔同目錄、`%LOCALAPPDATA%\rooU\raop_airport.key` 或設定環境變數 `ROOU_RAOP_KEY_PEM`）；偵測到金鑰時自動廣播 `et=0,1`，未置放時以 `et=0` 待命（不含任何私有金鑰於版本庫中）。
-- **外部音訊擷取與背景工作列整合（已完成）**：
-  - 輸入來源新增「外部音訊擷取」，可擷取 Windows 虛擬音效卡（如 `VB-Audio Virtual Cable`）或系統 `WASAPI Loopback` 音訊，並透過即時時鐘漂移補償（ASRC）升頻輸出至 `WASAPI` 或 `DLNA` 音響。
-  - 新增「關閉至工作列」開關與 Windows 系統匣整合，開啟後點擊關閉視窗會最小化至工作列通知區持續背景運作，可點擊圖示或右鍵選單顯示視窗／結束程式。
-  - 自動將輸出模式、裝置選擇、DSP 升頻格式／濾波器／Headroom／調變器、音量與接收／工作列選項保存於 `%LOCALAPPDATA%\rooU\settings.json`，下次啟動自動還原。
+- **多來源輸入與播放佇列**：
+  - **開啟音檔資料夾**：自動掃描所選資料夾第一層支援音檔加入播放佇列，支援底部置中播放控制列（上一首、播放、暫停、停止、下一首）與播放佇列清單，自然播畢自動接續下一首。
+  - **`.dsf` 原生直通（無 DSP）**：播放本機 `.dsf` 檔時完全略過 PCM 解調與升頻運算，直接以 Native DSF（DLNA）或位元精準 DoP（WASAPI 獨占）輸出。
+  - **外部音訊擷取**：可擷取 Windows 麥克風／虛擬音源線（如 `VB-Audio Virtual Cable`），已自動過濾輸出裝置 Loopback 項目，並整合閉迴路時鐘漂移補償（ASRC）。
+- **高精度即時 DSP 升頻與調變**：
+  - **升頻／調變目標格式**：`原音直出 (1x)`、`PCM 2x (88.2 / 96 kHz)`、`PCM 4x (176.4 / 192 kHz)`、`DSD64 (DoP)`、`DSD64`、`DSD128`、`DSD256`、`DSD512`。
+  - **DSD 調變器**：支援 `5階`、`7階`、`ASDM5EC`、`ASDM7EC`，並可切換多款多相濾波器與 Headroom（`0.0 / -1.5 / -3.0 / -6.0 dB`）。
+- **DLNA 串流與控制端**：
+  - 內建 `axum` HTTP 串流伺服器，支援 WAV 24-bit（6-byte 幀對齊）與 Native DSF（8192-byte 區塊對齊）、嚴格 HTTP `Range` 防護、封面圖 `/cover/{token}` 推送（無專輯封面時自動顯示 `rooUpscaler` 圖示）。
+  - 強化對 EVERSOLO T8 等支援 Native DSD 機種之 UPnP 能力偵測，並於程式關閉時立即送出 UPnP `Stop` 指令讓音響即時停止播放。
+- **AirPlay 1 (`RAOP`) 與 DLNA 接收器**：
+  - 完整實作 `_raop._tcp.local.` mDNS、RTSP／RTP 解密（`ALAC` / 16-bit `LPCM`）、2 MiB UDP 接收緩衝與強化 Jitter Buffer 抗抖動。
+  - 若找不到 `raop_airport.key`（可置於執行檔同目錄、`%LOCALAPPDATA%\rooU\raop_airport.key` 或環境變數 `ROOU_RAOP_KEY_PEM`），啟動 AirPlay 接收器時將自動下載並儲存至執行檔同目錄。
+  - 內建純 Rust `MediaRenderer:1` DLNA 接收器，搭配專屬寫檔執行緒之漸進式 HTTP 音訊快取讀取器，降低高解析串流斷續風險。
+- **系統整合與效能最佳化**：
+  - Windows MMCSS `"Pro Audio"` 執行緒優先權註冊、共用 HTTP 連線池、UI 待機自適應輪詢。
+  - 支援單一實例保護、「關閉至工作列」系統匣常駐運作，以及設定自動儲存／還原（`%LOCALAPPDATA%\rooU\settings.json`）。
 
 ## 建置與測試
 
 ```powershell
 cargo test -p roo-upscaler -p roo-output -p roo-decoder
-cargo run -p roo-upscaler
+cargo test -p roo-dsp -- --skip test_asdm_ec_benchmarks --skip test_asdm7ec_super512_benchmark
+cargo build --release -p roo-upscaler
 ```

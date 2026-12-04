@@ -4663,7 +4663,6 @@ name = "roo-dsp"
 version = "0.1.0"
 dependencies = [
  "approx",
- "rand 0.8.8",
  "rustfft",
  "serde",
  "serde_json",
@@ -4685,7 +4684,7 @@ dependencies = [
 
 [[package]]
 name = "roo-upscaler"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -6108,9 +6107,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

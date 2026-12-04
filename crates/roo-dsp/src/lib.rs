@@ -37,7 +37,20 @@ pub fn set_macos_dsp_thread_qos() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+#[inline]
+pub fn set_macos_dsp_thread_qos() {
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[inline]
 pub fn set_macos_dsp_thread_qos() {}
 

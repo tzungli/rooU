@@ -26,6 +26,7 @@ pub struct DlnaDevice {
     pub rendering_control_url: Option<String>,
     pub rendering_control_service_type: String,
     pub connection_manager_url: Option<String>,
+    pub connection_manager_service_type: String,
     pub supports_dsd: bool,
 }
 
@@ -205,7 +206,7 @@ pub fn parse_device_description(location: &str, xml: &str) -> Option<DlnaDevice>
 
     let mut av_url: Option<(String, String)> = None;
     let mut rc_url: Option<(String, String)> = None;
-    let mut cm_url: Option<String> = None;
+    let mut cm_url: Option<(String, String)> = None;
     let mut friendly_name = String::new();
     let mut model = String::new();
     let mut manufacturer = String::new();
@@ -272,7 +273,7 @@ pub fn parse_device_description(location: &str, xml: &str) -> Option<DlnaDevice>
                 } else if low.contains("renderingcontrol") && rc_url.is_none() {
                     rc_url = Some((resolved_str, svc_type));
                 } else if low.contains("connectionmanager") && cm_url.is_none() {
-                    cm_url = Some(resolved_str);
+                    cm_url = Some((resolved_str, svc_type));
                 }
             }
             _ => {}
@@ -305,12 +306,84 @@ pub fn parse_device_description(location: &str, xml: &str) -> Option<DlnaDevice>
         rendering_control_service_type: rc_url
             .map(|(_, t)| t)
             .unwrap_or_else(|| RENDERING_CONTROL_TYPE.to_string()),
-        connection_manager_url: cm_url,
+        connection_manager_url: cm_url.as_ref().map(|(u, _)| u.clone()),
+        connection_manager_service_type: cm_url
+            .map(|(_, t)| t)
+            .unwrap_or_else(|| CONNECTION_MANAGER_TYPE.to_string()),
         supports_dsd: false,
     })
 }
 
-async fn check_renderer_dsd_support(client: &reqwest::Client, cm_url: &str) -> bool {
+pub(crate) fn sink_protocol_info_supports_dsd(xml: &str) -> bool {
+    let sink = extract_xml_tag(xml, "Sink").unwrap_or_else(|| xml.to_string());
+    let low = sink.to_ascii_lowercase();
+    low.contains("audio/x-dsf")
+        || low.contains("audio/dsf")
+        || low.contains("audio/x-dsd")
+        || low.contains("audio/dsd")
+        || low.contains("audio/x-dff")
+        || low.contains("audio/dff")
+        || low.contains("audio/x-sony-dsf")
+        || low.contains("audio/x-sony-dff")
+        || low.contains("audio/dsdiff")
+        || low.contains("dsf")
+        || low.contains("dff")
+        || low.contains("dsd")
+        || low.contains("http-get:*:*:*")
+        || low.contains("http-get:*:audio/*:*")
+}
+
+pub(crate) fn device_known_dsd_capable(dev: &DlnaDevice) -> bool {
+    let combined = format!(
+        "{} {} {}",
+        dev.manufacturer.to_ascii_lowercase(),
+        dev.model.to_ascii_lowercase(),
+        dev.name.to_ascii_lowercase()
+    );
+    const KNOWN_DSD_KEYWORDS: &[&str] = &[
+        "eversolo",
+        "zidoo",
+        "lumin",
+        "auralic",
+        "fiio",
+        "hiby",
+        "cayin",
+        "shanling",
+        "gustard",
+        "holo",
+        "hifi rose",
+        "matrix audio",
+        "smsl",
+        "topping",
+        "teac",
+        "esoteric",
+        "marantz",
+        "denon",
+        "cambridge",
+        "ifi",
+        "silent angel",
+        "sotm",
+        "aurender",
+        "innuos",
+        "volumio",
+        "moode",
+        "upmpdcli",
+        "jplay",
+        "hqplayer",
+    ];
+    KNOWN_DSD_KEYWORDS.iter().any(|kw| combined.contains(kw))
+}
+
+async fn check_renderer_dsd_support(
+    client: &reqwest::Client,
+    cm_url: &str,
+    cm_svc_type: &str,
+) -> bool {
+    let svc = if cm_svc_type.trim().is_empty() {
+        CONNECTION_MANAGER_TYPE
+    } else {
+        cm_svc_type
+    };
     let body = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -318,13 +391,13 @@ async fn check_renderer_dsd_support(client: &reqwest::Client, cm_url: &str) -> b
     <u:GetProtocolInfo xmlns:u="{}"/>
   </s:Body>
 </s:Envelope>"#,
-        CONNECTION_MANAGER_TYPE
+        svc
     );
     let Ok(resp) = client
         .post(cm_url)
         .header("Content-Type", "text/xml; charset=\"utf-8\"")
-        .header("SOAPAction", format!("\"{}#GetProtocolInfo\"", CONNECTION_MANAGER_TYPE))
-        .timeout(Duration::from_millis(1200))
+        .header("SOAPAction", format!("\"{}#GetProtocolInfo\"", svc))
+        .timeout(Duration::from_millis(2000))
         .body(body)
         .send()
         .await
@@ -334,11 +407,22 @@ async fn check_renderer_dsd_support(client: &reqwest::Client, cm_url: &str) -> b
     let Ok(text) = resp.text().await else {
         return false;
     };
-    let low = text.to_ascii_lowercase();
-    low.contains("audio/x-dsf") || low.contains("audio/dsf") || low.contains("audio/dsd")
+    sink_protocol_info_supports_dsd(&text)
 }
 
+#[allow(dead_code)]
 pub async fn discover_dlna_renderers(wait_dur: Duration) -> Vec<DlnaDevice> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    discover_dlna_renderers_with_client(&client, wait_dur).await
+}
+
+pub async fn discover_dlna_renderers_with_client(
+    client: &reqwest::Client,
+    wait_dur: Duration,
+) -> Vec<DlnaDevice> {
     let mut ifaces = list_local_ipv4_interfaces();
     if ifaces.is_empty() {
         ifaces.push(Ipv4Addr::UNSPECIFIED);
@@ -358,20 +442,19 @@ pub async fn discover_dlna_renderers(wait_dur: Duration) -> Vec<DlnaDevice> {
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
     let mut fetch_tasks = tokio::task::JoinSet::new();
     for loc in unique_locations {
         let c = client.clone();
         fetch_tasks.spawn(async move {
-            let resp = c.get(&loc).send().await.ok()?;
+            let resp = c.get(&loc).timeout(Duration::from_secs(3)).send().await.ok()?;
             let xml = resp.text().await.ok()?;
             let mut dev = parse_device_description(&loc, &xml)?;
-            if let Some(cm_url) = dev.connection_manager_url.as_deref() {
-                dev.supports_dsd = check_renderer_dsd_support(&c, cm_url).await;
+            if device_known_dsd_capable(&dev) {
+                dev.supports_dsd = true;
+            } else if let Some(cm_url) = dev.connection_manager_url.as_deref() {
+                dev.supports_dsd =
+                    check_renderer_dsd_support(&c, cm_url, &dev.connection_manager_service_type)
+                        .await;
             }
             Some(dev)
         });
@@ -489,13 +572,22 @@ impl UpnpClient {
         stream_url: &str,
         title: &str,
         protocol_info: &str,
+        cover_url: Option<&str>,
     ) -> Result<()> {
         let escaped_url = xml_escape(stream_url);
         let escaped_title = xml_escape(title);
         let escaped_proto = xml_escape(protocol_info);
+        let cover_tag = cover_url
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(|u| {
+                let escaped_cover = xml_escape(u);
+                format!("<upnp:albumArtURI>{}</upnp:albumArtURI>", escaped_cover)
+            })
+            .unwrap_or_default();
         let didl = format!(
-            r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>{}</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo="{}">{}</res></item></DIDL-Lite>"#,
-            escaped_title, escaped_proto, escaped_url
+            r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/"><item id="0" parentID="-1" restricted="1"><dc:title>{}</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class>{}<res protocolInfo="{}">{}</res></item></DIDL-Lite>"#,
+            escaped_title, cover_tag, escaped_proto, escaped_url
         );
         let args = format!(
             "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",
@@ -668,5 +760,48 @@ mod tests {
     #[test]
     fn test_xml_escape() {
         assert_eq!(xml_escape("A & B <1>"), "A &amp; B &lt;1&gt;");
+    }
+
+    #[test]
+    fn test_sink_protocol_info_supports_dsd_variants() {
+        let dsd_xml = "<Envelope><Body><GetProtocolInfoResponse><Sink>http-get:*:audio/wav:*,http-get:*:audio/x-dsd:*</Sink></GetProtocolInfoResponse></Body></Envelope>";
+        assert!(sink_protocol_info_supports_dsd(dsd_xml));
+
+        let dff_xml = "<GetProtocolInfoResponse><Sink>http-get:*:audio/x-dff:*</Sink></GetProtocolInfoResponse>";
+        assert!(sink_protocol_info_supports_dsd(dff_xml));
+
+        let wildcard_xml = "<GetProtocolInfoResponse><Sink>http-get:*:audio/wav:*,http-get:*:*:*</Sink></GetProtocolInfoResponse>";
+        assert!(sink_protocol_info_supports_dsd(wildcard_xml));
+
+        let pcm_only_xml = "<GetProtocolInfoResponse><Sink>http-get:*:audio/wav:*,http-get:*:audio/flac:*</Sink></GetProtocolInfoResponse>";
+        assert!(!sink_protocol_info_supports_dsd(pcm_only_xml));
+    }
+
+    #[test]
+    fn test_device_known_dsd_capable_detects_eversolo_t8() {
+        let t8 = DlnaDevice {
+            udn: "uuid:t8".to_string(),
+            name: "T8".to_string(),
+            model: "T8".to_string(),
+            manufacturer: "EVERSOLO".to_string(),
+            ip: "192.168.1.88".to_string(),
+            location: "http://192.168.1.88:49152/description.xml".to_string(),
+            av_transport_url: "http://192.168.1.88:49152/upnp/control/AVTransport1".to_string(),
+            av_transport_service_type: AV_TRANSPORT_TYPE.to_string(),
+            rendering_control_url: None,
+            rendering_control_service_type: RENDERING_CONTROL_TYPE.to_string(),
+            connection_manager_url: None,
+            connection_manager_service_type: CONNECTION_MANAGER_TYPE.to_string(),
+            supports_dsd: false,
+        };
+        assert!(device_known_dsd_capable(&t8));
+
+        let generic = DlnaDevice {
+            name: "Living Room Speaker".to_string(),
+            model: "Mini".to_string(),
+            manufacturer: "Generic".to_string(),
+            ..t8
+        };
+        assert!(!device_known_dsd_capable(&generic));
     }
 }

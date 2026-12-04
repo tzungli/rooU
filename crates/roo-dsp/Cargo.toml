@@ -5,7 +5,6 @@ edition = "2021"
 
 [dependencies]
 serde = { workspace = true }
-rand = { workspace = true }
 rustfft = { workspace = true }
 
 [dev-dependencies]

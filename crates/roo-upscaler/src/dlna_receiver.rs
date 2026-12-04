@@ -23,12 +23,14 @@ pub enum DlnaRxCommand {
         title: String,
         artist: String,
         album: String,
+        cover_url: Option<String>,
     },
     QueueNext {
         uri: String,
         title: String,
         artist: String,
         album: String,
+        cover_url: Option<String>,
     },
     Play {
         session_id: u64,
@@ -266,7 +268,7 @@ impl DlnaReceiverController {
             "SetAVTransportURI" => {
                 let uri = extract_xml_text(body, "CurrentURI").unwrap_or_default();
                 let meta = extract_xml_text(body, "CurrentURIMetaData").unwrap_or_default();
-                let (title, artist, album) = parse_didl_metadata(&meta, &uri);
+                let (title, artist, album, cover_url) = parse_didl_metadata(&meta, &uri);
 
                 let sid = {
                     let mut st = self.state.lock().unwrap();
@@ -287,6 +289,7 @@ impl DlnaReceiverController {
                         title,
                         artist,
                         album,
+                        cover_url,
                     });
                 }
                 soap_ok(svc, "SetAVTransportURI", "")
@@ -294,7 +297,7 @@ impl DlnaReceiverController {
             "SetNextAVTransportURI" => {
                 let uri = extract_xml_text(body, "NextURI").unwrap_or_default();
                 let meta = extract_xml_text(body, "NextURIMetaData").unwrap_or_default();
-                let (title, artist, album) = parse_didl_metadata(&meta, &uri);
+                let (title, artist, album, cover_url) = parse_didl_metadata(&meta, &uri);
 
                 {
                     let mut st = self.state.lock().unwrap();
@@ -307,6 +310,7 @@ impl DlnaReceiverController {
                         title,
                         artist,
                         album,
+                        cover_url,
                     });
                 }
                 soap_ok(svc, "SetNextAVTransportURI", "")
@@ -496,10 +500,11 @@ fn extract_xml_text(xml: &str, tag_local_name: &str) -> Option<String> {
     None
 }
 
-fn parse_didl_metadata(didl_xml: &str, fallback_uri: &str) -> (String, String, String) {
+fn parse_didl_metadata(didl_xml: &str, fallback_uri: &str) -> (String, String, String, Option<String>) {
     let mut title = String::new();
     let mut artist = String::new();
     let mut album = String::new();
+    let mut cover_url: Option<String> = None;
 
     if let Ok(doc) = roxmltree::Document::parse(didl_xml) {
         for node in doc.descendants().filter(|n| n.is_element()) {
@@ -512,6 +517,12 @@ fn parse_didl_metadata(didl_xml: &str, fallback_uri: &str) -> (String, String, S
                 }
                 "album" if album.is_empty() => {
                     album = node.text().unwrap_or_default().trim().to_string();
+                }
+                "albumArtURI" | "icon" if cover_url.is_none() => {
+                    let u = node.text().unwrap_or_default().trim();
+                    if !u.is_empty() {
+                        cover_url = Some(u.to_string());
+                    }
                 }
                 _ => {}
             }
@@ -528,7 +539,7 @@ fn parse_didl_metadata(didl_xml: &str, fallback_uri: &str) -> (String, String, S
             .unwrap_or("DLNA Stream")
             .to_string();
     }
-    (title, artist, album)
+    (title, artist, album, cover_url)
 }
 
 fn soap_ok(service_type: &str, action: &str, inner: &str) -> DlnaHttpResponse {

@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -31,6 +31,10 @@ impl Drop for SharedDownload {
 pub struct ProgressiveHttpReader {
     file: File,
     pos: u64,
+    file_pos: u64,
+    cache: Vec<u8>,
+    cache_start: u64,
+    cache_len: usize,
     known_len: Option<u64>,
     shared: Arc<SharedDownload>,
     stop_flag: Arc<AtomicBool>,
@@ -47,6 +51,19 @@ impl Read for ProgressiveHttpReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
+        }
+        if self.stop_flag.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+
+        let cache_end = self.cache_start.saturating_add(self.cache_len as u64);
+        if self.pos >= self.cache_start && self.pos < cache_end {
+            let off = (self.pos - self.cache_start) as usize;
+            let avail_cached = self.cache_len - off;
+            let n = avail_cached.min(buf.len());
+            buf[..n].copy_from_slice(&self.cache[off..off + n]);
+            self.pos += n as u64;
+            return Ok(n);
         }
 
         let avail = loop {
@@ -70,11 +87,28 @@ impl Read for ProgressiveHttpReader {
                 .unwrap();
         };
 
-        self.file.seek(SeekFrom::Start(self.pos))?;
-        let max_read = (buf.len() as u64).min(avail) as usize;
-        let n = self.file.read(&mut buf[..max_read])?;
-        self.pos += n as u64;
-        Ok(n)
+        if self.file_pos != self.pos {
+            self.file.seek(SeekFrom::Start(self.pos))?;
+            self.file_pos = self.pos;
+        }
+
+        if buf.len() < self.cache.len() {
+            let to_cache = (self.cache.len() as u64).min(avail) as usize;
+            let n_read = self.file.read(&mut self.cache[..to_cache])?;
+            self.file_pos += n_read as u64;
+            self.cache_start = self.pos;
+            self.cache_len = n_read;
+            let n = n_read.min(buf.len());
+            buf[..n].copy_from_slice(&self.cache[..n]);
+            self.pos += n as u64;
+            Ok(n)
+        } else {
+            let max_read = (buf.len() as u64).min(avail) as usize;
+            let n = self.file.read(&mut buf[..max_read])?;
+            self.file_pos += n as u64;
+            self.pos += n as u64;
+            Ok(n)
+        }
     }
 }
 
@@ -154,13 +188,11 @@ fn infer_extension(url: &str, content_type: Option<&str>) -> Option<String> {
 
 pub fn open_http_audio_stream(
     runtime: &tokio::runtime::Runtime,
+    client: &reqwest::Client,
     url: &str,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<(ProgressiveHttpReader, Option<u64>, Option<String>)> {
     let url_str = url.to_string();
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
-        .build()?;
 
     let mut resp = runtime.block_on(async {
         client
@@ -189,7 +221,7 @@ pub fn open_http_audio_stream(
         seq
     ));
 
-    let mut writer = OpenOptions::new()
+    let writer_file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
@@ -208,42 +240,117 @@ pub fn open_http_audio_stream(
         abort: AtomicBool::new(false),
     });
 
+    enum WriteMsg {
+        Chunk(bytes::Bytes),
+        Eof,
+        Err(String),
+    }
+
+    let (w_tx, w_rx) = std::sync::mpsc::sync_channel::<WriteMsg>(64);
+    let wr_shared = Arc::clone(&shared);
+    let wr_stop = Arc::clone(&stop_flag);
+    std::thread::Builder::new()
+        .name("roou-dlna-cache-writer".to_string())
+        .spawn(move || {
+            let mut bw = BufWriter::with_capacity(64 * 1024, writer_file);
+            while let Ok(msg) = w_rx.recv() {
+                if wr_stop.load(Ordering::SeqCst) || wr_shared.abort.load(Ordering::SeqCst) {
+                    let mut g = wr_shared.state.lock().unwrap();
+                    g.finished = true;
+                    wr_shared.cvar.notify_all();
+                    return;
+                }
+                match msg {
+                    WriteMsg::Chunk(bytes) => {
+                        let mut written_batch = bytes.len() as u64;
+                        if let Err(e) = bw.write_all(&bytes) {
+                            let mut g = wr_shared.state.lock().unwrap();
+                            g.error = Some(format!("temp write error: {}", e));
+                            g.finished = true;
+                            wr_shared.cvar.notify_all();
+                            return;
+                        }
+                        let mut saw_end: Option<Option<String>> = None;
+                        while let Ok(next_msg) = w_rx.try_recv() {
+                            match next_msg {
+                                WriteMsg::Chunk(more) => {
+                                    written_batch += more.len() as u64;
+                                    if let Err(e) = bw.write_all(&more) {
+                                        let mut g = wr_shared.state.lock().unwrap();
+                                        g.error = Some(format!("temp write error: {}", e));
+                                        g.finished = true;
+                                        wr_shared.cvar.notify_all();
+                                        return;
+                                    }
+                                }
+                                WriteMsg::Eof => {
+                                    saw_end = Some(None);
+                                    break;
+                                }
+                                WriteMsg::Err(err) => {
+                                    saw_end = Some(Some(err));
+                                    break;
+                                }
+                            }
+                        }
+                        let _ = bw.flush();
+                        let mut g = wr_shared.state.lock().unwrap();
+                        g.downloaded_len += written_batch;
+                        if let Some(end_err) = saw_end {
+                            if let Some(err) = end_err {
+                                g.error = Some(err);
+                            }
+                            g.finished = true;
+                            wr_shared.cvar.notify_all();
+                            return;
+                        }
+                        wr_shared.cvar.notify_all();
+                    }
+                    WriteMsg::Eof => {
+                        let _ = bw.flush();
+                        let mut g = wr_shared.state.lock().unwrap();
+                        g.finished = true;
+                        wr_shared.cvar.notify_all();
+                        return;
+                    }
+                    WriteMsg::Err(err) => {
+                        let _ = bw.flush();
+                        let mut g = wr_shared.state.lock().unwrap();
+                        g.error = Some(err);
+                        g.finished = true;
+                        wr_shared.cvar.notify_all();
+                        return;
+                    }
+                }
+            }
+            let _ = bw.flush();
+            let mut g = wr_shared.state.lock().unwrap();
+            g.finished = true;
+            wr_shared.cvar.notify_all();
+        })
+        .context("spawn http cache writer thread")?;
+
     let dl_shared = Arc::clone(&shared);
     let dl_stop = Arc::clone(&stop_flag);
     runtime.spawn(async move {
         loop {
             if dl_stop.load(Ordering::SeqCst) || dl_shared.abort.load(Ordering::SeqCst) {
-                let mut g = dl_shared.state.lock().unwrap();
-                g.finished = true;
-                dl_shared.cvar.notify_all();
+                let _ = w_tx.send(WriteMsg::Eof);
                 return;
             }
 
             match resp.chunk().await {
                 Ok(Some(bytes)) => {
-                    if let Err(e) = writer.write_all(&bytes) {
-                        let mut g = dl_shared.state.lock().unwrap();
-                        g.error = Some(format!("temp write error: {}", e));
-                        g.finished = true;
-                        dl_shared.cvar.notify_all();
+                    if w_tx.send(WriteMsg::Chunk(bytes)).is_err() {
                         return;
                     }
-                    let mut g = dl_shared.state.lock().unwrap();
-                    g.downloaded_len += bytes.len() as u64;
-                    dl_shared.cvar.notify_all();
                 }
                 Ok(None) => {
-                    let _ = writer.flush();
-                    let mut g = dl_shared.state.lock().unwrap();
-                    g.finished = true;
-                    dl_shared.cvar.notify_all();
+                    let _ = w_tx.send(WriteMsg::Eof);
                     return;
                 }
                 Err(e) => {
-                    let mut g = dl_shared.state.lock().unwrap();
-                    g.error = Some(format!("HTTP stream error: {}", e));
-                    g.finished = true;
-                    dl_shared.cvar.notify_all();
+                    let _ = w_tx.send(WriteMsg::Err(format!("HTTP stream error: {}", e)));
                     return;
                 }
             }
@@ -257,7 +364,7 @@ pub fn open_http_audio_stream(
             bail!("HTTP stream canceled");
         }
         let guard = shared.state.lock().unwrap();
-        if guard.downloaded_len >= 65_536 || guard.finished {
+        if guard.downloaded_len >= 512 * 1024 || guard.finished {
             if let Some(ref err) = guard.error {
                 if guard.downloaded_len == 0 {
                     bail!("{}", err);
@@ -278,6 +385,10 @@ pub fn open_http_audio_stream(
         ProgressiveHttpReader {
             file: reader_file,
             pos: 0,
+            file_pos: 0,
+            cache: vec![0u8; 65_536],
+            cache_start: 0,
+            cache_len: 0,
             known_len,
             shared,
             stop_flag,
@@ -354,8 +465,9 @@ mod tests {
         });
 
         let stop = Arc::new(AtomicBool::new(false));
+        let client = reqwest::Client::new();
         let url = format!("http://127.0.0.1:{}/test.wav", port);
-        let (reader, known_len, ext) = open_http_audio_stream(&rt, &url, stop).unwrap();
+        let (reader, known_len, ext) = open_http_audio_stream(&rt, &client, &url, stop).unwrap();
         assert_eq!(ext.as_deref(), Some("wav"));
 
         let mut decoded_frames = 0usize;

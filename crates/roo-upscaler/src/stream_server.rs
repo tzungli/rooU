@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -23,6 +23,7 @@ use crate::dlna_receiver::DlnaReceiverController;
 const STREAM_ALIGN_LCM: usize = 24_576;
 const HEAD_CACHE_CAP: usize = 64 * STREAM_ALIGN_LCM;
 const STREAM_CHUNK_BYTES: usize = 2 * STREAM_ALIGN_LCM;
+const DEFAULT_COVER_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamKind {
@@ -238,6 +239,7 @@ impl LiveHttpStream {
 struct ServerState {
     active_stream: Arc<Mutex<Option<Arc<LiveHttpStream>>>>,
     dlna_rx: Arc<Mutex<Option<Arc<DlnaReceiverController>>>>,
+    active_cover: Arc<RwLock<(Vec<u8>, &'static str)>>,
 }
 
 pub struct StreamServer {
@@ -256,6 +258,7 @@ impl StreamServer {
         let state = ServerState {
             active_stream: Arc::new(Mutex::new(None)),
             dlna_rx: Arc::new(Mutex::new(None)),
+            active_cover: Arc::new(RwLock::new((DEFAULT_COVER_PNG.to_vec(), "image/png"))),
         };
         let server = Arc::new(Self {
             port,
@@ -267,6 +270,10 @@ impl StreamServer {
             .route(
                 "/stream/{token}/{filename}",
                 get(handle_stream_request).head(handle_stream_request),
+            )
+            .route(
+                "/cover/{token}",
+                get(handle_cover_request).head(handle_cover_request),
             )
             .route("/dlna-rx/device.xml", get(handle_dlna_rx_device_xml))
             .route("/dlna-rx/scpd/{name}", get(handle_dlna_rx_scpd))
@@ -294,6 +301,14 @@ impl StreamServer {
 
     pub fn set_dlna_receiver(&self, rx: Arc<DlnaReceiverController>) {
         *self.state.dlna_rx.lock().unwrap() = Some(rx);
+    }
+
+    pub fn set_cover_art(&self, data: Option<(Vec<u8>, &'static str)>) {
+        let next = match data {
+            Some((bytes, mime)) if !bytes.is_empty() => (bytes, mime),
+            _ => (DEFAULT_COVER_PNG.to_vec(), "image/png"),
+        };
+        *self.state.active_cover.write().unwrap() = next;
     }
 
     pub fn create_stream(&self, kind: StreamKind, max_ring_bytes: usize) -> Arc<LiveHttpStream> {
@@ -432,6 +447,26 @@ async fn handle_dlna_rx_control(
 ) -> Response {
     let path = format!("/dlna-rx/control/{}", svc);
     dispatch_dlna_rx(&state, &method, &path, &headers, &body)
+}
+
+async fn handle_cover_request(method: Method, State(state): State<ServerState>) -> Response {
+    let (bytes, mime) = state.active_cover.read().unwrap().clone();
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    if let Ok(len_val) = HeaderValue::from_str(&bytes.len().to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp_headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+
+    if method == Method::HEAD {
+        (StatusCode::OK, resp_headers, Body::empty()).into_response()
+    } else {
+        (StatusCode::OK, resp_headers, Body::from(bytes)).into_response()
+    }
 }
 
 async fn handle_dlna_rx_event(
@@ -696,6 +731,51 @@ mod tests {
                 assert!(block[..4096].iter().all(|&b| b == expected_l));
                 assert!(block[4096..].iter().all(|&b| b == expected_r));
             }
+        });
+    }
+
+    #[test]
+    fn test_http_server_serves_default_and_custom_cover_art() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = StreamServer::start(&rt, 0).unwrap();
+        let url = format!("http://127.0.0.1:{}/cover/s-1", server.port());
+
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let resp = client.get(&url).send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("image/png")
+            );
+            let default_bytes = resp.bytes().await.unwrap();
+            assert_eq!(default_bytes.as_ref(), DEFAULT_COVER_PNG);
+
+            let custom_jpg = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x11, 0x22];
+            server.set_cover_art(Some((custom_jpg.clone(), "image/jpeg")));
+            let resp2 = client.get(&url).send().await.unwrap();
+            assert_eq!(resp2.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                resp2
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("image/jpeg")
+            );
+            let got = resp2.bytes().await.unwrap();
+            assert_eq!(got.as_ref(), custom_jpg.as_slice());
+
+            server.set_cover_art(None);
+            let resp3 = client.get(&url).send().await.unwrap();
+            assert_eq!(
+                resp3
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("image/png")
+            );
         });
     }
 }

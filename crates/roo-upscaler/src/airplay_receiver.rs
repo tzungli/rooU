@@ -49,6 +49,11 @@ pub enum AirPlayRxCommand {
         artist: String,
         album: String,
     },
+    CoverArt {
+        session_id: u64,
+        mime: &'static str,
+        data: Vec<u8>,
+    },
     Volume(f64),
     StopStream {
         session_id: u64,
@@ -189,6 +194,66 @@ fn parse_pkcs1_key_flexible(pem: &str) -> Result<RsaPrivateKey> {
     RsaPrivateKey::from_pkcs1_der(&der).map_err(|e| anyhow!("PKCS#1 DER parse failed: {}", e))
 }
 
+const DEFAULT_RAOP_KEY_URL: &str =
+    "https://raw.githubusercontent.com/juhovh/shairplay/master/airport.key";
+
+fn download_raop_rsa_key_to_path(dest: &std::path::Path) -> Option<RsaPrivateKey> {
+    let url = std::env::var("ROOU_RAOP_KEY_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_RAOP_KEY_URL.to_string());
+
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+
+    let resp = match client.get(&url).send() {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            tracing::warn!("Failed to download raop_airport.key from {}: HTTP {}", url, r.status());
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!("Failed to download raop_airport.key from {}: {}", url, e);
+            return None;
+        }
+    };
+
+    let pem = match resp.text() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!("Failed to read downloaded raop_airport.key body: {}", e);
+            return None;
+        }
+    };
+
+    let key = match parse_pkcs1_key_flexible(&pem) {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!("Downloaded raop_airport.key failed PKCS#1 parse: {}", e);
+            return None;
+        }
+    };
+
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    match std::fs::write(dest, pem.as_bytes()) {
+        Ok(()) => tracing::info!("Downloaded and saved raop_airport.key to {}", dest.display()),
+        Err(e) => tracing::warn!(
+            "Parsed downloaded raop_airport.key, but failed to save to {}: {}",
+            dest.display(),
+            e
+        ),
+    }
+
+    Some(key)
+}
+
 fn load_raop_rsa_key() -> Option<RsaPrivateKey> {
     for env_key in ["ROOU_RAOP_KEY_PEM", "ROOPLAYER_RAOP_KEY_PEM"] {
         if let Ok(pem) = std::env::var(env_key) {
@@ -199,11 +264,13 @@ fn load_raop_rsa_key() -> Option<RsaPrivateKey> {
         }
     }
 
+    let exe_key_path = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("raop_airport.key")));
+
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("raop_airport.key"));
-        }
+    if let Some(ref path) = exe_key_path {
+        candidates.push(path.clone());
     }
     candidates.push(PathBuf::from("raop_airport.key"));
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
@@ -235,8 +302,13 @@ fn load_raop_rsa_key() -> Option<RsaPrivateKey> {
         }
     }
 
+    let dest = exe_key_path.unwrap_or_else(|| PathBuf::from("raop_airport.key"));
+    if let Some(k) = download_raop_rsa_key_to_path(&dest) {
+        return Some(k);
+    }
+
     tracing::info!(
-        "No raop_airport.key found; advertising et=0 (unencrypted AirPlay senders supported)"
+        "No raop_airport.key found or downloaded; advertising et=0 (unencrypted AirPlay senders supported)"
     );
     None
 }
@@ -375,7 +447,7 @@ impl AirPlayReceiverController {
             stream_seq: Arc::new(AtomicU64::new(0)),
             flush_epoch: Arc::new(AtomicU64::new(0)),
             status: Arc::new(RwLock::new(AirPlayRxState::default())),
-            pcm_queue: Arc::new(AirPlayPcmQueue::new(128)),
+            pcm_queue: Arc::new(AirPlayPcmQueue::new(256)),
             cmd_tx: Arc::new(Mutex::new(None)),
             thread_handle: Arc::new(Mutex::new(None)),
         }
@@ -405,14 +477,10 @@ impl AirPlayReceiverController {
         *self.stop_flag.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&stop);
         *self.cmd_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd_tx);
 
-        let rsa_key = load_raop_rsa_key().map(Arc::new);
-        let has_rsa_key = rsa_key.is_some();
-
         {
             let mut st = self.status.write().unwrap_or_else(|e| e.into_inner());
             st.enabled = true;
             st.running = true;
-            st.has_rsa_key = has_rsa_key;
         }
 
         let ctrl = self.clone();
@@ -420,6 +488,12 @@ impl AirPlayReceiverController {
         let handle = std::thread::Builder::new()
             .name("roo-airplay-rtsp".to_string())
             .spawn(move || {
+                let rsa_key = load_raop_rsa_key().map(Arc::new);
+                let has_rsa_key = rsa_key.is_some();
+                if let Ok(mut st) = ctrl.status.write() {
+                    st.has_rsa_key = has_rsa_key;
+                }
+
                 let rt = match tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .enable_all()
@@ -752,8 +826,7 @@ async fn handle_rtsp_client(
                 let init_epoch = ctrl.flush_epoch.fetch_add(1, Ordering::SeqCst) + 1;
                 ctrl.pcm_queue.start_session(sid, init_epoch);
 
-                let audio_sock = UdpSocket::bind("0.0.0.0:0").await?;
-                let _ = socket2::SockRef::from(&audio_sock).set_recv_buffer_size(512 * 1024);
+                let audio_sock = bind_udp_socket_with_recv_buf(2 * 1024 * 1024)?;
                 let ctrl_sock = UdpSocket::bind("0.0.0.0:0").await?;
                 let time_sock = UdpSocket::bind("0.0.0.0:0").await?;
 
@@ -857,6 +930,17 @@ async fn handle_rtsp_client(
                         title,
                         artist,
                         album,
+                    });
+                } else if ctype.starts_with("image/") && !body.is_empty() {
+                    let mime = if ctype.contains("png") {
+                        "image/png"
+                    } else {
+                        "image/jpeg"
+                    };
+                    ctrl.emit(AirPlayRxCommand::CoverArt {
+                        session_id: active_session_id,
+                        mime,
+                        data: body,
                     });
                 }
             }
@@ -977,11 +1061,25 @@ async fn run_control_loop(sock: UdpSocket, stop: Arc<AtomicBool>) {
     }
 }
 
-const JITTER_PREBUFFER_PKTS: usize = 24;
-const JITTER_PREBUFFER_MAX_WAIT: Duration = Duration::from_millis(300);
-const JITTER_GAP_WAIT: Duration = Duration::from_millis(35);
-const JITTER_MAX_AHEAD_PKTS: usize = 6;
-const JITTER_MAX_QUEUE_PKTS: usize = 160;
+const JITTER_PREBUFFER_PKTS: usize = 40;
+const JITTER_PREBUFFER_MAX_WAIT: Duration = Duration::from_millis(450);
+const JITTER_GAP_WAIT: Duration = Duration::from_millis(120);
+const JITTER_MAX_AHEAD_PKTS: usize = 24;
+const JITTER_MAX_QUEUE_PKTS: usize = 256;
+
+fn bind_udp_socket_with_recv_buf(recv_buf_bytes: usize) -> Result<UdpSocket> {
+    let sock = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    let _ = sock.set_recv_buffer_size(recv_buf_bytes);
+    sock.set_nonblocking(true)?;
+    let addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
+    sock.bind(&addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    Ok(UdpSocket::from_std(std_sock)?)
+}
 
 /// Sequence-ordered RTP jitter buffer with wrap-around safe `u16` ordering.
 pub struct RtpJitterBuffer {
