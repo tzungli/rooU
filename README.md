@@ -26,6 +26,9 @@
   - 從零實作純 Rust AirPlay 1 (`RAOP`) 接收端：包含 `_raop._tcp.local.` mDNS 廣播回應（含離線 Goodbye 封包）、RTSP 工作階段交握（`OPTIONS` / `ANNOUNCE` / `SETUP` / `RECORD` / `SET_PARAMETER` / `GET_PARAMETER` / `FLUSH` / `TEARDOWN`）、NTP 校時回應、AES-128-CBC 解密、`ALAC` 與 16-bit `LPCM` 解碼、`DMAP` 曲目資訊解析，以及序列亂序重組 Jitter Buffer。
   - 整合即時 `set_clock_drift_ppm` 閉迴路時鐘漂移補償（ASRC），可將接收的 AirPlay 串流即時升頻輸出至 `WASAPI` 獨占／共用或區網 `DLNA` 音響設備。
   - 支援執行期動態載入 `raop_airport.key`（可置於執行檔同目錄、`%LOCALAPPDATA%\rooU\raop_airport.key` 或設定環境變數 `ROOU_RAOP_KEY_PEM`）；偵測到金鑰時自動廣播 `et=0,1`，未置放時以 `et=0` 待命（不含任何私有金鑰於版本庫中）。
+- **外部音訊擷取與背景工作列整合（已完成）**：
+  - 輸入來源新增「外部音訊擷取」，可擷取 Windows 虛擬音效卡（如 `VB-Audio Virtual Cable`）或系統 `WASAPI Loopback` 音訊，並透過即時時鐘漂移補償（ASRC）升頻輸出至 `WASAPI` 或 `DLNA` 音響。
+  - 新增「關閉至工作列」開關與 Windows 系統匣整合，開啟後點擊關閉視窗會最小化至工作列通知區持續背景運作，可點擊圖示或右鍵選單顯示視窗／結束程式。
 
 ## 建置與測試
 

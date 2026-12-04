@@ -13,8 +13,9 @@ use roo_dsp::{
     FilterDescriptor, RealtimeDspConfig, RealtimeDspPipeline, REGISTRY,
 };
 use roo_output::{
-    list_render_devices, probe_exclusive_device, ExclusiveController, ExclusiveStartOptions,
-    ProbeResult, RenderAudioDevice, SharedOutputController, SharedStartOptions,
+    list_capture_devices, list_render_devices, probe_exclusive_device, stream_wasapi_capture_f64,
+    CaptureAudioDevice, ExclusiveController, ExclusiveStartOptions, ProbeResult, RenderAudioDevice,
+    SharedOutputController, SharedStartOptions,
 };
 use tokio::sync::mpsc;
 
@@ -72,6 +73,11 @@ pub enum AudioSource {
         artist: String,
         album: String,
     },
+    ExternalCapture {
+        device_id: String,
+        device_name: String,
+        is_loopback: bool,
+    },
 }
 
 impl AudioSource {
@@ -116,6 +122,17 @@ impl AudioSource {
                     }
                 }
             }
+            Self::ExternalCapture {
+                device_name,
+                is_loopback,
+                ..
+            } => {
+                if *is_loopback {
+                    format!("{} (Loopback)", device_name)
+                } else {
+                    device_name.clone()
+                }
+            }
         }
     }
 
@@ -124,6 +141,7 @@ impl AudioSource {
             Self::LocalFile { .. } => "本機檔案",
             Self::DlnaUrl { .. } => "DLNA 接收",
             Self::AirPlayStream { .. } => "AirPlay 接收",
+            Self::ExternalCapture { .. } => "外部音訊擷取",
         }
     }
 }
@@ -273,6 +291,7 @@ pub struct EngineSnapshot {
     pub stream_url: String,
     pub dlna_rx_enabled: bool,
     pub airplay_rx_enabled: bool,
+    pub capture_device_id: String,
 }
 
 impl Default for EngineSnapshot {
@@ -294,6 +313,7 @@ impl Default for EngineSnapshot {
             stream_url: String::new(),
             dlna_rx_enabled: false,
             airplay_rx_enabled: false,
+            capture_device_id: String::new(),
         }
     }
 }
@@ -452,6 +472,25 @@ impl AudioEngine {
         list_render_devices()
     }
 
+    pub fn list_capture_devices() -> Vec<CaptureAudioDevice> {
+        list_capture_devices()
+    }
+
+    pub fn start_external_capture(
+        &self,
+        device_id: String,
+        device_name: String,
+        is_loopback: bool,
+        routing: RoutingConfig,
+    ) {
+        let source = AudioSource::ExternalCapture {
+            device_id,
+            device_name,
+            is_loopback,
+        };
+        self.play_source(source, 0.0, routing);
+    }
+
     pub fn probe_device(device_id: Option<&str>) -> ProbeResult {
         probe_exclusive_device(device_id)
     }
@@ -503,6 +542,7 @@ impl AudioEngine {
         snap.position_sec = 0.0;
         snap.buffered_ms = 0;
         snap.stream_url.clear();
+        snap.capture_device_id.clear();
         self.dlna_rx.update_playback_progress("STOPPED", 0.0, None);
     }
 
@@ -668,6 +708,10 @@ impl AudioEngine {
             snap.output_mode = output_mode;
             snap.dlna_target_name = dlna_name;
             snap.stream_url.clear();
+            snap.capture_device_id = match &source {
+                AudioSource::ExternalCapture { device_id, .. } => device_id.clone(),
+                _ => String::new(),
+            };
         }
 
         self.stop_flag.store(false, Ordering::SeqCst);
@@ -1079,7 +1123,7 @@ impl<'a> UpscalePump<'a> {
         }
     }
 
-    fn update_airplay_clock_drift(&mut self, integral_ppm: &mut f64, last_ppm: &mut f64) {
+    fn update_live_clock_drift(&mut self, integral_ppm: &mut f64, last_ppm: &mut f64) {
         let has_http = self.http_stream.is_some();
         let dlna_buf_ms = if has_http {
             self.buffered_ms() as f64
@@ -1557,7 +1601,7 @@ fn run_upscale_worker(
                     }
                     if last_drift_update.elapsed() >= Duration::from_millis(120) {
                         last_drift_update = Instant::now();
-                        pump.update_airplay_clock_drift(
+                        pump.update_live_clock_drift(
                             &mut drift_integral_ppm,
                             &mut last_applied_ppm,
                         );
@@ -1576,6 +1620,58 @@ fn run_upscale_worker(
                 }
             }
             Ok(44_100)
+        }
+        AudioSource::ExternalCapture {
+            device_id,
+            device_name,
+            is_loopback,
+        } => {
+            let is_dlna_out = matches!(target, OutputTarget::Dlna(_));
+            let mut total_input_frames: u64 = 0;
+            let mut drift_integral_ppm = 0.0f64;
+            let mut last_applied_ppm = 0.0f64;
+            let mut last_drift_update = Instant::now();
+            let snap_ref = Arc::clone(snapshot);
+            let dev_fallback = device_name.clone();
+            let loop_flag = *is_loopback;
+
+            stream_wasapi_capture_f64(
+                device_id,
+                loop_flag,
+                || !stop_flag.load(Ordering::SeqCst),
+                |resolved_id, resolved_name, _in_rate| {
+                    let mut snap = snap_ref.lock().unwrap();
+                    if snap.capture_device_id.is_empty() {
+                        snap.capture_device_id = resolved_id.to_string();
+                    }
+                    if dev_fallback.is_empty() && !resolved_name.is_empty() {
+                        snap.file_name = if loop_flag {
+                            format!("{} (Loopback)", resolved_name)
+                        } else {
+                            resolved_name.to_string()
+                        };
+                    }
+                },
+                |in_rate, left, right| {
+                    total_input_frames += left.len() as u64;
+                    if !pump.push_pcm(in_rate, left, right) {
+                        return false;
+                    }
+                    if is_dlna_out {
+                        snapshot.lock().unwrap().position_sec =
+                            total_input_frames as f64 / in_rate.max(1) as f64;
+                    }
+                    if last_drift_update.elapsed() >= Duration::from_millis(120) {
+                        last_drift_update = Instant::now();
+                        pump.update_live_clock_drift(
+                            &mut drift_integral_ppm,
+                            &mut last_applied_ppm,
+                        );
+                    }
+                    true
+                },
+            )
+            .map(|_| 0u32)
         }
     };
 
@@ -1636,5 +1732,27 @@ mod tests {
         assert_eq!(out[5], 0x05);
         assert_eq!(out[8], 0xFA);
         assert_eq!(out[11], 0xFA);
+    }
+
+    #[test]
+    fn test_external_capture_source_labels() {
+        let cable = AudioSource::ExternalCapture {
+            device_id: "vb-1".to_string(),
+            device_name: "CABLE Output (VB-Audio Virtual Cable)".to_string(),
+            is_loopback: false,
+        };
+        assert_eq!(cable.kind_label(), "外部音訊擷取");
+        assert_eq!(
+            cable.display_title(),
+            "CABLE Output (VB-Audio Virtual Cable)"
+        );
+
+        let loopback = AudioSource::ExternalCapture {
+            device_id: "spk-1".to_string(),
+            device_name: "Speakers (Realtek)".to_string(),
+            is_loopback: true,
+        };
+        assert_eq!(loopback.kind_label(), "外部音訊擷取");
+        assert_eq!(loopback.display_title(), "Speakers (Realtek) (Loopback)");
     }
 }

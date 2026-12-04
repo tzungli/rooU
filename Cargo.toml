@@ -37,10 +37,15 @@ windows = { version = "0.58", features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
     "Win32_Devices_FunctionDiscovery",
 ] }
 gpui = "0.2.2"
+raw-window-handle = "0.6"
 
 [profile.release]
 opt-level = 3

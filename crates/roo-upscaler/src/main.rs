@@ -7,6 +7,7 @@ mod dlna_client;
 mod dlna_receiver;
 mod http_source;
 mod stream_server;
+mod tray;
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -22,8 +23,10 @@ use gpui::{
     App, Application, AssetSource, Bounds, Context, PathPromptOptions, SharedString, Window,
     WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, svg,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use roo_dsp::FilterDescriptor;
-use roo_output::{ProbeResult, RenderAudioDevice};
+use roo_output::{CaptureAudioDevice, ProbeResult, RenderAudioDevice};
+use tray::TrayController;
 
 const PLAY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000000" d="M8.5 5.14v13.72a1 1 0 0 0 1.54.84l10.29-6.86a1 1 0 0 0 0-1.68L10.04 4.3A1 1 0 0 0 8.5 5.14z"/></svg>"##;
 const PAUSE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="6" y="4.5" width="4.2" height="15" rx="1.2" fill="#000000"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.2" fill="#000000"/></svg>"##;
@@ -53,9 +56,13 @@ impl AssetSource for EmbeddedAssets {
 
 struct RooUpscalerApp {
     engine: Arc<AudioEngine>,
+    tray: TrayController,
     snapshot: EngineSnapshot,
+    close_to_tray: bool,
 
     filters: Vec<FilterDescriptor>,
+    capture_devices: Vec<CaptureAudioDevice>,
+    selected_capture_id: String,
     devices: Vec<RenderAudioDevice>,
     selected_device_id: String,
     probe: ProbeResult,
@@ -76,7 +83,21 @@ struct RooUpscalerApp {
 }
 
 impl RooUpscalerApp {
-    fn new(engine: Arc<AudioEngine>, cx: &mut Context<Self>) -> Self {
+    fn pick_default_capture_id(devs: &[CaptureAudioDevice]) -> String {
+        devs.iter()
+            .find(|d| {
+                !d.is_loopback
+                    && (d.name.to_ascii_lowercase().contains("cable")
+                        || d.name.to_ascii_lowercase().contains("vb-audio"))
+            })
+            .or_else(|| devs.iter().find(|d| d.is_default && !d.is_loopback))
+            .or_else(|| devs.iter().find(|d| !d.is_loopback))
+            .or_else(|| devs.first())
+            .map(|d| d.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn new(engine: Arc<AudioEngine>, tray: TrayController, cx: &mut Context<Self>) -> Self {
         let filters = AudioEngine::list_filters();
         let selected_filter_id = filters
             .iter()
@@ -84,6 +105,9 @@ impl RooUpscalerApp {
             .or_else(|| filters.first())
             .map(|f| f.id.clone())
             .unwrap_or_else(|| "precise-linear".to_string());
+
+        let capture_devices = AudioEngine::list_capture_devices();
+        let selected_capture_id = Self::pick_default_capture_id(&capture_devices);
 
         let devices = AudioEngine::list_devices();
         let selected_device_id = devices
@@ -95,6 +119,7 @@ impl RooUpscalerApp {
 
         let probe = Self::probe_selected(&selected_device_id);
         let snapshot = engine.snapshot();
+        let close_to_tray = tray.is_close_to_tray();
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -102,6 +127,9 @@ impl RooUpscalerApp {
                 .await;
             let keep_going = this
                 .update(cx, |view, cx| {
+                    if view.tray.drain_restore_requested() {
+                        cx.activate(true);
+                    }
                     view.snapshot = view.engine.snapshot();
                     cx.notify();
                 })
@@ -114,8 +142,12 @@ impl RooUpscalerApp {
 
         let mut app = Self {
             engine,
+            tray,
             snapshot,
+            close_to_tray,
             filters,
+            capture_devices,
+            selected_capture_id,
             devices,
             selected_device_id,
             probe,
@@ -242,6 +274,60 @@ impl RooUpscalerApp {
         }
         self.probe = Self::probe_selected(&self.selected_device_id);
         cx.notify();
+    }
+
+    fn refresh_capture_devices(&mut self, cx: &mut Context<Self>) {
+        self.capture_devices = AudioEngine::list_capture_devices();
+        if !self
+            .capture_devices
+            .iter()
+            .any(|d| d.id == self.selected_capture_id)
+        {
+            self.selected_capture_id = Self::pick_default_capture_id(&self.capture_devices);
+        }
+        cx.notify();
+    }
+
+    fn start_capture_device(&mut self, dev: &CaptureAudioDevice, cx: &mut Context<Self>) {
+        let Some(routing) = self.build_routing() else {
+            self.snapshot.status =
+                PlaybackStatus::Error("尚未選擇區網 DLNA 音響，請先掃描並點選裝置".into());
+            cx.notify();
+            return;
+        };
+        self.selected_capture_id = dev.id.clone();
+        self.engine.start_external_capture(
+            dev.id.clone(),
+            dev.name.clone(),
+            dev.is_loopback,
+            routing,
+        );
+        self.snapshot = self.engine.snapshot();
+        cx.notify();
+    }
+
+    fn toggle_external_capture(&mut self, cx: &mut Context<Self>) {
+        let is_active = matches!(
+            self.snapshot.status,
+            PlaybackStatus::Playing | PlaybackStatus::Decoding | PlaybackStatus::Paused
+        ) && !self.snapshot.capture_device_id.is_empty();
+
+        if is_active {
+            self.engine.stop();
+            self.snapshot = self.engine.snapshot();
+            cx.notify();
+            return;
+        }
+
+        if let Some(dev) = self
+            .capture_devices
+            .iter()
+            .find(|d| d.id == self.selected_capture_id)
+            .or_else(|| self.capture_devices.first())
+            .cloned()
+        {
+            self.start_capture_device(&dev, cx);
+        }
     }
 
     fn scan_dlna(&mut self, cx: &mut Context<Self>) {
@@ -548,7 +634,7 @@ impl Render for RooUpscalerApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(0x64748b))
-                                    .child(format!("音檔：{}    |    {}", snap.file_name, pos_text)),
+                                    .child(format!("來源：{}    |    {}", snap.file_name, pos_text)),
                             ),
                     )
                     .child(
@@ -583,6 +669,20 @@ impl Render for RooUpscalerApp {
                                     let next = !this.snapshot.dlna_rx_enabled;
                                     this.engine.set_dlna_receiver_enabled(next);
                                     this.snapshot = this.engine.snapshot();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Self::render_pill_button(
+                                    "btn-close-to-tray",
+                                    "關閉至工作列",
+                                    self.close_to_tray,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.close_to_tray;
+                                    this.close_to_tray = next;
+                                    this.tray.set_close_to_tray(next);
                                     cx.notify();
                                 })),
                             )
@@ -773,20 +873,362 @@ impl Render for RooUpscalerApp {
                         .child("注意：所選 DLNA 音響未於 UPnP 宣告 audio/x-dsf 支援，播放時仍會嘗試推送；若音響無聲可改選 DSD64 (DoP) 或 PCM 升頻。"),
                 )
             })
-            // Main 2-column workspace
+            // Main 3-column workspace
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .min_h_0()
-                    .gap_4()
-                    // Left Column: Output Mode & Devices (WASAPI / DLNA)
+                    .gap_3()
+                    // Left Column: Input Sources (External Audio Capture / Virtual Cable)
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(390.0))
+                            .w(px(320.0))
+                            .h_full()
+                            .min_h_0()
+                            .gap_3()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(rgb(0xffffff))
+                            .border_1()
+                            .border_color(rgb(0xe2e8f0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0x0284c7))
+                                            .child("輸入來源"),
+                                    )
+                                    .child(
+                                        Self::render_pill_button(
+                                            "btn-toggle-ext-capture",
+                                            "外部音訊擷取",
+                                            is_playing_or_paused
+                                                && !snap.capture_device_id.is_empty(),
+                                            self.capture_devices.is_empty(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_external_capture(cx);
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x334155))
+                                            .child(format!(
+                                                "外部擷取裝置 ({})",
+                                                self.capture_devices.len()
+                                            )),
+                                    )
+                                    .child(
+                                        Self::render_pill_button(
+                                            "btn-refresh-capture",
+                                            "重新掃描",
+                                            false,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_capture_devices(cx);
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("capture-device-list")
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .gap_2()
+                                    .when(self.capture_devices.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .p_3()
+                                                .rounded_md()
+                                                .bg(rgb(0xf8fafc))
+                                                .border_1()
+                                                .border_color(rgb(0xe2e8f0))
+                                                .text_xs()
+                                                .text_color(rgb(0x64748b))
+                                                .child("未偵測到輸入擷取裝置"),
+                                        )
+                                    })
+                                    .children(self.capture_devices.iter().enumerate().map(
+                                        |(idx, dev)| {
+                                            let is_active_cap = is_playing_or_paused
+                                                && snap.capture_device_id == dev.id;
+                                            let is_sel = dev.id == self.selected_capture_id;
+                                            let dev_clone = dev.clone();
+                                            let is_vb = dev
+                                                .name
+                                                .to_ascii_lowercase()
+                                                .contains("cable")
+                                                || dev
+                                                    .name
+                                                    .to_ascii_lowercase()
+                                                    .contains("vb-audio");
+                                            let title_str = if dev.is_default && !dev.is_loopback {
+                                                format!("★ {}", dev.name)
+                                            } else if is_vb {
+                                                format!("★ {}", dev.name)
+                                            } else {
+                                                dev.name.clone()
+                                            };
+
+                                            div()
+                                                .id(SharedString::from(format!("cap-{}", idx)))
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(if is_active_cap || is_sel {
+                                                    rgb(0x0284c7)
+                                                } else {
+                                                    rgb(0xe2e8f0)
+                                                })
+                                                .bg(if is_active_cap || is_sel {
+                                                    rgb(0xf0f9ff)
+                                                } else {
+                                                    rgb(0xf8fafc)
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0xe0f2fe)))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(rgb(0x0f172a))
+                                                                .child(title_str),
+                                                        )
+                                                        .when(
+                                                            is_active_cap || dev.is_loopback,
+                                                            |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded_sm()
+                                                                        .bg(if is_active_cap {
+                                                                            rgb(0xdcfce7)
+                                                                        } else {
+                                                                            rgb(0xf1f5f9)
+                                                                        })
+                                                                        .text_xs()
+                                                                        .text_color(if is_active_cap {
+                                                                            rgb(0x15803d)
+                                                                        } else {
+                                                                            rgb(0x475569)
+                                                                        })
+                                                                        .child(if is_active_cap {
+                                                                            "擷取中"
+                                                                        } else {
+                                                                            "Loopback"
+                                                                        }),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x64748b))
+                                                        .child(format!(
+                                                            "{} Hz / {}ch / {}-bit",
+                                                            dev.sample_rate, dev.channels, dev.bits
+                                                        )),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_capture_device(&dev_clone, cx);
+                                                }))
+                                        },
+                                    )),
+                            ),
+                    )
+                    // Middle Column: DSP Upsampling, Modulator, Filter Buttons
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .gap_3()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(rgb(0xffffff))
+                            .border_1()
+                            .border_color(rgb(0xe2e8f0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0x0284c7))
+                                            .child("DSP 升頻與調變"),
+                                    )
+                                    .child(
+                                        Self::render_pill_button(
+                                            "btn-dsp-toggle",
+                                            if self.dsp_enabled { "DSP: 啟用中" } else { "DSP: Bypass" },
+                                            self.dsp_enabled,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dsp_enabled = !this.dsp_enabled;
+                                            this.restart_if_active(cx);
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(div().text_xs().text_color(rgb(0x475569)).child("目標取樣率 / 調變格式"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .children(TargetFormat::ALL.into_iter().enumerate().map(|(i, fmt)| {
+                                                Self::render_pill_button(
+                                                    SharedString::from(format!("fmt-{}", i)),
+                                                    fmt.label(),
+                                                    self.target_format == fmt,
+                                                    !self.dsp_enabled && fmt != TargetFormat::Native,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.target_format = fmt;
+                                                    if fmt != TargetFormat::Native {
+                                                        this.dsp_enabled = true;
+                                                    }
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().text_xs().text_color(rgb(0x475569)).child("Headroom:"))
+                                            .children([0.0f64, -1.5, -3.0, -6.0].into_iter().enumerate().map(|(i, db)| {
+                                                Self::render_pill_button(
+                                                    SharedString::from(format!("hr-{}", i)),
+                                                    format!("{:.1} dB", db),
+                                                    (self.headroom_db - db).abs() < 0.05,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.headroom_db = db;
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().text_xs().text_color(rgb(0x475569)).child("DSD 調變器:"))
+                                            .children([(5u8, "5 階 CIFF/ASDM5"), (7u8, "7 階 ASDM7")].into_iter().map(|(ord, lbl)| {
+                                                Self::render_pill_button(
+                                                    SharedString::from(format!("ord-{}", ord)),
+                                                    lbl,
+                                                    self.dsd_order == ord,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.dsd_order = ord;
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x334155))
+                                            .child(format!("升頻濾波器 ({})", self.filters.len())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .children(self.filters.iter().enumerate().map(|(idx, f)| {
+                                                let is_sel = f.id == self.selected_filter_id;
+                                                let fid = f.id.clone();
+                                                Self::render_pill_button(
+                                                    SharedString::from(format!("flt-{}", idx)),
+                                                    f.label.clone(),
+                                                    is_sel,
+                                                    !self.dsp_enabled,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_filter_id = fid.clone();
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Right Column: Output Mode & Devices (WASAPI / DLNA)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w(px(360.0))
                             .h_full()
                             .min_h_0()
                             .gap_3()
@@ -1126,157 +1568,6 @@ impl Render for RooUpscalerApp {
                                         ),
                                 )
                             }),
-                    )
-                    // Right Column: DSP Upsampling, Modulator, Filter Buttons
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .gap_3()
-                            .p_4()
-                            .rounded_lg()
-                            .bg(rgb(0xffffff))
-                            .border_1()
-                            .border_color(rgb(0xe2e8f0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(0x0284c7))
-                                            .child("DSP 升頻與調變"),
-                                    )
-                                    .child(
-                                        Self::render_pill_button(
-                                            "btn-dsp-toggle",
-                                            if self.dsp_enabled { "DSP: 啟用中" } else { "DSP: Bypass" },
-                                            self.dsp_enabled,
-                                            false,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dsp_enabled = !this.dsp_enabled;
-                                            this.restart_if_active(cx);
-                                        })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(div().text_xs().text_color(rgb(0x475569)).child("目標取樣率 / 調變格式"))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .children(TargetFormat::ALL.into_iter().enumerate().map(|(i, fmt)| {
-                                                Self::render_pill_button(
-                                                    SharedString::from(format!("fmt-{}", i)),
-                                                    fmt.label(),
-                                                    self.target_format == fmt,
-                                                    !self.dsp_enabled && fmt != TargetFormat::Native,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.target_format = fmt;
-                                                    if fmt != TargetFormat::Native {
-                                                        this.dsp_enabled = true;
-                                                    }
-                                                    this.restart_if_active(cx);
-                                                }))
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_4()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().text_xs().text_color(rgb(0x475569)).child("Headroom:"))
-                                            .children([0.0f64, -1.5, -3.0, -6.0].into_iter().enumerate().map(|(i, db)| {
-                                                Self::render_pill_button(
-                                                    SharedString::from(format!("hr-{}", i)),
-                                                    format!("{:.1} dB", db),
-                                                    (self.headroom_db - db).abs() < 0.05,
-                                                    false,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.headroom_db = db;
-                                                    this.restart_if_active(cx);
-                                                }))
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().text_xs().text_color(rgb(0x475569)).child("DSD 調變器:"))
-                                            .children([(5u8, "5 階 CIFF/ASDM5"), (7u8, "7 階 ASDM7")].into_iter().map(|(ord, lbl)| {
-                                                Self::render_pill_button(
-                                                    SharedString::from(format!("ord-{}", ord)),
-                                                    lbl,
-                                                    self.dsd_order == ord,
-                                                    false,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.dsd_order = ord;
-                                                    this.restart_if_active(cx);
-                                                }))
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x334155))
-                                            .child(format!("升頻濾波器 ({})", self.filters.len())),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .children(self.filters.iter().enumerate().map(|(idx, f)| {
-                                                let is_sel = f.id == self.selected_filter_id;
-                                                let fid = f.id.clone();
-                                                Self::render_pill_button(
-                                                    SharedString::from(format!("flt-{}", idx)),
-                                                    f.label.clone(),
-                                                    is_sel,
-                                                    !self.dsp_enabled,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.selected_filter_id = fid.clone();
-                                                    this.restart_if_active(cx);
-                                                }))
-                                            })),
-                                    ),
-                            ),
                     ),
             )
     }
@@ -1286,7 +1577,9 @@ fn main() {
     tracing_subscriber::fmt::init();
 
     let engine = AudioEngine::new();
+    let tray = TrayController::new();
     let engine_on_close = Arc::clone(&engine);
+    let tray_on_close = tray.clone();
 
     Application::new()
         .with_assets(EmbeddedAssets)
@@ -1296,19 +1589,32 @@ fn main() {
                     engine_on_close.set_airplay_receiver_enabled(false);
                     engine_on_close.set_dlna_receiver_enabled(false);
                     engine_on_close.stop();
+                    tray_on_close.shutdown();
                     cx.quit();
                 }
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(1220.0), px(760.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1280.0), px(780.0)), cx);
             let engine_for_win = Arc::clone(&engine);
+            let tray_for_win = tray.clone();
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                move |_, cx| cx.new(|cx| RooUpscalerApp::new(engine_for_win, cx)),
+                move |window, cx| {
+                    if let Ok(handle) = window.window_handle() {
+                        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                            tray_for_win.set_target_hwnd(win32.hwnd.get());
+                        }
+                    }
+                    let tray_close = tray_for_win.clone();
+                    window.on_window_should_close(cx, move |_window, _cx| {
+                        !tray_close.intercept_window_close()
+                    });
+                    cx.new(|cx| RooUpscalerApp::new(engine_for_win, tray_for_win, cx))
+                },
             )
             .expect("open main window");
             cx.activate(true);

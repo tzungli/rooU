@@ -663,24 +663,30 @@ unsafe fn decode_wasapi_packet_to_stereo_f64(
 }
 
 #[cfg(target_os = "windows")]
-#[allow(clippy::too_many_arguments)]
-fn run_wasapi_capture_loop(
+pub fn stream_wasapi_capture_f64<S, R, F>(
     device_id: &str,
     is_loopback: bool,
-    running: Arc<AtomicBool>,
-    pcm_tx: broadcast::Sender<Vec<u8>>,
-    airplay_tx: broadcast::Sender<Vec<i16>>,
-    dsp_cfg_arc: Arc<RwLock<AudioCaptureDspConfig>>,
-    dsp_gen_arc: Arc<AtomicU64>,
-    out_rate_arc: Arc<AtomicU32>,
-    dsd_rate_arc: Arc<AtomicU32>,
-) -> Result<()> {
+    should_continue: S,
+    mut on_init: R,
+    mut on_frames: F,
+) -> Result<()>
+where
+    S: Fn() -> bool,
+    R: FnMut(&str, &str, u32),
+    F: FnMut(u32, &[f64], &[f64]) -> bool,
+{
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let dev = resolve_imm_device(&enumerator, device_id, is_loopback)?;
+        let resolved_id = dev
+            .GetId()
+            .ok()
+            .and_then(|p| p.to_string().ok())
+            .unwrap_or_else(|| device_id.to_string());
+        let friendly_name = read_device_friendly_name(&dev, &resolved_id);
         let mut client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
         let fmt_ptr = client.GetMixFormat()?;
         let wf = &*fmt_ptr;
@@ -688,6 +694,8 @@ fn run_wasapi_capture_loop(
         let channels = wf.nChannels as usize;
         let block_align = wf.nBlockAlign as usize;
         let sample_fmt = detect_wasapi_sample_format(fmt_ptr);
+
+        on_init(&resolved_id, &friendly_name, in_rate);
 
         const CAPTURE_BUF_HNS: i64 = 2_000_000; // 200ms shared buffer
         let mut capture_event: Option<HANDLE> = None;
@@ -728,7 +736,6 @@ fn run_wasapi_capture_loop(
                     Ok(())
                 }
                 Err(_) => {
-                    // Fallback to polling shared capture when a driver rejects EVENTCALLBACK
                     client = dev.Activate(CLSCTX_ALL, None)?;
                     client
                         .Initialize(
@@ -768,16 +775,6 @@ fn run_wasapi_capture_loop(
             return Err(e.into());
         }
 
-        let mut last_gen = dsp_gen_arc.load(Ordering::Acquire);
-        let mut dsp = {
-            let cfg = dsp_cfg_arc.read().unwrap().clone();
-            let d = RealtimeCaptureDsp::new(in_rate, &cfg);
-            out_rate_arc.store(d.output_rate(), Ordering::Release);
-            dsd_rate_arc.store(d.dsd_rate(), Ordering::Release);
-            d
-        };
-        let mut airplay_resampler = AirPlay44kResampler::new(in_rate);
-
         let mut in_l = Vec::with_capacity(4096);
         let mut in_r = Vec::with_capacity(4096);
         let keepalive_frames = (in_rate as usize / 50).max(64); // 20ms keepalive
@@ -792,16 +789,7 @@ fn run_wasapi_capture_loop(
         let mut last_keepalive_at = Instant::now();
         let mut idle_mode = false;
 
-        while running.load(Ordering::Relaxed) {
-            let cur_gen = dsp_gen_arc.load(Ordering::Acquire);
-            if cur_gen != last_gen {
-                last_gen = cur_gen;
-                let cfg = dsp_cfg_arc.read().unwrap().clone();
-                dsp = RealtimeCaptureDsp::new(in_rate, &cfg);
-                out_rate_arc.store(dsp.output_rate(), Ordering::Release);
-                dsd_rate_arc.store(dsp.dsd_rate(), Ordering::Release);
-            }
-
+        while should_continue() {
             in_l.clear();
             in_r.clear();
             loop {
@@ -836,18 +824,8 @@ fn run_wasapi_capture_loop(
             if !in_l.is_empty() {
                 last_audio_at = Instant::now();
                 idle_mode = false;
-                if pcm_tx.receiver_count() > 0 {
-                    let out_bytes = dsp.process_to_output(&in_l, &in_r, 1.0);
-                    if !out_bytes.is_empty() {
-                        let _ = pcm_tx.send(out_bytes);
-                    }
-                }
-                if airplay_tx.receiver_count() > 0 {
-                    let i16_samples =
-                        airplay_resampler.process(&in_l, &in_r, dsp.headroom_gain());
-                    if !i16_samples.is_empty() {
-                        let _ = airplay_tx.send(i16_samples);
-                    }
+                if !on_frames(in_rate, &in_l, &in_r) {
+                    break;
                 }
             } else {
                 if !idle_mode && last_audio_at.elapsed() >= idle_threshold {
@@ -856,22 +834,15 @@ fn run_wasapi_capture_loop(
                 }
                 if idle_mode && last_keepalive_at.elapsed() >= Duration::from_millis(20) {
                     last_keepalive_at = Instant::now();
-                    if pcm_tx.receiver_count() > 0 {
-                        let out_bytes = dsp.process_to_output(&silence_l, &silence_r, 1.0);
-                        if !out_bytes.is_empty() {
-                            let _ = pcm_tx.send(out_bytes);
-                        }
-                    }
-                    if airplay_tx.receiver_count() > 0 {
-                        let i16_samples =
-                            airplay_resampler.process(&silence_l, &silence_r, dsp.headroom_gain());
-                        if !i16_samples.is_empty() {
-                            let _ = airplay_tx.send(i16_samples);
-                        }
+                    if !on_frames(in_rate, &silence_l, &silence_r) {
+                        break;
                     }
                 }
             }
 
+            if !should_continue() {
+                break;
+            }
             if let Some(ev) = capture_event {
                 let _ = WaitForSingleObject(ev, 20);
             } else {
@@ -885,6 +856,79 @@ fn run_wasapi_capture_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn stream_wasapi_capture_f64<S, R, F>(
+    _device_id: &str,
+    _is_loopback: bool,
+    _should_continue: S,
+    _on_init: R,
+    _on_frames: F,
+) -> Result<()>
+where
+    S: Fn() -> bool,
+    R: FnMut(&str, &str, u32),
+    F: FnMut(u32, &[f64], &[f64]) -> bool,
+{
+    anyhow::bail!("外部音訊輸入擷取目前僅支援 Windows WASAPI")
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn run_wasapi_capture_loop(
+    device_id: &str,
+    is_loopback: bool,
+    running: Arc<AtomicBool>,
+    pcm_tx: broadcast::Sender<Vec<u8>>,
+    airplay_tx: broadcast::Sender<Vec<i16>>,
+    dsp_cfg_arc: Arc<RwLock<AudioCaptureDspConfig>>,
+    dsp_gen_arc: Arc<AtomicU64>,
+    out_rate_arc: Arc<AtomicU32>,
+    dsd_rate_arc: Arc<AtomicU32>,
+) -> Result<()> {
+    let mut last_gen = dsp_gen_arc.load(Ordering::Acquire);
+    let mut dsp: Option<RealtimeCaptureDsp> = None;
+    let mut airplay_resampler: Option<AirPlay44kResampler> = None;
+
+    stream_wasapi_capture_f64(
+        device_id,
+        is_loopback,
+        || running.load(Ordering::Relaxed),
+        |_id, _name, _in_rate| {},
+        |in_rate, in_l, in_r| {
+            let cur_gen = dsp_gen_arc.load(Ordering::Acquire);
+            if dsp.is_none() || cur_gen != last_gen {
+                last_gen = cur_gen;
+                let cfg = dsp_cfg_arc.read().unwrap().clone();
+                let d = RealtimeCaptureDsp::new(in_rate, &cfg);
+                out_rate_arc.store(d.output_rate(), Ordering::Release);
+                dsd_rate_arc.store(d.dsd_rate(), Ordering::Release);
+                dsp = Some(d);
+            }
+            if airplay_resampler.is_none() {
+                airplay_resampler = Some(AirPlay44kResampler::new(in_rate));
+            }
+
+            if let Some(d) = dsp.as_mut() {
+                if pcm_tx.receiver_count() > 0 {
+                    let out_bytes = d.process_to_output(in_l, in_r, 1.0);
+                    if !out_bytes.is_empty() {
+                        let _ = pcm_tx.send(out_bytes);
+                    }
+                }
+                if airplay_tx.receiver_count() > 0 {
+                    if let Some(rs) = airplay_resampler.as_mut() {
+                        let i16_samples = rs.process(in_l, in_r, d.headroom_gain());
+                        if !i16_samples.is_empty() {
+                            let _ = airplay_tx.send(i16_samples);
+                        }
+                    }
+                }
+            }
+            true
+        },
+    )
 }
 
 #[cfg(test)]

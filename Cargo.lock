@@ -4697,6 +4697,7 @@ dependencies = [
  "embed-resource",
  "futures-util",
  "gpui",
+ "raw-window-handle",
  "reqwest",
  "roo-decoder",
  "roo-dsp",
@@ -4711,6 +4712,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.58.0",
 ]
 
 [[package]]

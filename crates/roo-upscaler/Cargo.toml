@@ -25,8 +25,12 @@ sha1 = { workspace = true }
 aes = { workspace = true }
 cbc = { workspace = true }
 base64 = { workspace = true }
+raw-window-handle = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.build-dependencies]
 embed-resource = "3.0"
