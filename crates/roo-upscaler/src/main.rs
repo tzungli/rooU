@@ -452,12 +452,10 @@ impl RooUpscalerApp {
             .border_1()
             .border_color(border)
             .bg(bg)
+            .whitespace_nowrap()
+            .flex_shrink_0()
             .text_base()
-            .font_weight(if active {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::MEDIUM
-            })
+            .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(fg)
             .when(!disabled, |el| {
                 el.cursor_pointer().hover(move |s| {
@@ -489,6 +487,7 @@ impl RooUpscalerApp {
             .id(id)
             .w(px(40.0))
             .h(px(36.0))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
@@ -643,15 +642,12 @@ impl Render for RooUpscalerApp {
             .text_color(rgb(0x0f172a))
             .p_5()
             .gap_4()
-            // Top Header & File / Transport Controls
+            // Top Header & File / Transport Controls (fixed 2-row header so text length never shifts buttons)
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .justify_between()
-                    .items_center()
-                    .gap_3()
+                    .flex_col()
+                    .gap_2()
                     .p_4()
                     .rounded_lg()
                     .bg(rgb(0xffffff))
@@ -660,17 +656,22 @@ impl Render for RooUpscalerApp {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .gap_1()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .w_full()
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .gap_3()
+                                    .flex_1()
+                                    .min_w_0()
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .text_2xl()
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(rgb(0x0f172a))
@@ -678,10 +679,20 @@ impl Render for RooUpscalerApp {
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x0284c7))
+                                            .child(format_display_version(env!("CARGO_PKG_VERSION"))),
+                                    )
+                                    .child(
+                                        div()
                                             .px_2()
                                             .py_0p5()
                                             .rounded_sm()
                                             .bg(status_bg)
+                                            .min_w_0()
+                                            .truncate()
                                             .text_base()
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(status_fg)
@@ -690,123 +701,128 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
-                                    .text_base()
-                                    .text_color(rgb(0x64748b))
-                                    .child(format!("來源：{}    |    {}", snap.file_name, pos_text)),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Self::render_pill_button(
+                                            "btn-airplay-rx",
+                                            "AirPlay 接收",
+                                            snap.airplay_rx_enabled,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let next = !this.snapshot.airplay_rx_enabled;
+                                            this.engine.set_airplay_receiver_enabled(next);
+                                            this.snapshot = this.engine.snapshot();
+                                            this.persist_settings();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        Self::render_pill_button(
+                                            "btn-dlna-rx",
+                                            "DLNA 接收",
+                                            snap.dlna_rx_enabled,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let next = !this.snapshot.dlna_rx_enabled;
+                                            this.engine.set_dlna_receiver_enabled(next);
+                                            this.snapshot = this.engine.snapshot();
+                                            this.persist_settings();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        Self::render_pill_button(
+                                            "btn-close-to-tray",
+                                            "關閉至工作列",
+                                            self.close_to_tray,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let next = !this.close_to_tray;
+                                            this.close_to_tray = next;
+                                            this.tray.set_close_to_tray(next);
+                                            this.persist_settings();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-open-file")
+                                            .px_4()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(rgb(0x0284c7))
+                                            .hover(|s| s.bg(rgb(0x0369a1)))
+                                            .cursor_pointer()
+                                            .whitespace_nowrap()
+                                            .flex_shrink_0()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .child("開啟本機音檔 (WAV/FLAC/DSF)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_audio_file(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Self::render_icon_button(
+                                            "btn-play",
+                                            "icons/play.svg",
+                                            matches!(snap.status, PlaybackStatus::Playing),
+                                            !snap.has_source && self.loaded_file.is_none(),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(routing) = this.build_routing() {
+                                                this.engine.play_or_replay_active(routing);
+                                                this.snapshot = this.engine.snapshot();
+                                                cx.notify();
+                                            } else {
+                                                this.start_loaded_file(cx);
+                                            }
+                                        })),
+                                    )
+                                    .child(
+                                        Self::render_icon_button(
+                                            "btn-pause",
+                                            "icons/pause.svg",
+                                            matches!(snap.status, PlaybackStatus::Paused),
+                                            !is_playing_or_paused,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.engine.toggle_pause();
+                                            this.snapshot = this.engine.snapshot();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        Self::render_icon_button(
+                                            "btn-stop",
+                                            "icons/stop.svg",
+                                            false,
+                                            !is_playing_or_paused,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.engine.stop();
+                                            this.snapshot = this.engine.snapshot();
+                                            cx.notify();
+                                        })),
+                                    ),
                             ),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Self::render_pill_button(
-                                    "btn-airplay-rx",
-                                    "AirPlay 接收",
-                                    snap.airplay_rx_enabled,
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let next = !this.snapshot.airplay_rx_enabled;
-                                    this.engine.set_airplay_receiver_enabled(next);
-                                    this.snapshot = this.engine.snapshot();
-                                    this.persist_settings();
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                Self::render_pill_button(
-                                    "btn-dlna-rx",
-                                    "DLNA 接收",
-                                    snap.dlna_rx_enabled,
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let next = !this.snapshot.dlna_rx_enabled;
-                                    this.engine.set_dlna_receiver_enabled(next);
-                                    this.snapshot = this.engine.snapshot();
-                                    this.persist_settings();
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                Self::render_pill_button(
-                                    "btn-close-to-tray",
-                                    "關閉至工作列",
-                                    self.close_to_tray,
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let next = !this.close_to_tray;
-                                    this.close_to_tray = next;
-                                    this.tray.set_close_to_tray(next);
-                                    this.persist_settings();
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-open-file")
-                                    .px_4()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgb(0x0284c7))
-                                    .hover(|s| s.bg(rgb(0x0369a1)))
-                                    .cursor_pointer()
-                                    .text_base()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff))
-                                    .child("開啟本機音檔 (WAV/FLAC/DSF)")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_audio_file(cx);
-                                    })),
-                            )
-                            .child(
-                                Self::render_icon_button(
-                                    "btn-play",
-                                    "icons/play.svg",
-                                    matches!(snap.status, PlaybackStatus::Playing),
-                                    !snap.has_source && self.loaded_file.is_none(),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(routing) = this.build_routing() {
-                                        this.engine.play_or_replay_active(routing);
-                                        this.snapshot = this.engine.snapshot();
-                                        cx.notify();
-                                    } else {
-                                        this.start_loaded_file(cx);
-                                    }
-                                })),
-                            )
-                            .child(
-                                Self::render_icon_button(
-                                    "btn-pause",
-                                    "icons/pause.svg",
-                                    matches!(snap.status, PlaybackStatus::Paused),
-                                    !is_playing_or_paused,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.engine.toggle_pause();
-                                    this.snapshot = this.engine.snapshot();
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                Self::render_icon_button(
-                                    "btn-stop",
-                                    "icons/stop.svg",
-                                    false,
-                                    !is_playing_or_paused,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.engine.stop();
-                                    this.snapshot = this.engine.snapshot();
-                                    cx.notify();
-                                })),
-                            ),
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_base()
+                            .text_color(rgb(0x64748b))
+                            .child(format!("來源：{}    |    {}", snap.file_name, pos_text)),
                     ),
             )
             // Signal Path Banner
@@ -827,6 +843,8 @@ impl Render for RooUpscalerApp {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_base()
@@ -836,6 +854,8 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
@@ -851,11 +871,13 @@ impl Render for RooUpscalerApp {
                                     }),
                             ),
                     )
-                    .child(div().text_xl().text_color(rgb(0x0284c7)).child("➔"))
+                    .child(div().flex_shrink_0().text_xl().text_color(rgb(0x0284c7)).child("➔"))
                     .child(
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_base()
@@ -865,17 +887,21 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
                                     .child(dsp_stage_text),
                             ),
                     )
-                    .child(div().text_xl().text_color(rgb(0x0284c7)).child("➔"))
+                    .child(div().flex_shrink_0().text_xl().text_color(rgb(0x0284c7)).child("➔"))
                     .child(
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 div()
                                     .text_base()
@@ -885,6 +911,8 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
@@ -1167,6 +1195,8 @@ impl Render for RooUpscalerApp {
                                             self.dsp_enabled,
                                             false,
                                         )
+                                        .w(px(124.0))
+                                        .text_center()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.dsp_enabled = !this.dsp_enabled;
                                             this.restart_if_active(cx);
@@ -1501,6 +1531,8 @@ impl Render for RooUpscalerApp {
                                                 self.dlna_scanning,
                                                 self.dlna_scanning,
                                             )
+                                            .w(px(156.0))
+                                            .text_center()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.scan_dlna(cx);
                                             })),
@@ -1635,6 +1667,14 @@ impl Render for RooUpscalerApp {
     }
 }
 
+fn format_display_version(pkg_version: &str) -> String {
+    let mut parts = pkg_version.split('.');
+    match (parts.next(), parts.next()) {
+        (Some(major), Some(minor)) => format!("v{}.{}", major, minor),
+        _ => format!("v{}", pkg_version),
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt::init();
 
@@ -1690,4 +1730,16 @@ fn main() {
             .expect("open main window");
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_version_formats_major_minor() {
+        assert_eq!(format_display_version("0.1.0"), "v0.1");
+        assert_eq!(format_display_version("0.2.0"), "v0.2");
+        assert_eq!(format_display_version("1.0.0"), "v1.0");
+    }
 }
