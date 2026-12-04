@@ -6,6 +6,7 @@ mod audio_engine;
 mod dlna_client;
 mod dlna_receiver;
 mod http_source;
+mod settings;
 mod stream_server;
 mod tray;
 
@@ -26,6 +27,7 @@ use gpui::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use roo_dsp::FilterDescriptor;
 use roo_output::{CaptureAudioDevice, ProbeResult, RenderAudioDevice};
+use settings::{load_settings, save_settings, AppSettings};
 use tray::TrayController;
 
 const PLAY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000000" d="M8.5 5.14v13.72a1 1 0 0 0 1.54.84l10.29-6.86a1 1 0 0 0 0-1.68L10.04 4.3A1 1 0 0 0 8.5 5.14z"/></svg>"##;
@@ -97,29 +99,63 @@ impl RooUpscalerApp {
             .unwrap_or_default()
     }
 
-    fn new(engine: Arc<AudioEngine>, tray: TrayController, cx: &mut Context<Self>) -> Self {
+    fn new(
+        engine: Arc<AudioEngine>,
+        tray: TrayController,
+        initial: AppSettings,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let filters = AudioEngine::list_filters();
-        let selected_filter_id = filters
-            .iter()
-            .find(|f| f.id == "precise-linear")
-            .or_else(|| filters.first())
-            .map(|f| f.id.clone())
-            .unwrap_or_else(|| "precise-linear".to_string());
+        let selected_filter_id = if filters.iter().any(|f| f.id == initial.selected_filter_id) {
+            initial.selected_filter_id.clone()
+        } else {
+            filters
+                .iter()
+                .find(|f| f.id == "precise-linear")
+                .or_else(|| filters.first())
+                .map(|f| f.id.clone())
+                .unwrap_or_else(|| "precise-linear".to_string())
+        };
 
         let capture_devices = AudioEngine::list_capture_devices();
-        let selected_capture_id = Self::pick_default_capture_id(&capture_devices);
+        let selected_capture_id = if !initial.selected_capture_id.is_empty()
+            && capture_devices
+                .iter()
+                .any(|d| d.id == initial.selected_capture_id)
+        {
+            initial.selected_capture_id.clone()
+        } else {
+            Self::pick_default_capture_id(&capture_devices)
+        };
 
         let devices = AudioEngine::list_devices();
-        let selected_device_id = devices
-            .iter()
-            .find(|d| d.is_default)
-            .or_else(|| devices.first())
-            .map(|d| d.id.clone())
-            .unwrap_or_default();
+        let selected_device_id = if !initial.selected_device_id.is_empty()
+            && devices.iter().any(|d| d.id == initial.selected_device_id)
+        {
+            initial.selected_device_id.clone()
+        } else {
+            devices
+                .iter()
+                .find(|d| d.is_default)
+                .or_else(|| devices.first())
+                .map(|d| d.id.clone())
+                .unwrap_or_default()
+        };
 
         let probe = Self::probe_selected(&selected_device_id);
         let snapshot = engine.snapshot();
-        let close_to_tray = tray.is_close_to_tray();
+        let close_to_tray = initial.close_to_tray;
+        let headroom_db = if [0.0, -1.5, -3.0, -6.0]
+            .iter()
+            .any(|v| (v - initial.headroom_db).abs() < 0.05)
+        {
+            initial.headroom_db
+        } else {
+            -3.0
+        };
+        let dsd_order = if initial.dsd_order == 7 { 7 } else { 5 };
+        let volume_pct = initial.volume_pct.min(100);
+        engine.set_volume_gain(volume_pct as f64 / 100.0);
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -152,20 +188,39 @@ impl RooUpscalerApp {
             selected_device_id,
             probe,
             dlna_devices: Vec::new(),
-            selected_dlna_udn: String::new(),
+            selected_dlna_udn: initial.selected_dlna_udn,
             dlna_scanning: false,
-            output_mode: OutputMode::WasapiExclusive,
-            dsp_enabled: true,
-            target_format: TargetFormat::Pcm192k,
+            output_mode: initial.output_mode,
+            dsp_enabled: initial.dsp_enabled,
+            target_format: initial.target_format,
             selected_filter_id,
-            headroom_db: -3.0,
-            dsd_order: 5,
-            volume_pct: 100,
+            headroom_db,
+            dsd_order,
+            volume_pct,
             loaded_file: None,
         };
         app.sync_routing();
         app.scan_dlna(cx);
         app
+    }
+
+    fn persist_settings(&self) {
+        let snap = self.engine.snapshot();
+        save_settings(&AppSettings {
+            output_mode: self.output_mode,
+            selected_device_id: self.selected_device_id.clone(),
+            selected_dlna_udn: self.selected_dlna_udn.clone(),
+            selected_capture_id: self.selected_capture_id.clone(),
+            dsp_enabled: self.dsp_enabled,
+            target_format: self.target_format,
+            selected_filter_id: self.selected_filter_id.clone(),
+            headroom_db: self.headroom_db,
+            dsd_order: self.dsd_order,
+            volume_pct: self.volume_pct,
+            airplay_rx_enabled: snap.airplay_rx_enabled,
+            dlna_rx_enabled: snap.dlna_rx_enabled,
+            close_to_tray: self.close_to_tray,
+        });
     }
 
     fn probe_selected(device_id: &str) -> ProbeResult {
@@ -237,6 +292,7 @@ impl RooUpscalerApp {
         } else {
             self.sync_routing();
         }
+        self.persist_settings();
         cx.notify();
     }
 
@@ -296,6 +352,7 @@ impl RooUpscalerApp {
             return;
         };
         self.selected_capture_id = dev.id.clone();
+        self.persist_settings();
         self.engine.start_external_capture(
             dev.id.clone(),
             dev.name.clone(),
@@ -343,10 +400,11 @@ impl RooUpscalerApp {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.dlna_devices = found;
-                if !view
-                    .dlna_devices
-                    .iter()
-                    .any(|d| d.udn == view.selected_dlna_udn)
+                if !view.dlna_devices.is_empty()
+                    && !view
+                        .dlna_devices
+                        .iter()
+                        .any(|d| d.udn == view.selected_dlna_udn)
                 {
                     view.selected_dlna_udn = view
                         .dlna_devices
@@ -394,7 +452,7 @@ impl RooUpscalerApp {
             .border_1()
             .border_color(border)
             .bg(bg)
-            .text_xs()
+            .text_base()
             .font_weight(if active {
                 gpui::FontWeight::SEMIBOLD
             } else {
@@ -429,8 +487,8 @@ impl RooUpscalerApp {
 
         div()
             .id(id)
-            .w(px(34.0))
-            .h(px(32.0))
+            .w(px(40.0))
+            .h(px(36.0))
             .flex()
             .items_center()
             .justify_center()
@@ -447,7 +505,7 @@ impl RooUpscalerApp {
                     }
                 })
             })
-            .child(svg().path(svg_path).size(px(15.0)).text_color(icon_color))
+            .child(svg().path(svg_path).size(px(18.0)).text_color(icon_color))
     }
 }
 
@@ -613,7 +671,7 @@ impl Render for RooUpscalerApp {
                                     .gap_3()
                                     .child(
                                         div()
-                                            .text_lg()
+                                            .text_2xl()
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(rgb(0x0f172a))
                                             .child("rooUpscaler"),
@@ -624,7 +682,7 @@ impl Render for RooUpscalerApp {
                                             .py_0p5()
                                             .rounded_sm()
                                             .bg(status_bg)
-                                            .text_xs()
+                                            .text_base()
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(status_fg)
                                             .child(snap.status.label()),
@@ -632,7 +690,7 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_base()
                                     .text_color(rgb(0x64748b))
                                     .child(format!("來源：{}    |    {}", snap.file_name, pos_text)),
                             ),
@@ -655,6 +713,7 @@ impl Render for RooUpscalerApp {
                                     let next = !this.snapshot.airplay_rx_enabled;
                                     this.engine.set_airplay_receiver_enabled(next);
                                     this.snapshot = this.engine.snapshot();
+                                    this.persist_settings();
                                     cx.notify();
                                 })),
                             )
@@ -669,6 +728,7 @@ impl Render for RooUpscalerApp {
                                     let next = !this.snapshot.dlna_rx_enabled;
                                     this.engine.set_dlna_receiver_enabled(next);
                                     this.snapshot = this.engine.snapshot();
+                                    this.persist_settings();
                                     cx.notify();
                                 })),
                             )
@@ -683,6 +743,7 @@ impl Render for RooUpscalerApp {
                                     let next = !this.close_to_tray;
                                     this.close_to_tray = next;
                                     this.tray.set_close_to_tray(next);
+                                    this.persist_settings();
                                     cx.notify();
                                 })),
                             )
@@ -695,7 +756,7 @@ impl Render for RooUpscalerApp {
                                     .bg(rgb(0x0284c7))
                                     .hover(|s| s.bg(rgb(0x0369a1)))
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_base()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xffffff))
                                     .child("開啟本機音檔 (WAV/FLAC/DSF)")
@@ -768,14 +829,14 @@ impl Render for RooUpscalerApp {
                             .flex_col()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_base()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0284c7))
                                     .child("1. 輸入來源"),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
                                     .child(if snap.input_rate > 0 {
@@ -790,41 +851,41 @@ impl Render for RooUpscalerApp {
                                     }),
                             ),
                     )
-                    .child(div().text_color(rgb(0x0284c7)).child("➔"))
+                    .child(div().text_xl().text_color(rgb(0x0284c7)).child("➔"))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_base()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0284c7))
                                     .child("2. DSP 升頻與調變"),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
                                     .child(dsp_stage_text),
                             ),
                     )
-                    .child(div().text_color(rgb(0x0284c7)).child("➔"))
+                    .child(div().text_xl().text_color(rgb(0x0284c7)).child("➔"))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_base()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0284c7))
                                     .child("3. 輸出目標"),
                             )
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_lg()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
                                     .child(out_stage_text),
@@ -840,7 +901,7 @@ impl Render for RooUpscalerApp {
                         .bg(rgb(0xfffbeb))
                         .border_1()
                         .border_color(rgb(0xf59e0b))
-                        .text_xs()
+                        .text_base()
                         .text_color(rgb(0x92400e))
                         .child("提示：WASAPI 共用模式經由 Windows 混音器，無法傳送 DoP DSD。請切換為「WASAPI 獨占」、「DLNA 音響」，或改選 PCM 升頻目標。"),
                 )
@@ -854,7 +915,7 @@ impl Render for RooUpscalerApp {
                         .bg(rgb(0xfffbeb))
                         .border_1()
                         .border_color(rgb(0xf59e0b))
-                        .text_xs()
+                        .text_base()
                         .text_color(rgb(0x92400e))
                         .child("提示：Native DSD (DSF 位元流) 僅支援輸出至「DLNA 音響」；若要使用本機 Windows WASAPI 輸出，請選擇 DSD64 (DoP) 或 PCM 升頻。"),
                 )
@@ -868,7 +929,7 @@ impl Render for RooUpscalerApp {
                         .bg(rgb(0xfffbeb))
                         .border_1()
                         .border_color(rgb(0xf59e0b))
-                        .text_xs()
+                        .text_base()
                         .text_color(rgb(0x92400e))
                         .child("注意：所選 DLNA 音響未於 UPnP 宣告 audio/x-dsf 支援，播放時仍會嘗試推送；若音響無聲可改選 DSD64 (DoP) 或 PCM 升頻。"),
                 )
@@ -886,7 +947,7 @@ impl Render for RooUpscalerApp {
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(320.0))
+                            .w(px(360.0))
                             .h_full()
                             .min_h_0()
                             .gap_3()
@@ -904,7 +965,7 @@ impl Render for RooUpscalerApp {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_lg()
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(rgb(0x0284c7))
                                             .child("輸入來源"),
@@ -930,7 +991,7 @@ impl Render for RooUpscalerApp {
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_base()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(rgb(0x334155))
                                             .child(format!(
@@ -967,7 +1028,7 @@ impl Render for RooUpscalerApp {
                                                 .bg(rgb(0xf8fafc))
                                                 .border_1()
                                                 .border_color(rgb(0xe2e8f0))
-                                                .text_xs()
+                                                .text_base()
                                                 .text_color(rgb(0x64748b))
                                                 .child("未偵測到輸入擷取裝置"),
                                         )
@@ -1020,7 +1081,7 @@ impl Render for RooUpscalerApp {
                                                         .gap_2()
                                                         .child(
                                                             div()
-                                                                .text_xs()
+                                                                .text_base()
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
                                                                 )
@@ -1040,7 +1101,7 @@ impl Render for RooUpscalerApp {
                                                                         } else {
                                                                             rgb(0xf1f5f9)
                                                                         })
-                                                                        .text_xs()
+                                                                        .text_base()
                                                                         .text_color(if is_active_cap {
                                                                             rgb(0x15803d)
                                                                         } else {
@@ -1057,7 +1118,7 @@ impl Render for RooUpscalerApp {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_base()
                                                         .text_color(rgb(0x64748b))
                                                         .child(format!(
                                                             "{} Hz / {}ch / {}-bit",
@@ -1094,7 +1155,7 @@ impl Render for RooUpscalerApp {
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_sm()
+                                            .text_lg()
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(rgb(0x0284c7))
                                             .child("DSP 升頻與調變"),
@@ -1117,7 +1178,7 @@ impl Render for RooUpscalerApp {
                                     .flex()
                                     .flex_col()
                                     .gap_2()
-                                    .child(div().text_xs().text_color(rgb(0x475569)).child("目標取樣率 / 調變格式"))
+                                    .child(div().text_base().text_color(rgb(0x475569)).child("目標取樣率 / 調變格式"))
                                     .child(
                                         div()
                                             .flex()
@@ -1153,7 +1214,7 @@ impl Render for RooUpscalerApp {
                                             .flex_row()
                                             .items_center()
                                             .gap_2()
-                                            .child(div().text_xs().text_color(rgb(0x475569)).child("Headroom:"))
+                                            .child(div().text_base().text_color(rgb(0x475569)).child("Headroom:"))
                                             .children([0.0f64, -1.5, -3.0, -6.0].into_iter().enumerate().map(|(i, db)| {
                                                 Self::render_pill_button(
                                                     SharedString::from(format!("hr-{}", i)),
@@ -1173,7 +1234,7 @@ impl Render for RooUpscalerApp {
                                             .flex_row()
                                             .items_center()
                                             .gap_2()
-                                            .child(div().text_xs().text_color(rgb(0x475569)).child("DSD 調變器:"))
+                                            .child(div().text_base().text_color(rgb(0x475569)).child("DSD 調變器:"))
                                             .children([(5u8, "5 階 CIFF/ASDM5"), (7u8, "7 階 ASDM7")].into_iter().map(|(ord, lbl)| {
                                                 Self::render_pill_button(
                                                     SharedString::from(format!("ord-{}", ord)),
@@ -1195,7 +1256,7 @@ impl Render for RooUpscalerApp {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_base()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(rgb(0x334155))
                                             .child(format!("升頻濾波器 ({})", self.filters.len())),
@@ -1228,7 +1289,7 @@ impl Render for RooUpscalerApp {
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(360.0))
+                            .w(px(410.0))
                             .h_full()
                             .min_h_0()
                             .gap_3()
@@ -1239,7 +1300,7 @@ impl Render for RooUpscalerApp {
                             .border_color(rgb(0xe2e8f0))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_lg()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(0x0284c7))
                                     .child("音訊輸出"),
@@ -1298,7 +1359,7 @@ impl Render for RooUpscalerApp {
                                     .justify_between()
                                     .items_center()
                                     .gap_2()
-                                    .child(div().text_xs().text_color(rgb(0x475569)).child("輸出音量"))
+                                    .child(div().text_base().text_color(rgb(0x475569)).child("輸出音量"))
                                     .child(
                                         div()
                                             .flex()
@@ -1314,6 +1375,7 @@ impl Render for RooUpscalerApp {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.volume_pct = pct;
                                                     this.engine.set_volume_gain(pct as f64 / 100.0);
+                                                    this.persist_settings();
                                                     cx.notify();
                                                 }))
                                             })),
@@ -1330,7 +1392,7 @@ impl Render for RooUpscalerApp {
                                         .pt_1()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_base()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x334155))
                                                 .child(format!("本機 WASAPI 裝置 ({})", self.devices.len())),
@@ -1369,7 +1431,7 @@ impl Render for RooUpscalerApp {
                                                 .hover(|s| s.bg(rgb(0xe0f2fe)))
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_base()
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(rgb(0x0f172a))
                                                         .child(if dev.is_default {
@@ -1380,7 +1442,7 @@ impl Render for RooUpscalerApp {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_base()
                                                         .text_color(rgb(0x64748b))
                                                         .child(format!(
                                                             "Mix: {} Hz / {}ch / {}-bit",
@@ -1403,14 +1465,14 @@ impl Render for RooUpscalerApp {
                                         .border_color(rgb(0xe2e8f0))
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_base()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x0284c7))
                                                 .child("獨占支援格式"),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_base()
                                                 .text_color(rgb(0x475569))
                                                 .child(supported_rates_text),
                                         ),
@@ -1427,7 +1489,7 @@ impl Render for RooUpscalerApp {
                                         .pt_1()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_base()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x334155))
                                                 .child(format!("區網 DLNA 音響 ({})", self.dlna_devices.len())),
@@ -1461,7 +1523,7 @@ impl Render for RooUpscalerApp {
                                                     .bg(rgb(0xf8fafc))
                                                     .border_1()
                                                     .border_color(rgb(0xe2e8f0))
-                                                    .text_xs()
+                                                    .text_base()
                                                     .text_color(rgb(0x64748b))
                                                     .child(if self.dlna_scanning {
                                                         "掃描中..."
@@ -1502,7 +1564,7 @@ impl Render for RooUpscalerApp {
                                                         .gap_2()
                                                         .child(
                                                             div()
-                                                                .text_xs()
+                                                                .text_base()
                                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                                 .text_color(rgb(0x0f172a))
                                                                 .child(dev.name.clone()),
@@ -1517,7 +1579,7 @@ impl Render for RooUpscalerApp {
                                                                 } else {
                                                                     rgb(0xf1f5f9)
                                                                 })
-                                                                .text_xs()
+                                                                .text_base()
                                                                 .text_color(if dev.supports_dsd {
                                                                     rgb(0x15803d)
                                                                 } else {
@@ -1532,7 +1594,7 @@ impl Render for RooUpscalerApp {
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_base()
                                                         .text_color(rgb(0x64748b))
                                                         .child(subtitle),
                                                 )
@@ -1551,14 +1613,14 @@ impl Render for RooUpscalerApp {
                                         .border_color(rgb(0xe2e8f0))
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_base()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x0284c7))
                                                 .child(format!("HTTP 串流伺服器 (Port {})", stream_port)),
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_base()
                                                 .text_color(rgb(0x475569))
                                                 .child(if snap.stream_url.is_empty() {
                                                     "待命".to_string()
@@ -1576,8 +1638,13 @@ impl Render for RooUpscalerApp {
 fn main() {
     tracing_subscriber::fmt::init();
 
-    let engine = AudioEngine::new();
+    let initial_settings = load_settings();
+    let engine = AudioEngine::new(
+        initial_settings.airplay_rx_enabled,
+        initial_settings.dlna_rx_enabled,
+    );
     let tray = TrayController::new();
+    tray.set_close_to_tray(initial_settings.close_to_tray);
     let engine_on_close = Arc::clone(&engine);
     let tray_on_close = tray.clone();
 
@@ -1595,9 +1662,10 @@ fn main() {
             })
             .detach();
 
-            let bounds = Bounds::centered(None, size(px(1280.0), px(780.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1400.0), px(820.0)), cx);
             let engine_for_win = Arc::clone(&engine);
             let tray_for_win = tray.clone();
+            let app_settings = initial_settings.clone();
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1613,7 +1681,10 @@ fn main() {
                     window.on_window_should_close(cx, move |_window, _cx| {
                         !tray_close.intercept_window_close()
                     });
-                    cx.new(|cx| RooUpscalerApp::new(engine_for_win, tray_for_win, cx))
+                    let settings_for_app = app_settings.clone();
+                    cx.new(|cx| {
+                        RooUpscalerApp::new(engine_for_win, tray_for_win, settings_for_app, cx)
+                    })
                 },
             )
             .expect("open main window");

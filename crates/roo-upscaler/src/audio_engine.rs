@@ -17,6 +17,7 @@ use roo_output::{
     CaptureAudioDevice, ExclusiveController, ExclusiveStartOptions, ProbeResult, RenderAudioDevice,
     SharedOutputController, SharedStartOptions,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::airplay_receiver::{AirPlayPcmQueue, AirPlayReceiverController, AirPlayRxCommand};
@@ -29,7 +30,7 @@ use crate::stream_server::{LiveHttpStream, StreamKind, StreamServer};
 
 const LIVE_PATH_KEY: &str = "/upscaler/live.wav";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputMode {
     WasapiExclusive,
     WasapiShared,
@@ -167,7 +168,7 @@ impl RoutingConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TargetFormat {
     Native,
     Pcm96k,
@@ -346,7 +347,7 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    pub fn new() -> Arc<Self> {
+    pub fn new(airplay_enabled: bool, dlna_enabled: bool) -> Arc<Self> {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -407,9 +408,8 @@ impl AudioEngine {
             worker: Mutex::new(None),
         });
 
-        // Start DLNA & AirPlay receivers by default so LAN controllers discover rooUpscaler immediately.
-        engine.set_dlna_receiver_enabled(true);
-        engine.set_airplay_receiver_enabled(true);
+        engine.set_dlna_receiver_enabled(dlna_enabled);
+        engine.set_airplay_receiver_enabled(airplay_enabled);
 
         let engine_cmd = Arc::clone(&engine);
         thread::Builder::new()

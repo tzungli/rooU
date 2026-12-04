@@ -67,6 +67,7 @@ impl TrayController {
         self.target_hwnd.store(hwnd, Ordering::SeqCst);
     }
 
+    #[cfg(test)]
     pub fn is_close_to_tray(&self) -> bool {
         self.close_to_tray.load(Ordering::Acquire)
     }

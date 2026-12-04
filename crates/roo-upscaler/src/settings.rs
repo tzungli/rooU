@@ -1,0 +1,139 @@
+//! Persistent user configuration saved under `%LOCALAPPDATA%\rooU\settings.json`.
+
+use crate::audio_engine::{OutputMode, TargetFormat};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppSettings {
+    pub output_mode: OutputMode,
+    pub selected_device_id: String,
+    pub selected_dlna_udn: String,
+    pub selected_capture_id: String,
+    pub dsp_enabled: bool,
+    pub target_format: TargetFormat,
+    pub selected_filter_id: String,
+    pub headroom_db: f64,
+    pub dsd_order: u8,
+    pub volume_pct: u8,
+    pub airplay_rx_enabled: bool,
+    pub dlna_rx_enabled: bool,
+    pub close_to_tray: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            output_mode: OutputMode::WasapiExclusive,
+            selected_device_id: String::new(),
+            selected_dlna_udn: String::new(),
+            selected_capture_id: String::new(),
+            dsp_enabled: true,
+            target_format: TargetFormat::Pcm192k,
+            selected_filter_id: "precise-linear".to_string(),
+            headroom_db: -3.0,
+            dsd_order: 5,
+            volume_pct: 100,
+            airplay_rx_enabled: true,
+            dlna_rx_enabled: true,
+            close_to_tray: false,
+        }
+    }
+}
+
+pub fn default_settings_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .or_else(|| std::env::var_os("USERPROFILE"))
+        {
+            return PathBuf::from(dir).join("rooU").join("settings.json");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(dir).join("rooU").join("settings.json");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("rooU")
+                .join("settings.json");
+        }
+    }
+    PathBuf::from("settings.json")
+}
+
+pub fn load_settings_from_path(path: &Path) -> AppSettings {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return AppSettings::default();
+    };
+    serde_json::from_str::<AppSettings>(&raw).unwrap_or_default()
+}
+
+pub fn save_settings_to_path(path: &Path, settings: &AppSettings) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+pub fn load_settings() -> AppSettings {
+    load_settings_from_path(&default_settings_path())
+}
+
+pub fn save_settings(settings: &AppSettings) {
+    save_settings_to_path(&default_settings_path(), settings);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_and_partial_json_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "roou_settings_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("settings.json");
+
+        let cfg = AppSettings {
+            output_mode: OutputMode::DlnaRenderer,
+            selected_device_id: "dev-123".to_string(),
+            selected_dlna_udn: "uuid:abc".to_string(),
+            selected_capture_id: "cap-vb".to_string(),
+            dsp_enabled: true,
+            target_format: TargetFormat::Dsd128Native,
+            selected_filter_id: "gauss-long".to_string(),
+            headroom_db: -6.0,
+            dsd_order: 7,
+            volume_pct: 80,
+            airplay_rx_enabled: false,
+            dlna_rx_enabled: true,
+            close_to_tray: true,
+        };
+        save_settings_to_path(&path, &cfg);
+        let loaded = load_settings_from_path(&path);
+        assert_eq!(loaded, cfg);
+
+        // Partial JSON fills omitted fields from Default cleanly
+        std::fs::write(&path, r#"{"close_to_tray":true,"volume_pct":50}"#).unwrap();
+        let partial = load_settings_from_path(&path);
+        assert!(partial.close_to_tray);
+        assert_eq!(partial.volume_pct, 50);
+        assert_eq!(partial.target_format, TargetFormat::Pcm192k);
+        assert!(partial.airplay_rx_enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
