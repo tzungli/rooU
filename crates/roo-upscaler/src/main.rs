@@ -619,6 +619,9 @@ impl Render for RooUpscalerApp {
         let shared_dop_warning = self.output_mode == OutputMode::WasapiShared
             && self.dsp_enabled
             && self.target_format.is_dop();
+        let dlna_dop_warning = self.output_mode == OutputMode::DlnaRenderer
+            && self.dsp_enabled
+            && self.target_format.is_dop();
         let native_dsd_local_notice = self.output_mode != OutputMode::DlnaRenderer
             && self.dsp_enabled
             && self.target_format.is_native_dsd();
@@ -937,6 +940,20 @@ impl Render for RooUpscalerApp {
                         .child("提示：WASAPI 共用模式經由 Windows 混音器，無法傳送 DoP DSD。請切換為「WASAPI 獨占」、「DLNA 音響」，或改選 PCM 升頻目標。"),
                 )
             })
+            .when(dlna_dop_warning, |el| {
+                el.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(0xfffbeb))
+                        .border_1()
+                        .border_color(rgb(0xf59e0b))
+                        .text_base()
+                        .text_color(rgb(0x92400e))
+                        .child("提示：DLNA 音響不支援透過 audio/wav 傳送 DoP DSD（直接播放會成為沙沙雜音）；請改選 Native DSD (DSF) 或 PCM 升頻。"),
+                )
+            })
             .when(native_dsd_local_notice, |el| {
                 el.child(
                     div()
@@ -962,7 +979,7 @@ impl Render for RooUpscalerApp {
                         .border_color(rgb(0xf59e0b))
                         .text_base()
                         .text_color(rgb(0x92400e))
-                        .child("注意：所選 DLNA 音響未於 UPnP 宣告 audio/x-dsf 支援，播放時仍會嘗試推送；若音響無聲可改選 DSD64 (DoP) 或 PCM 升頻。"),
+                        .child("注意：所選 DLNA 音響未於 UPnP 宣告 audio/x-dsf 支援，播放時仍會嘗試推送；若音響無聲或出現雜音請改選 PCM 升頻。"),
                 )
             })
             // Main 3-column workspace

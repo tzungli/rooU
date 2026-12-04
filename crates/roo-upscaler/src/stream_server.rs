@@ -20,8 +20,9 @@ use tokio::sync::Notify;
 
 use crate::dlna_receiver::DlnaReceiverController;
 
-const HEAD_CACHE_CAP: usize = 256 * 1024;
-const STREAM_CHUNK_BYTES: usize = 32 * 1024;
+const STREAM_ALIGN_LCM: usize = 24_576;
+const HEAD_CACHE_CAP: usize = 64 * STREAM_ALIGN_LCM;
+const STREAM_CHUNK_BYTES: usize = 2 * STREAM_ALIGN_LCM;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamKind {
@@ -65,6 +66,13 @@ impl StreamKind {
                 let total_bytes = 92 + num_blocks * 8192;
                 build_dsf_header(total_bytes, dsd_rate, total_samples_per_ch, 4096)
             }
+        }
+    }
+
+    pub const fn frame_align(&self) -> usize {
+        match *self {
+            Self::Wav24 { .. } => 6,
+            Self::Dsf { .. } => 8192,
         }
     }
 }
@@ -173,6 +181,7 @@ impl LiveHttpStream {
 
                 let payload_pos = cursor - header_len;
                 let head_len = g.head_cache.len() as u64;
+                let align = self.kind.frame_align() as u64;
                 if payload_pos < head_len {
                     let start = payload_pos as usize;
                     let end = (start + STREAM_CHUNK_BYTES).min(g.head_cache.len());
@@ -182,7 +191,14 @@ impl LiveHttpStream {
                 }
 
                 if payload_pos < g.ring_start_offset {
-                    cursor = header_len + g.ring_start_offset;
+                    let target_mod = payload_pos % align;
+                    let mut aligned_pos = g.ring_start_offset;
+                    let cur_mod = aligned_pos % align;
+                    if cur_mod != target_mod {
+                        let delta = (target_mod + align - cur_mod) % align;
+                        aligned_pos = aligned_pos.saturating_add(delta);
+                    }
+                    cursor = header_len + aligned_pos;
                 }
                 let payload_pos = cursor - header_len;
                 let rel = (payload_pos - g.ring_start_offset) as usize;
@@ -347,7 +363,10 @@ async fn handle_stream_request(
     }
 
     let start_offset = parse_range_start(&headers);
-    let byte_stream = stream::unfold((live, start_offset), |(live, cursor)| async move {
+    if start_offset > 0 {
+        return (StatusCode::RANGE_NOT_SATISFIABLE, resp_headers).into_response();
+    }
+    let byte_stream = stream::unfold((live, 0u64), |(live, cursor)| async move {
         let (chunk, next_cursor) = live.read_next_chunk(cursor).await?;
         Some((Ok::<Bytes, std::io::Error>(chunk), (live, next_cursor)))
     });
@@ -544,5 +563,139 @@ mod tests {
             assert!(soap_text.contains("audio/x-dsf"));
         });
         rx.stop(&rt);
+    }
+
+    #[test]
+    fn test_stream_constants_preserve_wav24_and_dsf_alignment() {
+        assert_eq!(HEAD_CACHE_CAP % 6, 0);
+        assert_eq!(HEAD_CACHE_CAP % 8192, 0);
+        assert_eq!(STREAM_CHUNK_BYTES % 6, 0);
+        assert_eq!(STREAM_CHUNK_BYTES % 8192, 0);
+        assert_eq!(StreamKind::Wav24 { rate: 192_000 }.frame_align(), 6);
+        assert_eq!(StreamKind::Dsf { dsd_rate: 2_822_400 }.frame_align(), 8192);
+    }
+
+    #[test]
+    fn test_http_server_rejects_nonzero_range_and_accepts_zero_range() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = StreamServer::start(&rt, 0).unwrap();
+        let live = server.create_stream(StreamKind::Wav24 { rate: 192_000 }, 256 * 1024);
+
+        let payload = vec![0x11u8; 6 * 1000];
+        live.push_bytes(&payload);
+        live.mark_eof();
+
+        let url = format!(
+            "http://127.0.0.1:{}/stream/{}/audio.wav",
+            server.port(),
+            live.token
+        );
+
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+
+            let zero_range = client
+                .get(&url)
+                .header("Range", "bytes=0-")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(zero_range.status(), reqwest::StatusCode::OK);
+            let bytes = zero_range.bytes().await.unwrap();
+            assert_eq!(&bytes[0..4], b"RIFF");
+            assert_eq!(bytes.len(), 44 + payload.len());
+
+            let mid_range = client
+                .get(&url)
+                .header("Range", "bytes=4096-")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                mid_range.status(),
+                reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            );
+
+            let tail_probe = client
+                .get(&url)
+                .header("Range", "bytes=2147479552-")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                tail_probe.status(),
+                reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            );
+        });
+    }
+
+    #[test]
+    fn test_stream_jump_after_ring_eviction_preserves_wav24_and_dsf_frame_alignment() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. WAV24 (6-byte frames), intentionally small unaligned ring_cap to force gap jump.
+            let live_wav = LiveHttpStream::new(
+                "wav-align".to_string(),
+                StreamKind::Wav24 { rate: 192_000 },
+                50_000,
+            );
+            let total_wav_frames = (HEAD_CACHE_CAP + 4 * 24_576) / 6;
+            let mut wav_data = Vec::with_capacity(total_wav_frames * 6);
+            for i in 0..total_wav_frames {
+                let tag = (i as u32).to_le_bytes();
+                wav_data.extend_from_slice(&[tag[0], tag[1], tag[2], tag[3], 0xA5, 0x5A]);
+            }
+            for chunk in wav_data.chunks(24_576) {
+                live_wav.push_bytes(chunk);
+            }
+            live_wav.mark_eof();
+
+            let mut received_wav = Vec::new();
+            let mut cursor = 0u64;
+            while let Some((chunk, next)) = live_wav.read_next_chunk(cursor).await {
+                received_wav.extend_from_slice(&chunk);
+                cursor = next;
+            }
+            assert_eq!(&received_wav[0..4], b"RIFF");
+            let pcm_payload = &received_wav[44..];
+            assert_eq!(pcm_payload.len() % 6, 0);
+            for frame in pcm_payload.chunks_exact(6) {
+                assert_eq!(&frame[4..6], &[0xA5, 0x5A]);
+            }
+
+            // 2. DSF (8192-byte stereo blocks), intentionally unaligned ring_cap to force block alignment guard.
+            let live_dsf = LiveHttpStream::new(
+                "dsf-align".to_string(),
+                StreamKind::Dsf { dsd_rate: 2_822_400 },
+                90_000,
+            );
+            let total_dsf_blocks = (HEAD_CACHE_CAP + 12 * 8192) / 8192;
+            let mut dsf_data = Vec::with_capacity(total_dsf_blocks * 8192);
+            for b in 0..total_dsf_blocks {
+                let m = (b & 0xFF) as u8;
+                dsf_data.extend(std::iter::repeat_n(m, 4096));
+                dsf_data.extend(std::iter::repeat_n(m ^ 0xFF, 4096));
+            }
+            for chunk in dsf_data.chunks(32_768) {
+                live_dsf.push_bytes(chunk);
+            }
+            live_dsf.mark_eof();
+
+            let mut received_dsf = Vec::new();
+            let mut dsf_cursor = 0u64;
+            while let Some((chunk, next)) = live_dsf.read_next_chunk(dsf_cursor).await {
+                received_dsf.extend_from_slice(&chunk);
+                dsf_cursor = next;
+            }
+            assert_eq!(&received_dsf[0..4], b"DSD ");
+            let dsf_payload = &received_dsf[92..];
+            assert_eq!(dsf_payload.len() % 8192, 0);
+            for block in dsf_payload.chunks_exact(8192) {
+                let expected_l = block[0];
+                let expected_r = expected_l ^ 0xFF;
+                assert!(block[..4096].iter().all(|&b| b == expected_l));
+                assert!(block[4096..].iter().all(|&b| b == expected_r));
+            }
+        });
     }
 }

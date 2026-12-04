@@ -692,6 +692,23 @@ impl AudioEngine {
             return;
         }
 
+        if output_mode == OutputMode::DlnaRenderer
+            && dsp_cfg.enabled
+            && routing.target_format.is_dop()
+        {
+            let mut snap = self.snapshot.lock().unwrap();
+            snap.source_kind = kind_label;
+            snap.file_name = display_name;
+            snap.has_source = true;
+            snap.output_mode = output_mode;
+            snap.dlna_target_name = dlna_name;
+            snap.status = PlaybackStatus::Error(
+                "DLNA 音響不支援透過 audio/wav 傳送 DoP DSD；請改選 Native DSD (DSF) 或 PCM 升頻"
+                    .to_string(),
+            );
+            return;
+        }
+
         {
             let mut snap = self.snapshot.lock().unwrap();
             snap.status = PlaybackStatus::Decoding;
@@ -1318,7 +1335,10 @@ impl<'a> UpscalePump<'a> {
                         StreamKind::Wav24 { rate: sr }
                     };
 
-                    let ring_cap = (self.stream_bps as usize).saturating_mul(5).max(1024 * 1024);
+                    let raw_ring_cap =
+                        (self.stream_bps as usize).saturating_mul(5).max(1024 * 1024);
+                    let ring_align = 24_576usize;
+                    let ring_cap = raw_ring_cap.div_ceil(ring_align) * ring_align;
                     self.high_water_bytes =
                         (self.stream_bps as usize).saturating_mul(3).max(512 * 1024);
                     let live = self.stream_server.create_stream(stream_kind, ring_cap);
