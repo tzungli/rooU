@@ -276,7 +276,8 @@ fn bind_mdns_socket() -> Result<std::net::UdpSocket> {
     sock.set_reuse_address(true)?;
     #[cfg(unix)]
     let _ = sock.set_reuse_port(true);
-    sock.set_nonblocking(true)?;
+    // Keep blocking mode so set_read_timeout sleeps in kernel instead of busy-spinning WouldBlock.
+    sock.set_nonblocking(false)?;
     sock.set_multicast_ttl_v4(255)?;
     sock.set_multicast_loop_v4(true)?;
 
@@ -333,7 +334,7 @@ pub fn spawn_raop_mdns_responder(
                     return;
                 }
             };
-            let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
 
             // Initial startup burst (RFC 6762 probing/announcing cadence)
             for delay_ms in [0u64, 250, 750] {
@@ -369,9 +370,10 @@ pub fn spawn_raop_mdns_responder(
                             send_multicast_all_ifaces(&sock, &cfg, 120, include_meta);
                         }
                     }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     Err(e) => {
                         tracing::debug!("mDNS recv error: {}", e);
                         std::thread::sleep(Duration::from_millis(100));

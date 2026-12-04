@@ -9,6 +9,42 @@ pub enum TrayEvent {
     RestoreWindow,
 }
 
+const DEFAULT_SINGLE_INSTANCE_MUTEX: &str = "Local\\rooUpscaler_SingleInstance_Mutex";
+
+/// Process-lifetime OS mutex guard preventing duplicate rooUpscaler instances.
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    handle_raw: isize,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        win32::close_mutex_handle(self.handle_raw);
+    }
+}
+
+pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
+    try_acquire_single_instance_named(DEFAULT_SINGLE_INSTANCE_MUTEX)
+}
+
+pub fn try_acquire_single_instance_named(name: &str) -> Option<SingleInstanceGuard> {
+    #[cfg(target_os = "windows")]
+    {
+        win32::create_named_mutex(name).map(|handle_raw| SingleInstanceGuard { handle_raw })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = name;
+        Some(SingleInstanceGuard {})
+    }
+}
+
+pub fn activate_existing_instance() {
+    #[cfg(target_os = "windows")]
+    win32::notify_existing_tray_window();
+}
+
 #[derive(Clone)]
 pub struct TrayController {
     target_hwnd: Arc<AtomicIsize>,
@@ -129,31 +165,70 @@ mod win32 {
     use std::sync::{mpsc, Arc};
     use std::thread::JoinHandle;
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+        POINT, WPARAM,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW,
-        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-        SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
-        GWLP_USERDATA, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE,
-        SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
-        WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL,
-        WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+        AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
+        GetMessageW, GetWindowLongPtrW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+        RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenu,
+        TranslateMessage, ASFW_ANY, CREATESTRUCTW, GWLP_USERDATA, HICON, IDI_APPLICATION,
+        MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     };
 
+    const TRAY_WINDOW_CLASS: &str = "rooUpscalerTrayMsgWindow";
     const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_SYNC_TRAY: u32 = WM_APP + 2;
     const WM_SHUTDOWN_TRAY: u32 = WM_APP + 3;
+    const WM_RESTORE_EXISTING: u32 = WM_APP + 4;
     const TRAY_ICON_ID: u32 = 1;
     const IDM_RESTORE: u32 = 1001;
     const IDM_EXIT: u32 = 1002;
 
     fn wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn create_named_mutex(name: &str) -> Option<isize> {
+        let wide = wide_null(name);
+        unsafe {
+            let Ok(handle) = CreateMutexW(None, false, PCWSTR(wide.as_ptr())) else {
+                return None;
+            };
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(handle.0 as isize)
+        }
+    }
+
+    pub fn close_mutex_handle(handle_raw: isize) {
+        if handle_raw != 0 {
+            unsafe {
+                let _ = CloseHandle(HANDLE(handle_raw as *mut c_void));
+            }
+        }
+    }
+
+    pub fn notify_existing_tray_window() {
+        let class_w = wide_null(TRAY_WINDOW_CLASS);
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            if let Ok(hwnd) = FindWindowW(PCWSTR(class_w.as_ptr()), PCWSTR::null()) {
+                let _ = PostMessageW(hwnd, WM_RESTORE_EXISTING, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 
     pub fn hide_window(hwnd_raw: isize) {
@@ -323,7 +398,7 @@ mod win32 {
                     .or_else(|_| LoadIconW(None, IDI_APPLICATION))
                     .unwrap_or_default();
 
-                let class_name = wide_null("rooUpscalerTrayMsgWindow");
+                let class_name = wide_null(TRAY_WINDOW_CLASS);
                 let title = wide_null("rooUpscalerTray");
 
                 let wc = WNDCLASSW {
@@ -434,6 +509,11 @@ mod win32 {
                 state.sync_icon(hwnd);
                 LRESULT(0)
             }
+            WM_RESTORE_EXISTING => {
+                restore_window(state.target_hwnd.load(Ordering::Acquire));
+                let _ = state.tx.send(TrayEvent::RestoreWindow);
+                LRESULT(0)
+            }
             WM_TRAYICON => {
                 let mouse_msg = (lparam.0 as u32) & 0xFFFF;
                 if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
@@ -464,5 +544,22 @@ mod tests {
         // With target_hwnd == 0 in headless unit tests, intercept returns false safely
         assert!(!tray.intercept_window_close());
         tray.shutdown();
+    }
+
+    #[test]
+    fn single_instance_mutex_allows_only_one_holder() {
+        let name = format!(
+            "Local\\rooU_unit_test_mutex_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let guard1 = try_acquire_single_instance_named(&name);
+        assert!(guard1.is_some());
+        assert!(try_acquire_single_instance_named(&name).is_none());
+        drop(guard1);
+        assert!(try_acquire_single_instance_named(&name).is_some());
     }
 }

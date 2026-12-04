@@ -538,7 +538,7 @@ async fn run_rtsp_server(
     let mdns_handle = spawn_raop_mdns_responder(mdns_cfg, Arc::clone(&mdns_stop));
 
     while !stop.load(Ordering::Relaxed) {
-        match tokio::time::timeout(Duration::from_millis(250), listener.accept()).await {
+        match tokio::time::timeout(Duration::from_millis(500), listener.accept()).await {
             Ok(Ok((stream, peer))) => {
                 let c = ctrl.clone();
                 let s = Arc::clone(&stop);

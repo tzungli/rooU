@@ -274,7 +274,7 @@ impl PlaybackStatus {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EngineSnapshot {
     pub status: PlaybackStatus,
     pub source_kind: String,

@@ -28,7 +28,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use roo_dsp::FilterDescriptor;
 use roo_output::{CaptureAudioDevice, ProbeResult, RenderAudioDevice};
 use settings::{load_settings, save_settings, AppSettings};
-use tray::TrayController;
+use tray::{activate_existing_instance, try_acquire_single_instance, TrayController};
 
 const PLAY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000000" d="M8.5 5.14v13.72a1 1 0 0 0 1.54.84l10.29-6.86a1 1 0 0 0 0-1.68L10.04 4.3A1 1 0 0 0 8.5 5.14z"/></svg>"##;
 const PAUSE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="6" y="4.5" width="4.2" height="15" rx="1.2" fill="#000000"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.2" fill="#000000"/></svg>"##;
@@ -166,8 +166,11 @@ impl RooUpscalerApp {
                     if view.tray.drain_restore_requested() {
                         cx.activate(true);
                     }
-                    view.snapshot = view.engine.snapshot();
-                    cx.notify();
+                    let next = view.engine.snapshot();
+                    if next != view.snapshot {
+                        view.snapshot = next;
+                        cx.notify();
+                    }
                 })
                 .is_ok();
             if !keep_going {
@@ -1676,6 +1679,11 @@ fn format_display_version(pkg_version: &str) -> String {
 }
 
 fn main() {
+    let Some(_single_instance) = try_acquire_single_instance() else {
+        activate_existing_instance();
+        return;
+    };
+
     tracing_subscriber::fmt::init();
 
     let initial_settings = load_settings();
