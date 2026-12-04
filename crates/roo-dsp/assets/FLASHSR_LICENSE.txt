@@ -1,0 +1,4 @@
+FlashSR Audio Super-Resolution Model (flashsr.onnx)
+Source: https://huggingface.co/YatharthS/FlashSR (onnx/model.onnx)
+Original project: https://github.com/ysharma3501/FlashSR (based on HierSpeech++ upsampler; ONNX export by Xenova)
+License: Apache License 2.0 (http://www.apache.org/licenses/LICENSE-2.0)

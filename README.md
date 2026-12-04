@@ -4,7 +4,7 @@
 
 ## 專案架構
 
-- `crates/roo-dsp` — 高精度多相 FIR / Hermite 升頻濾波器、線性／最小相位轉換、5 階／7 階／`ASDM5EC`／`ASDM7EC` DSD 調變器、Dither、PEQ、捲積與即時串流管線（`RealtimeDspPipeline`），支援 DSD 零配置緩衝與執行緒高優先權排程。
+- `crates/roo-dsp` — 高精度多相 FIR / Hermite 升頻濾波器、線性／最小相位轉換、5 階／7 階／`ASDM5EC`／`ASDM7EC` DSD 調變器、Dither、PEQ、捲積、輕量即時 AI 音訊高頻還原（內嵌 `FlashSR` ONNX 模型，支援 Windows DirectML GPU 加速與 CPU 自動備援）以及即時串流管線（`RealtimeDspPipeline`），支援 DSD 零配置緩衝與執行緒高優先權排程。
 - `crates/roo-decoder` — 本機與串流音檔解碼（支援 `WAV`、`AIFF`、`FLAC`、`DSF`、ISO-BMFF CMAF 及常見音訊格式）。
 - `crates/roo-output` — Windows WASAPI 獨占（Exclusive）與共用（Shared）輸出控制器、裝置探測與虛擬音效卡／系統音訊擷取。
 - `crates/roo-upscaler` — 原生 GPUI 桌面介面、統一音訊引擎（`AudioEngine`）、HTTP WAV/DSF/封面串流伺服器、DLNA `MediaRenderer` 接收端／控制端，以及 AirPlay 1 (`RAOP`) mDNS／RTSP／RTP 接收端。
@@ -18,6 +18,7 @@
 - **高精度即時 DSP 升頻與調變**：
   - **升頻／調變目標格式**：`原音直出 (1x)`、`PCM 2x (88.2 / 96 kHz)`、`PCM 4x (176.4 / 192 kHz)`、`DSD64 (DoP)`、`DSD64`、`DSD128`、`DSD256`、`DSD512`。
   - **DSD 調變器**：支援 `5階`、`7階`、`ASDM5EC`、`ASDM7EC`，並可切換多款多相濾波器與 Headroom（`0.0 / -1.5 / -3.0 / -6.0 dB`）。
+  - **AI 還原（輕量即時高頻重建）**：內嵌 `FlashSR` ONNX 模型，優先使用 Windows DirectML GPU 加速（自動保留 CPU 備援），採用單一 Mid 聲道推論與 25% 重疊 Tukey COLA 分頻域混合（10.5 kHz 以下 100% 保留原始立體聲，10.5 kHz 以上自適應補全壓縮流失的高頻細節）；`> 48 kHz` 高解析音檔與 `.dsf` 原生直通自動略過，可隨時於介面開啟／關閉，且每次程式啟動時固定為關閉狀態。
 - **DLNA 串流與控制端**：
   - 內建 `axum` HTTP 串流伺服器，支援 WAV 24-bit（6-byte 幀對齊）與 Native DSF（8192-byte 區塊對齊）、嚴格 HTTP `Range` 防護、封面圖 `/cover/{token}` 推送（無專輯封面時自動顯示 `rooUpscaler` 圖示）。
   - 強化對 EVERSOLO T8 等支援 Native DSD 機種之 UPnP 能力偵測，並於程式關閉時立即送出 UPnP `Stop` 指令讓音響即時停止播放。

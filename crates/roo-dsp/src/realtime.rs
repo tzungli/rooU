@@ -29,6 +29,8 @@ pub struct RealtimeDspConfig {
     pub dsd_mode: String,
     #[serde(default = "default_dsd_order")]
     pub dsd_order: u8,
+    #[serde(default)]
+    pub ai_restore_enabled: bool,
 }
 
 impl Default for RealtimeDspConfig {
@@ -40,6 +42,7 @@ impl Default for RealtimeDspConfig {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            ai_restore_enabled: false,
         }
     }
 }
@@ -378,6 +381,9 @@ pub struct RealtimeDspPipeline {
     pre_resampler: Option<StreamingHermiteResampler>,
     drift_resampler: Option<StreamingHermiteResampler>,
     drift_ppm: f64,
+    ai_restorer: Option<crate::ai_restore::AiAudioRestorer>,
+    scratch_ai_l: Vec<f64>,
+    scratch_ai_r: Vec<f64>,
     bank: Option<WorkerBank>,
     hist_l: Vec<f64>,
     hist_r: Vec<f64>,
@@ -467,6 +473,12 @@ impl RealtimeDspPipeline {
             (None, 0, 0, Vec::new(), Vec::new())
         };
 
+        let ai_restorer = if cfg.ai_restore_enabled {
+            crate::ai_restore::AiAudioRestorer::new(base_in)
+        } else {
+            None
+        };
+
         if factor <= 1 {
             return Self {
                 factor: 1,
@@ -477,6 +489,9 @@ impl RealtimeDspPipeline {
                 pre_resampler,
                 drift_resampler: None,
                 drift_ppm: 0.0,
+                ai_restorer,
+                scratch_ai_l: Vec::new(),
+                scratch_ai_r: Vec::new(),
                 bank: None,
                 hist_l: Vec::new(),
                 hist_r: Vec::new(),
@@ -512,6 +527,9 @@ impl RealtimeDspPipeline {
             pre_resampler,
             drift_resampler: None,
             drift_ppm: 0.0,
+            ai_restorer,
+            scratch_ai_l: Vec::new(),
+            scratch_ai_r: Vec::new(),
             bank,
             hist_l: vec![0.0f64; max_taps],
             hist_r: vec![0.0f64; max_taps],
@@ -586,6 +604,9 @@ impl RealtimeDspPipeline {
         if let Some(drift) = self.drift_resampler.as_mut() {
             drift.reset();
         }
+        if let Some(ai) = self.ai_restorer.as_mut() {
+            ai.reset();
+        }
         if let Some(m) = self.dsd_mod.as_mut() {
             m.reset_state();
             self.s1_buf_l.clear();
@@ -600,17 +621,29 @@ impl RealtimeDspPipeline {
         if n == 0 {
             return false;
         }
+        let (ai_l, ai_r): (&[f64], &[f64]) = if let Some(ai) = self.ai_restorer.as_mut() {
+            self.scratch_ai_l.clear();
+            self.scratch_ai_r.clear();
+            ai.process(&in_l[..n], &in_r[..n], &mut self.scratch_ai_l, &mut self.scratch_ai_r);
+            if self.scratch_ai_l.is_empty() {
+                return false;
+            }
+            (&self.scratch_ai_l, &self.scratch_ai_r)
+        } else {
+            (&in_l[..n], &in_r[..n])
+        };
+
         let resampler = self.pre_resampler.as_mut().or(self.drift_resampler.as_mut());
         let (stage_l, stage_r): (&[f64], &[f64]) = if let Some(r) = resampler {
             self.scratch_pre_l.clear();
             self.scratch_pre_r.clear();
-            r.process(&in_l[..n], &in_r[..n], &mut self.scratch_pre_l, &mut self.scratch_pre_r);
+            r.process(ai_l, ai_r, &mut self.scratch_pre_l, &mut self.scratch_pre_r);
             if self.scratch_pre_l.is_empty() {
                 return false;
             }
             (&self.scratch_pre_l, &self.scratch_pre_r)
         } else {
-            (&in_l[..n], &in_r[..n])
+            (ai_l, ai_r)
         };
 
         let (out_l, out_r) = if into_dsd_buf {
@@ -860,6 +893,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            ai_restore_enabled: false,
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert_eq!(dsp.input_rate(), 44_100);
@@ -882,6 +916,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            ai_restore_enabled: false,
         };
         let mut dsp = RealtimeDspPipeline::new(48_000, &cfg);
         assert_eq!(dsp.input_rate(), 48_000);
@@ -901,6 +936,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: "dsd64".to_string(),
             dsd_order: 5,
+            ai_restore_enabled: false,
         };
         let mut dsp = RealtimeDspPipeline::new(48_000, &cfg);
         assert_eq!(dsp.output_rate(), 352_800);
@@ -926,6 +962,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: "dsd256".to_string(),
             dsd_order: 5,
+            ai_restore_enabled: false,
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert_eq!(dsp.dsd_rate(), 11_289_600);
@@ -965,6 +1002,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            ai_restore_enabled: false,
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert!(dsp.max_taps() >= 128);
@@ -989,6 +1027,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            ai_restore_enabled: false,
         };
         let in_sig: Vec<f64> = (0..4410)
             .map(|i| 0.3 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 44_100.0).sin())
@@ -1005,5 +1044,31 @@ mod tests {
         assert!(out_more.len() > out_fewer.len());
         assert_eq!(out_more.len() % 6, 0);
         assert_eq!(out_fewer.len() % 6, 0);
+    }
+
+    #[test]
+    fn test_realtime_pipeline_with_ai_restore_44k1_to_176k4() {
+        let cfg = RealtimeDspConfig {
+            enabled: true,
+            target_rate: 176_400,
+            filter_name: "gauss".to_string(),
+            headroom_db: -3.0,
+            dsd_mode: String::new(),
+            dsd_order: 5,
+            ai_restore_enabled: true,
+        };
+        let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
+        assert_eq!(dsp.output_rate(), 176_400);
+        let in_l: Vec<f64> = (0..16_000)
+            .map(|i| {
+                let t = i as f64 / 44_100.0;
+                0.35 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()
+                    + 0.20 * (2.0 * std::f64::consts::PI * 4500.0 * t).sin()
+            })
+            .collect();
+        let out = dsp.process_to_pcm24(&in_l, &in_l, 1.0);
+        assert!(!out.is_empty());
+        assert_eq!(out.len() % 6, 0);
+        assert!(out.iter().any(|&b| b != 0));
     }
 }

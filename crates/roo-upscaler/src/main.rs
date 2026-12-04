@@ -133,6 +133,7 @@ struct RooUpscalerApp {
 
     output_mode: OutputMode,
     dsp_enabled: bool,
+    ai_restore_enabled: bool,
     target_format: TargetFormat,
     selected_filter_id: String,
     headroom_db: f64,
@@ -287,6 +288,7 @@ impl RooUpscalerApp {
             dlna_scanning: false,
             output_mode: initial.output_mode,
             dsp_enabled: initial.dsp_enabled,
+            ai_restore_enabled: false,
             target_format: initial.target_format,
             selected_filter_id,
             headroom_db,
@@ -311,6 +313,7 @@ impl RooUpscalerApp {
             selected_dlna_udn: self.selected_dlna_udn.clone(),
             selected_capture_id: self.selected_capture_id.clone(),
             dsp_enabled: self.dsp_enabled,
+            ai_restore_enabled: false,
             target_format: self.target_format,
             selected_filter_id: self.selected_filter_id.clone(),
             headroom_db: self.headroom_db,
@@ -354,6 +357,7 @@ impl RooUpscalerApp {
         Some(RoutingConfig {
             target_format: self.target_format,
             dsp_enabled: self.dsp_enabled,
+            ai_restore_enabled: self.ai_restore_enabled,
             filter_id: self.selected_filter_id.clone(),
             headroom_db: self.headroom_db,
             dsd_order: self.dsd_order,
@@ -704,25 +708,36 @@ impl Render for RooUpscalerApp {
         let dsp_stage_text: SharedString =
             if snap.file_name.to_ascii_lowercase().ends_with(".dsf") && snap.dsd_rate > 0 {
                 "DSF 原生直通 (無 DSP)".to_string().into()
-            } else if !self.dsp_enabled || self.target_format == TargetFormat::Native {
+            } else if !self.dsp_enabled {
                 "直出 Bypass (1x 原音)".to_string().into()
-            } else if self.target_format.is_dsd() {
-                format!(
-                    "{} | {} ({}) | {:.1} dB",
-                    self.target_format.label(),
-                    self.selected_filter_id,
-                    Self::dsd_modulator_label(self.dsd_order),
-                    self.headroom_db
-                )
-                .into()
+            } else if self.target_format == TargetFormat::Native {
+                if self.ai_restore_enabled {
+                    "AI 還原 | 原音 (1x)".to_string().into()
+                } else {
+                    "直出 Bypass (1x 原音)".to_string().into()
+                }
             } else {
-                format!(
-                    "{} | {} | {:.1} dB",
-                    self.target_format.label(),
-                    self.selected_filter_id,
-                    self.headroom_db
-                )
-                .into()
+                let ai_tag = if self.ai_restore_enabled { " | AI 還原" } else { "" };
+                if self.target_format.is_dsd() {
+                    format!(
+                        "{} | {} ({}) | {:.1} dB{}",
+                        self.target_format.label(),
+                        self.selected_filter_id,
+                        Self::dsd_modulator_label(self.dsd_order),
+                        self.headroom_db,
+                        ai_tag
+                    )
+                    .into()
+                } else {
+                    format!(
+                        "{} | {} | {:.1} dB{}",
+                        self.target_format.label(),
+                        self.selected_filter_id,
+                        self.headroom_db,
+                        ai_tag
+                    )
+                    .into()
+                }
             };
 
         let selected_dlna = self.selected_dlna_device().cloned();
@@ -1334,18 +1349,40 @@ impl Render for RooUpscalerApp {
                                             .child("DSP 升頻與調變"),
                                     )
                                     .child(
-                                        Self::render_pill_button(
-                                            "btn-dsp-toggle",
-                                            if self.dsp_enabled { "DSP: 啟用中" } else { "DSP: Bypass" },
-                                            self.dsp_enabled,
-                                            false,
-                                        )
-                                        .w(px(124.0))
-                                        .text_center()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dsp_enabled = !this.dsp_enabled;
-                                            this.restart_if_active(cx);
-                                        })),
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Self::render_pill_button(
+                                                    "btn-ai-restore-toggle",
+                                                    "AI 還原",
+                                                    self.dsp_enabled && self.ai_restore_enabled,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.ai_restore_enabled = !this.ai_restore_enabled;
+                                                    if this.ai_restore_enabled {
+                                                        this.dsp_enabled = true;
+                                                    }
+                                                    this.restart_if_active(cx);
+                                                })),
+                                            )
+                                            .child(
+                                                Self::render_pill_button(
+                                                    "btn-dsp-toggle",
+                                                    if self.dsp_enabled { "DSP: 啟用中" } else { "DSP: Bypass" },
+                                                    self.dsp_enabled,
+                                                    false,
+                                                )
+                                                .w(px(124.0))
+                                                .text_center()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.dsp_enabled = !this.dsp_enabled;
+                                                    this.restart_if_active(cx);
+                                                })),
+                                            ),
                                     ),
                             )
                             .child(

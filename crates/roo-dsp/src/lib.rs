@@ -9,6 +9,7 @@ pub mod registry;
 pub mod replaygain;
 pub mod realtime;
 pub mod live_bridge;
+pub mod ai_restore;
 
 pub use fir::*;
 pub use phase::*;
@@ -21,6 +22,7 @@ pub use registry::*;
 pub use replaygain::*;
 pub use realtime::*;
 pub use live_bridge::*;
+pub use ai_restore::*;
 
 /// On macOS Apple Silicon, promotes the calling real-time DSP worker thread to
 /// `QOS_CLASS_USER_INITIATED` so the OS scheduler places it on Performance cores (P-cores)

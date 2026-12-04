@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 serde = { workspace = true }
 rustfft = { workspace = true }
+ort = { workspace = true }
 
 [dev-dependencies]
 approx = "0.5"

@@ -220,6 +220,7 @@ impl AudioSource {
 pub struct RoutingConfig {
     pub target_format: TargetFormat,
     pub dsp_enabled: bool,
+    pub ai_restore_enabled: bool,
     pub filter_id: String,
     pub headroom_db: f64,
     pub dsd_order: u8,
@@ -230,6 +231,7 @@ impl RoutingConfig {
     pub fn dsp_config(&self) -> RealtimeDspConfig {
         self.target_format.to_dsp_config(
             self.dsp_enabled,
+            self.ai_restore_enabled,
             &self.filter_id,
             self.headroom_db,
             self.dsd_order,
@@ -299,6 +301,7 @@ impl TargetFormat {
     pub fn to_dsp_config(
         &self,
         dsp_enabled: bool,
+        ai_restore_enabled: bool,
         filter_id: &str,
         headroom_db: f64,
         dsd_order: u8,
@@ -324,6 +327,7 @@ impl TargetFormat {
             headroom_db,
             dsd_mode,
             dsd_order,
+            ai_restore_enabled: dsp_enabled && ai_restore_enabled,
         }
     }
 }
@@ -458,6 +462,7 @@ impl AudioEngine {
         let default_routing = RoutingConfig {
             target_format: TargetFormat::Pcm192k,
             dsp_enabled: true,
+            ai_restore_enabled: false,
             filter_id: "precise-linear".to_string(),
             headroom_db: -3.0,
             dsd_order: 5,
@@ -2341,36 +2346,42 @@ mod tests {
 
     #[test]
     fn test_target_format_to_dsp_config() {
-        let cfg_native = TargetFormat::Native.to_dsp_config(true, "precise-linear", -3.0, 5);
+        let cfg_native = TargetFormat::Native.to_dsp_config(true, false, "precise-linear", -3.0, 5);
         assert!(!cfg_native.enabled);
+        assert!(!cfg_native.ai_restore_enabled);
 
-        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, "gauss-long", -1.5, 5);
+        let cfg_native_ai = TargetFormat::Native.to_dsp_config(true, true, "precise-linear", -3.0, 5);
+        assert!(!cfg_native_ai.enabled);
+        assert!(cfg_native_ai.ai_restore_enabled);
+
+        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, true, "gauss-long", -1.5, 5);
         assert!(cfg_pcm.enabled);
+        assert!(cfg_pcm.ai_restore_enabled);
         assert_eq!(cfg_pcm.target_rate, 192_000);
         assert_eq!(cfg_pcm.dsd_mode, "");
         assert_eq!(cfg_pcm.filter_name, "gauss-long");
 
-        let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, "poly-ext2", -3.0, 5);
+        let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, false, "poly-ext2", -3.0, 5);
         assert!(cfg_dsd_dop.enabled);
         assert_eq!(cfg_dsd_dop.dsd_mode, "dsd64");
         assert!(TargetFormat::Dsd64Dop.is_dop());
         assert!(!TargetFormat::Dsd64Dop.is_native_dsd());
 
-        let cfg_dsd64_native = TargetFormat::Dsd64Native.to_dsp_config(true, "poly-ext2", -3.0, 5);
+        let cfg_dsd64_native = TargetFormat::Dsd64Native.to_dsp_config(true, false, "poly-ext2", -3.0, 5);
         assert_eq!(cfg_dsd64_native.dsd_mode, "dsd64");
         assert!(TargetFormat::Dsd64Native.is_native_dsd());
 
-        let cfg_dsd128 = TargetFormat::Dsd128Native.to_dsp_config(true, "poly-ext2", -3.0, 7);
+        let cfg_dsd128 = TargetFormat::Dsd128Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7);
         assert_eq!(cfg_dsd128.dsd_mode, "dsd128");
         assert_eq!(cfg_dsd128.dsd_order, 7);
         assert!(TargetFormat::Dsd128Native.is_native_dsd());
 
-        let cfg_dsd256 = TargetFormat::Dsd256Native.to_dsp_config(true, "poly-ext2", -3.0, 7);
+        let cfg_dsd256 = TargetFormat::Dsd256Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7);
         assert_eq!(cfg_dsd256.dsd_mode, "dsd256");
         assert!(TargetFormat::Dsd256Native.is_native_dsd());
         assert_eq!(TargetFormat::Dsd256Native.label(), "DSD256");
 
-        let cfg_dsd512 = TargetFormat::Dsd512Native.to_dsp_config(true, "poly-ext2", -3.0, 70);
+        let cfg_dsd512 = TargetFormat::Dsd512Native.to_dsp_config(true, false, "poly-ext2", -3.0, 70);
         assert_eq!(cfg_dsd512.dsd_mode, "dsd512");
         assert_eq!(cfg_dsd512.dsd_order, 70);
         assert!(TargetFormat::Dsd512Native.is_native_dsd());

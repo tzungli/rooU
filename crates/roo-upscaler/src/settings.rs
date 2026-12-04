@@ -12,6 +12,7 @@ pub struct AppSettings {
     pub selected_dlna_udn: String,
     pub selected_capture_id: String,
     pub dsp_enabled: bool,
+    pub ai_restore_enabled: bool,
     pub target_format: TargetFormat,
     pub selected_filter_id: String,
     pub headroom_db: f64,
@@ -30,6 +31,7 @@ impl Default for AppSettings {
             selected_dlna_udn: String::new(),
             selected_capture_id: String::new(),
             dsp_enabled: true,
+            ai_restore_enabled: false,
             target_format: TargetFormat::Pcm192k,
             selected_filter_id: "precise-linear".to_string(),
             headroom_db: -3.0,
@@ -113,6 +115,7 @@ mod tests {
             selected_dlna_udn: "uuid:abc".to_string(),
             selected_capture_id: "cap-vb".to_string(),
             dsp_enabled: true,
+            ai_restore_enabled: true,
             target_format: TargetFormat::Dsd128Native,
             selected_filter_id: "gauss-long".to_string(),
             headroom_db: -6.0,
@@ -132,6 +135,7 @@ mod tests {
         assert!(partial.close_to_tray);
         assert_eq!(partial.volume_pct, 50);
         assert_eq!(partial.target_format, TargetFormat::Pcm192k);
+        assert!(!partial.ai_restore_enabled);
         assert!(partial.airplay_rx_enabled);
 
         let _ = std::fs::remove_dir_all(&dir);
