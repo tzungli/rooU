@@ -143,8 +143,8 @@ pub enum PlaybackStatus {
 impl PlaybackStatus {
     pub fn label(&self) -> String {
         match self {
-            Self::Idle => "待命 (請開啟本機音檔)".to_string(),
-            Self::Decoding => "解碼與預熱升頻緩衝中...".to_string(),
+            Self::Idle => "待命".to_string(),
+            Self::Decoding => "緩衝解碼中".to_string(),
             Self::Playing => "播放中".to_string(),
             Self::Paused => "已暫停".to_string(),
             Self::Stopped => "已停止".to_string(),

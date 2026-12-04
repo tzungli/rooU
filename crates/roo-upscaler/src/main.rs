@@ -624,7 +624,7 @@ impl Render for RooUpscalerApp {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0284c7))
-                                    .child("1. 輸入來源 (本機 / Step 3-4 AirPlay・DLNA)"),
+                                    .child("1. 輸入來源"),
                             )
                             .child(
                                 div()
@@ -634,7 +634,7 @@ impl Render for RooUpscalerApp {
                                     .child(if snap.input_rate > 0 {
                                         format!("本機檔案 @ {}", Self::format_rate_khz(snap.input_rate))
                                     } else {
-                                        "等待載入音檔".to_string()
+                                        "—".to_string()
                                     }),
                             ),
                     )
@@ -648,7 +648,7 @@ impl Render for RooUpscalerApp {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0284c7))
-                                    .child("2. roo-dsp 升頻與調變"),
+                                    .child("2. DSP 升頻與調變"),
                             )
                             .child(
                                 div()
@@ -668,7 +668,7 @@ impl Render for RooUpscalerApp {
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0284c7))
-                                    .child("3. 輸出目標 (WASAPI / DLNA 音響)"),
+                                    .child("3. 輸出目標"),
                             )
                             .child(
                                 div()
@@ -748,7 +748,7 @@ impl Render for RooUpscalerApp {
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(0x0284c7))
-                                    .child("音訊輸出目標 (WASAPI / DLNA)"),
+                                    .child("音訊輸出"),
                             )
                             .child(
                                 div()
@@ -912,7 +912,7 @@ impl Render for RooUpscalerApp {
                                                 .text_xs()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x0284c7))
-                                                .child("獨占模式支援格式 (Probe)"),
+                                                .child("獨占支援格式"),
                                         )
                                         .child(
                                             div()
@@ -970,9 +970,9 @@ impl Render for RooUpscalerApp {
                                                     .text_xs()
                                                     .text_color(rgb(0x64748b))
                                                     .child(if self.dlna_scanning {
-                                                        "正在透過 SSDP 探索區網內的 DLNA MediaRenderer 裝置..."
+                                                        "掃描中..."
                                                     } else {
-                                                        "尚未找到區網 DLNA 音響，請確認音響與電腦在同一區網後點擊「掃描 DLNA 音響」。"
+                                                        "未偵測到 DLNA 音響"
                                                     }),
                                             )
                                         })
@@ -1067,7 +1067,7 @@ impl Render for RooUpscalerApp {
                                                 .text_xs()
                                                 .text_color(rgb(0x475569))
                                                 .child(if snap.stream_url.is_empty() {
-                                                    "待命中：播放時自動產生 WAV / DSF 區網串流網址".to_string()
+                                                    "待命".to_string()
                                                 } else {
                                                     snap.stream_url.clone()
                                                 }),
@@ -1100,7 +1100,7 @@ impl Render for RooUpscalerApp {
                                             .text_sm()
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(rgb(0x0284c7))
-                                            .child("DSP 升頻 / 濾波 / DSD 調變器 (roo-dsp)"),
+                                            .child("DSP 升頻與調變"),
                                     )
                                     .child(
                                         Self::render_pill_button(
