@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/roo-dsp",
+    "crates/roo-decoder",
+    "crates/roo-output",
+    "crates/roo-upscaler",
+]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.38", features = ["full"] }
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+byteorder = "1.5"
+rand = "0.8"
+symphonia = { version = "0.5", features = ["all"] }
+reqwest = { version = "0.12", features = ["json", "stream", "blocking"] }
+rustfft = "6.2"
+axum = "0.8"
+bytes = "1.12"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+roxmltree = "0.20"
+socket2 = { version = "0.6", features = ["all"] }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_Security",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_FunctionDiscovery",
+] }
+gpui = "0.2.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,408 @@
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::Result;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use bytes::Bytes;
+use futures_util::stream;
+use roo_dsp::build_dsf_header;
+use roo_dsp::live_bridge::build_streaming_wav24_header;
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+
+const HEAD_CACHE_CAP: usize = 256 * 1024;
+const STREAM_CHUNK_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamKind {
+    Wav24 { rate: u32 },
+    Dsf { dsd_rate: u32 },
+}
+
+impl StreamKind {
+    pub fn mime_type(&self) -> &'static str {
+        match self {
+            Self::Wav24 { .. } => "audio/wav",
+            Self::Dsf { .. } => "audio/x-dsf",
+        }
+    }
+
+    pub fn filename(&self) -> &'static str {
+        match self {
+            Self::Wav24 { .. } => "audio.wav",
+            Self::Dsf { .. } => "audio.dsf",
+        }
+    }
+
+    pub fn protocol_info(&self) -> String {
+        format!(
+            "http-get:*:{}:DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000",
+            self.mime_type()
+        )
+    }
+
+    pub fn content_features(&self) -> &'static str {
+        "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+    }
+
+    pub fn build_header(&self) -> Vec<u8> {
+        match *self {
+            Self::Wav24 { rate } => build_streaming_wav24_header(rate).to_vec(),
+            Self::Dsf { dsd_rate } => {
+                // Use a large streaming size (~2h DSD64 / ~30m DSD256) so renderers don't stop early.
+                let num_blocks = 0x000F_FFFFu64;
+                let total_samples_per_ch = num_blocks * 32_768;
+                let total_bytes = 92 + num_blocks * 8192;
+                build_dsf_header(total_bytes, dsd_rate, total_samples_per_ch, 4096)
+            }
+        }
+    }
+}
+
+struct StreamBufferInner {
+    header: Vec<u8>,
+    head_cache: Vec<u8>,
+    ring: VecDeque<u8>,
+    ring_start_offset: u64,
+    total_pushed: u64,
+    eof: bool,
+    closed: bool,
+}
+
+pub struct LiveHttpStream {
+    pub token: String,
+    pub kind: StreamKind,
+    inner: Mutex<StreamBufferInner>,
+    notify: Notify,
+}
+
+impl LiveHttpStream {
+    pub fn new(token: String, kind: StreamKind, max_ring_bytes: usize) -> Arc<Self> {
+        let header = kind.build_header();
+        Arc::new(Self {
+            token,
+            kind,
+            inner: Mutex::new(StreamBufferInner {
+                header,
+                head_cache: Vec::with_capacity(HEAD_CACHE_CAP),
+                ring: VecDeque::with_capacity(max_ring_bytes.min(2 * 1024 * 1024)),
+                ring_start_offset: 0,
+                total_pushed: 0,
+                eof: false,
+                closed: false,
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    pub fn push_bytes(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.closed || g.eof {
+                return;
+            }
+            let mut slice = data;
+            if g.head_cache.len() < HEAD_CACHE_CAP {
+                let space = HEAD_CACHE_CAP - g.head_cache.len();
+                let take = space.min(slice.len());
+                g.head_cache.extend_from_slice(&slice[..take]);
+                g.total_pushed += take as u64;
+                g.ring_start_offset = g.head_cache.len() as u64;
+                slice = &slice[take..];
+            }
+            if !slice.is_empty() {
+                g.ring.extend(slice);
+                g.total_pushed += slice.len() as u64;
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn mark_eof(&self) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.eof = true;
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn close(&self) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.closed = true;
+            g.ring.clear();
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        self.inner.lock().map(|g| g.ring.len()).unwrap_or(0)
+    }
+
+    /// Read the next chunk starting at HTTP byte offset `cursor`.
+    /// Returns `Ok(Some((chunk, next_cursor)))`, or `Ok(None)` at clean EOF/close.
+    pub async fn read_next_chunk(&self, mut cursor: u64) -> Option<(Bytes, u64)> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut g = self.inner.lock().unwrap();
+                if g.closed {
+                    return None;
+                }
+
+                let header_len = g.header.len() as u64;
+                if cursor < header_len {
+                    let start = cursor as usize;
+                    let chunk = Bytes::copy_from_slice(&g.header[start..]);
+                    let next = header_len;
+                    return Some((chunk, next));
+                }
+
+                let payload_pos = cursor - header_len;
+                let head_len = g.head_cache.len() as u64;
+                if payload_pos < head_len {
+                    let start = payload_pos as usize;
+                    let end = (start + STREAM_CHUNK_BYTES).min(g.head_cache.len());
+                    let chunk = Bytes::copy_from_slice(&g.head_cache[start..end]);
+                    let next = cursor + (end - start) as u64;
+                    return Some((chunk, next));
+                }
+
+                if payload_pos < g.ring_start_offset {
+                    cursor = header_len + g.ring_start_offset;
+                }
+                let payload_pos = cursor - header_len;
+                let rel = (payload_pos - g.ring_start_offset) as usize;
+                if rel < g.ring.len() {
+                    let avail = g.ring.len() - rel;
+                    let take = avail.min(STREAM_CHUNK_BYTES);
+                    let mut out = Vec::with_capacity(take);
+                    let (s1, s2) = g.ring.as_slices();
+                    if rel < s1.len() {
+                        let first = take.min(s1.len() - rel);
+                        out.extend_from_slice(&s1[rel..rel + first]);
+                        if take > first {
+                            out.extend_from_slice(&s2[..take - first]);
+                        }
+                    } else {
+                        let s2_rel = rel - s1.len();
+                        out.extend_from_slice(&s2[s2_rel..s2_rel + take]);
+                    }
+                    let drain_n = rel + take;
+                    g.ring.drain(..drain_n);
+                    g.ring_start_offset += drain_n as u64;
+                    let next = cursor + take as u64;
+                    return Some((Bytes::from(out), next));
+                }
+
+                if g.eof {
+                    return None;
+                }
+            }
+
+            let _ = tokio::time::timeout(Duration::from_millis(250), notified).await;
+        }
+    }
+}
+
+pub struct StreamServer {
+    port: u16,
+    active_stream: Arc<Mutex<Option<Arc<LiveHttpStream>>>>,
+    seq: AtomicU64,
+}
+
+impl StreamServer {
+    pub fn start(runtime: &tokio::runtime::Runtime, preferred_port: u16) -> Result<Arc<Self>> {
+        let std_listener = std::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], preferred_port)))
+            .or_else(|_| std::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], 0))))?;
+        std_listener.set_nonblocking(true)?;
+        let port = std_listener.local_addr()?.port();
+
+        let active_stream = Arc::new(Mutex::new(None));
+        let server = Arc::new(Self {
+            port,
+            active_stream: Arc::clone(&active_stream),
+            seq: AtomicU64::new(1),
+        });
+
+        let app = Router::new()
+            .route(
+                "/stream/{token}/{filename}",
+                get(handle_stream_request).head(handle_stream_request),
+            )
+            .with_state(Arc::clone(&active_stream));
+
+        runtime.spawn(async move {
+            let Ok(listener) = TcpListener::from_std(std_listener) else {
+                tracing::error!("Failed to convert TcpListener for StreamServer");
+                return;
+            };
+            tracing::info!("StreamServer listening on 0.0.0.0:{}", port);
+            if let Err(e) = axum::serve(listener, app).await {
+                tracing::error!("StreamServer serve error: {}", e);
+            }
+        });
+
+        Ok(server)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn create_stream(&self, kind: StreamKind, max_ring_bytes: usize) -> Arc<LiveHttpStream> {
+        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+        let token = format!("s-{}", id);
+        let stream = LiveHttpStream::new(token, kind, max_ring_bytes);
+        let mut guard = self.active_stream.lock().unwrap();
+        if let Some(prev) = guard.take() {
+            prev.close();
+        }
+        *guard = Some(Arc::clone(&stream));
+        stream
+    }
+
+    pub fn close_active(&self) {
+        if let Some(prev) = self.active_stream.lock().unwrap().take() {
+            prev.close();
+        }
+    }
+}
+
+fn parse_range_start(headers: &HeaderMap) -> u64 {
+    let Some(val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+        return 0;
+    };
+    let trimmed = val.trim().to_ascii_lowercase();
+    let Some(rest) = trimmed.strip_prefix("bytes=") else {
+        return 0;
+    };
+    let start_str = rest.split('-').next().unwrap_or("0").trim();
+    start_str.parse::<u64>().unwrap_or(0)
+}
+
+async fn handle_stream_request(
+    method: Method,
+    Path((token, _filename)): Path<(String, String)>,
+    headers: HeaderMap,
+    State(active_stream): State<Arc<Mutex<Option<Arc<LiveHttpStream>>>>>,
+) -> Response {
+    let stream_opt = {
+        let guard = active_stream.lock().unwrap();
+        guard.as_ref().filter(|s| s.token == token).cloned()
+    };
+
+    let Some(live) = stream_opt else {
+        return (StatusCode::NOT_FOUND, "Stream not found or expired").into_response();
+    };
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(live.kind.mime_type()),
+    );
+    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
+    resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp_headers.insert(
+        "transferMode.dlna.org",
+        HeaderValue::from_static("Streaming"),
+    );
+    resp_headers.insert(
+        "contentFeatures.dlna.org",
+        HeaderValue::from_static(live.kind.content_features()),
+    );
+
+    if method == Method::HEAD {
+        return (StatusCode::OK, resp_headers, Body::empty()).into_response();
+    }
+
+    let start_offset = parse_range_start(&headers);
+    let byte_stream = stream::unfold((live, start_offset), |(live, cursor)| async move {
+        let (chunk, next_cursor) = live.read_next_chunk(cursor).await?;
+        Some((Ok::<Bytes, std::io::Error>(chunk), (live, next_cursor)))
+    });
+
+    (StatusCode::OK, resp_headers, Body::from_stream(byte_stream)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_stream_head_cache_replays_for_probe_and_real_reader() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let live = LiveHttpStream::new(
+                "tok1".to_string(),
+                StreamKind::Wav24 { rate: 192_000 },
+                256 * 1024,
+            );
+            let payload: Vec<u8> = (0u8..=255).cycle().take(12_000).collect();
+            live.push_bytes(&payload);
+            live.mark_eof();
+
+            // Connection 1 (probe) reads header + first chunk then drops
+            let (hdr, c1) = live.read_next_chunk(0).await.unwrap();
+            assert_eq!(hdr.len(), 44);
+            assert_eq!(&hdr[0..4], b"RIFF");
+            let (p1, _) = live.read_next_chunk(c1).await.unwrap();
+            assert_eq!(p1.as_ref(), payload.as_slice());
+
+            // Connection 2 (real player) starts from 0 and receives identical bytes
+            let (hdr2, c2) = live.read_next_chunk(0).await.unwrap();
+            assert_eq!(hdr2, hdr);
+            let (p2, end2) = live.read_next_chunk(c2).await.unwrap();
+            assert_eq!(p2.as_ref(), payload.as_slice());
+            assert!(live.read_next_chunk(end2).await.is_none());
+        });
+    }
+
+    #[test]
+    fn test_http_server_serves_head_and_dsf_stream() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = StreamServer::start(&rt, 0).unwrap();
+        let live = server.create_stream(StreamKind::Dsf { dsd_rate: 5_644_800 }, 256 * 1024);
+
+        let dsf_block = vec![0x69u8; 8192];
+        live.push_bytes(&dsf_block);
+        live.mark_eof();
+
+        let url = format!(
+            "http://127.0.0.1:{}/stream/{}/audio.dsf",
+            server.port(),
+            live.token
+        );
+
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let head_resp = client.head(&url).send().await.unwrap();
+            assert_eq!(head_resp.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                head_resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("audio/x-dsf")
+            );
+
+            let get_resp = client.get(&url).send().await.unwrap();
+            assert_eq!(get_resp.status(), reqwest::StatusCode::OK);
+            let bytes = get_resp.bytes().await.unwrap();
+            assert_eq!(bytes.len(), 92 + 8192);
+            assert_eq!(&bytes[0..4], b"DSD ");
+            assert_eq!(&bytes[92..], dsf_block.as_slice());
+        });
+    }
+}

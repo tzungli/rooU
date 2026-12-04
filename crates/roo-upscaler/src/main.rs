@@ -1,0 +1,1262 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod audio_engine;
+mod dlna_client;
+mod stream_server;
+
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use audio_engine::{
+    AudioEngine, EngineSnapshot, OutputMode, OutputTarget, PlaybackStatus, TargetFormat,
+};
+use dlna_client::DlnaDevice;
+use gpui::{
+    App, Application, AssetSource, Bounds, Context, PathPromptOptions, SharedString, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, svg,
+};
+use roo_dsp::FilterDescriptor;
+use roo_output::{ProbeResult, RenderAudioDevice};
+
+const PLAY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000000" d="M8.5 5.14v13.72a1 1 0 0 0 1.54.84l10.29-6.86a1 1 0 0 0 0-1.68L10.04 4.3A1 1 0 0 0 8.5 5.14z"/></svg>"##;
+const PAUSE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="6" y="4.5" width="4.2" height="15" rx="1.2" fill="#000000"/><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.2" fill="#000000"/></svg>"##;
+const STOP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="5.5" y="5.5" width="13" height="13" rx="2" fill="#000000"/></svg>"##;
+
+struct EmbeddedAssets;
+
+impl AssetSource for EmbeddedAssets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        let bytes: Option<&'static [u8]> = match path {
+            "icons/play.svg" => Some(PLAY_SVG),
+            "icons/pause.svg" => Some(PAUSE_SVG),
+            "icons/stop.svg" => Some(STOP_SVG),
+            _ => None,
+        };
+        Ok(bytes.map(Cow::Borrowed))
+    }
+
+    fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {
+        Ok(vec![
+            "icons/play.svg".into(),
+            "icons/pause.svg".into(),
+            "icons/stop.svg".into(),
+        ])
+    }
+}
+
+struct RooUpscalerApp {
+    engine: Arc<AudioEngine>,
+    snapshot: EngineSnapshot,
+
+    filters: Vec<FilterDescriptor>,
+    devices: Vec<RenderAudioDevice>,
+    selected_device_id: String,
+    probe: ProbeResult,
+
+    dlna_devices: Vec<DlnaDevice>,
+    selected_dlna_udn: String,
+    dlna_scanning: bool,
+
+    output_mode: OutputMode,
+    dsp_enabled: bool,
+    target_format: TargetFormat,
+    selected_filter_id: String,
+    headroom_db: f64,
+    dsd_order: u8,
+    volume_pct: u8,
+
+    loaded_file: Option<PathBuf>,
+}
+
+impl RooUpscalerApp {
+    fn new(engine: Arc<AudioEngine>, cx: &mut Context<Self>) -> Self {
+        let filters = AudioEngine::list_filters();
+        let selected_filter_id = filters
+            .iter()
+            .find(|f| f.id == "precise-linear")
+            .or_else(|| filters.first())
+            .map(|f| f.id.clone())
+            .unwrap_or_else(|| "precise-linear".to_string());
+
+        let devices = AudioEngine::list_devices();
+        let selected_device_id = devices
+            .iter()
+            .find(|d| d.is_default)
+            .or_else(|| devices.first())
+            .map(|d| d.id.clone())
+            .unwrap_or_default();
+
+        let probe = Self::probe_selected(&selected_device_id);
+        let snapshot = engine.snapshot();
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let keep_going = this
+                .update(cx, |view, cx| {
+                    view.snapshot = view.engine.snapshot();
+                    cx.notify();
+                })
+                .is_ok();
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+
+        let mut app = Self {
+            engine,
+            snapshot,
+            filters,
+            devices,
+            selected_device_id,
+            probe,
+            dlna_devices: Vec::new(),
+            selected_dlna_udn: String::new(),
+            dlna_scanning: false,
+            output_mode: OutputMode::WasapiExclusive,
+            dsp_enabled: true,
+            target_format: TargetFormat::Pcm192k,
+            selected_filter_id,
+            headroom_db: -3.0,
+            dsd_order: 5,
+            volume_pct: 100,
+            loaded_file: None,
+        };
+        app.scan_dlna(cx);
+        app
+    }
+
+    fn probe_selected(device_id: &str) -> ProbeResult {
+        if device_id.is_empty() {
+            AudioEngine::probe_device(None)
+        } else {
+            AudioEngine::probe_device(Some(device_id))
+        }
+    }
+
+    fn selected_dlna_device(&self) -> Option<&DlnaDevice> {
+        self.dlna_devices
+            .iter()
+            .find(|d| d.udn == self.selected_dlna_udn)
+            .or_else(|| self.dlna_devices.first())
+    }
+
+    fn current_dsp_config(&self) -> roo_dsp::RealtimeDspConfig {
+        self.target_format.to_dsp_config(
+            self.dsp_enabled,
+            &self.selected_filter_id,
+            self.headroom_db,
+            self.dsd_order,
+        )
+    }
+
+    fn start_loaded_file(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.loaded_file.clone() else {
+            return;
+        };
+
+        let target = match self.output_mode {
+            OutputMode::WasapiExclusive => OutputTarget::WasapiExclusive {
+                device_id: self.selected_device_id.clone(),
+            },
+            OutputMode::WasapiShared => OutputTarget::WasapiShared {
+                device_id: self.selected_device_id.clone(),
+            },
+            OutputMode::DlnaRenderer => {
+                let Some(dev) = self.selected_dlna_device().cloned() else {
+                    self.snapshot.status =
+                        PlaybackStatus::Error("尚未選擇區網 DLNA 音響，請先掃描並點選裝置".into());
+                    cx.notify();
+                    return;
+                };
+                OutputTarget::Dlna(dev)
+            }
+        };
+
+        let cfg = self.current_dsp_config();
+        self.engine
+            .play_file(path, self.target_format, cfg, target);
+        self.snapshot = self.engine.snapshot();
+        cx.notify();
+    }
+
+    fn restart_if_active(&mut self, cx: &mut Context<Self>) {
+        let active = matches!(
+            self.snapshot.status,
+            PlaybackStatus::Playing | PlaybackStatus::Decoding | PlaybackStatus::Paused
+        );
+        if active && self.loaded_file.is_some() {
+            self.start_loaded_file(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn open_audio_file(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("選擇本機音檔 (WAV / FLAC / AIFF / DSF)".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |view, cx| {
+                        view.loaded_file = Some(path);
+                        view.start_loaded_file(cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        self.devices = AudioEngine::list_devices();
+        if !self.devices.iter().any(|d| d.id == self.selected_device_id) {
+            self.selected_device_id = self
+                .devices
+                .iter()
+                .find(|d| d.is_default)
+                .or_else(|| self.devices.first())
+                .map(|d| d.id.clone())
+                .unwrap_or_default();
+        }
+        self.probe = Self::probe_selected(&self.selected_device_id);
+        cx.notify();
+    }
+
+    fn scan_dlna(&mut self, cx: &mut Context<Self>) {
+        if self.dlna_scanning {
+            return;
+        }
+        self.dlna_scanning = true;
+        let engine = Arc::clone(&self.engine);
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { engine.discover_dlna_blocking() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.dlna_devices = found;
+                if !view
+                    .dlna_devices
+                    .iter()
+                    .any(|d| d.udn == view.selected_dlna_udn)
+                {
+                    view.selected_dlna_udn = view
+                        .dlna_devices
+                        .first()
+                        .map(|d| d.udn.clone())
+                        .unwrap_or_default();
+                }
+                view.dlna_scanning = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn format_rate_khz(rate: u32) -> String {
+        if rate == 0 {
+            "—".to_string()
+        } else if rate >= 1_000_000 {
+            format!("{:.3} MHz", rate as f64 / 1_000_000.0)
+        } else {
+            format!("{:.1} kHz", rate as f64 / 1000.0)
+        }
+    }
+
+    fn render_pill_button(
+        id: impl Into<gpui::ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+        disabled: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (bg, border, fg) = if disabled {
+            (rgb(0xf8fafc), rgb(0xe2e8f0), rgb(0x94a3b8))
+        } else if active {
+            (rgb(0xe0f2fe), rgb(0x0284c7), rgb(0x0369a1))
+        } else {
+            (rgb(0xffffff), rgb(0xcbd5e1), rgb(0x334155))
+        };
+
+        div()
+            .id(id)
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_xs()
+            .font_weight(if active {
+                gpui::FontWeight::SEMIBOLD
+            } else {
+                gpui::FontWeight::MEDIUM
+            })
+            .text_color(fg)
+            .when(!disabled, |el| {
+                el.cursor_pointer().hover(move |s| {
+                    if active {
+                        s.bg(rgb(0xbae6fd))
+                    } else {
+                        s.bg(rgb(0xf1f5f9))
+                    }
+                })
+            })
+            .child(label.into())
+    }
+
+    fn render_icon_button(
+        id: impl Into<gpui::ElementId>,
+        svg_path: &'static str,
+        active: bool,
+        disabled: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (bg, border, icon_color) = if disabled {
+            (rgb(0xf8fafc), rgb(0xe2e8f0), rgb(0x94a3b8))
+        } else if active {
+            (rgb(0xe0f2fe), rgb(0x0284c7), rgb(0x0284c7))
+        } else {
+            (rgb(0xffffff), rgb(0xcbd5e1), rgb(0x0284c7))
+        };
+
+        div()
+            .id(id)
+            .w(px(34.0))
+            .h(px(32.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .when(!disabled, |el| {
+                el.cursor_pointer().hover(move |s| {
+                    if active {
+                        s.bg(rgb(0xbae6fd))
+                    } else {
+                        s.bg(rgb(0xf0f9ff)).border_color(rgb(0x0284c7))
+                    }
+                })
+            })
+            .child(svg().path(svg_path).size(px(15.0)).text_color(icon_color))
+    }
+}
+
+impl Render for RooUpscalerApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snap = &self.snapshot;
+        let is_playing_or_paused = matches!(
+            snap.status,
+            PlaybackStatus::Playing | PlaybackStatus::Paused | PlaybackStatus::Decoding
+        );
+
+        let (status_bg, status_fg) = match &snap.status {
+            PlaybackStatus::Playing => (rgb(0xdcfce7), rgb(0x15803d)),
+            PlaybackStatus::Decoding => (rgb(0xfef3c7), rgb(0xb45309)),
+            PlaybackStatus::Paused => (rgb(0xdbeafe), rgb(0x1d4ed8)),
+            PlaybackStatus::Error(_) => (rgb(0xfee2e2), rgb(0xb91c1c)),
+            _ => (rgb(0xf1f5f9), rgb(0x475569)),
+        };
+
+        let dsp_stage_text: SharedString =
+            if !self.dsp_enabled || self.target_format == TargetFormat::Native {
+                "直出 Bypass (1x 原音)".to_string().into()
+            } else if self.target_format.is_dsd() {
+                format!(
+                    "{} | {} (階數 {}) | {:.1} dB",
+                    self.target_format.label(),
+                    self.selected_filter_id,
+                    self.dsd_order,
+                    self.headroom_db
+                )
+                .into()
+            } else {
+                format!(
+                    "{} | {} | {:.1} dB",
+                    self.target_format.label(),
+                    self.selected_filter_id,
+                    self.headroom_db
+                )
+                .into()
+            };
+
+        let selected_dlna = self.selected_dlna_device().cloned();
+        let out_stage_text: SharedString = match self.output_mode {
+            OutputMode::DlnaRenderer => {
+                let target_name = selected_dlna
+                    .as_ref()
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("未選擇裝置");
+                if snap.dsd_rate > 0 && self.target_format.is_native_dsd() {
+                    format!(
+                        "DLNA ({}) @ {} (Native DSF)",
+                        target_name,
+                        Self::format_rate_khz(snap.stream_rate)
+                    )
+                    .into()
+                } else if snap.dsd_rate > 0 {
+                    format!(
+                        "DLNA ({}) @ {} (DoP WAV)",
+                        target_name,
+                        Self::format_rate_khz(snap.stream_rate)
+                    )
+                    .into()
+                } else if snap.stream_rate > 0 {
+                    format!(
+                        "DLNA ({}) @ {} (WAV)",
+                        target_name,
+                        Self::format_rate_khz(snap.stream_rate)
+                    )
+                    .into()
+                } else {
+                    format!("DLNA 音響：{}", target_name).into()
+                }
+            }
+            OutputMode::WasapiExclusive | OutputMode::WasapiShared => {
+                if snap.dsd_rate > 0 {
+                    format!(
+                        "{} @ DSD ({} DoP)",
+                        self.output_mode.label(),
+                        Self::format_rate_khz(snap.stream_rate)
+                    )
+                    .into()
+                } else if snap.stream_rate > 0 {
+                    format!(
+                        "{} @ {}",
+                        self.output_mode.label(),
+                        Self::format_rate_khz(snap.stream_rate)
+                    )
+                    .into()
+                } else {
+                    self.output_mode.label().into()
+                }
+            }
+        };
+
+        let supported_rates_text: SharedString = if self.probe.ok && !self.probe.supported.is_empty() {
+            self.probe
+                .supported
+                .iter()
+                .map(|s| format!("{:.1}k/{}b", s.rate as f64 / 1000.0, s.bits))
+                .collect::<Vec<_>>()
+                .join(" · ")
+                .into()
+        } else if let Some(msg) = &self.probe.msg {
+            msg.clone().into()
+        } else {
+            "未偵測到獨占支援取樣率".into()
+        };
+
+        let shared_dop_warning = self.output_mode == OutputMode::WasapiShared
+            && self.dsp_enabled
+            && self.target_format.is_dop();
+        let native_dsd_local_notice = self.output_mode != OutputMode::DlnaRenderer
+            && self.dsp_enabled
+            && self.target_format.is_native_dsd();
+        let dlna_dsd_undeclared_notice = self.output_mode == OutputMode::DlnaRenderer
+            && self.dsp_enabled
+            && self.target_format.is_native_dsd()
+            && selected_dlna.as_ref().is_some_and(|d| !d.supports_dsd);
+
+        let mins = (snap.position_sec / 60.0).floor() as u32;
+        let secs = snap.position_sec % 60.0;
+        let pos_text: SharedString = format!(
+            "{:02}:{:04.1}  |  緩衝 {} ms  |  Underruns: {}",
+            mins, secs, snap.buffered_ms, snap.underruns
+        )
+        .into();
+
+        let stream_port = self.engine.stream_port();
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(0xf8fafc))
+            .text_color(rgb(0x0f172a))
+            .p_5()
+            .gap_4()
+            // Top Header & File / Transport Controls
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(0xe2e8f0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0x0f172a))
+                                            .child("rooUpscaler"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(status_bg)
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(status_fg)
+                                            .child(snap.status.label()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0x64748b))
+                                    .child(format!("音檔：{}    |    {}", snap.file_name, pos_text)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("btn-open-file")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgb(0x0284c7))
+                                    .hover(|s| s.bg(rgb(0x0369a1)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .child("開啟本機音檔 (WAV/FLAC/DSF)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_audio_file(cx);
+                                    })),
+                            )
+                            .child(
+                                Self::render_icon_button(
+                                    "btn-play",
+                                    "icons/play.svg",
+                                    matches!(snap.status, PlaybackStatus::Playing),
+                                    self.loaded_file.is_none(),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_loaded_file(cx);
+                                })),
+                            )
+                            .child(
+                                Self::render_icon_button(
+                                    "btn-pause",
+                                    "icons/pause.svg",
+                                    matches!(snap.status, PlaybackStatus::Paused),
+                                    !is_playing_or_paused,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.engine.toggle_pause();
+                                    this.snapshot = this.engine.snapshot();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Self::render_icon_button(
+                                    "btn-stop",
+                                    "icons/stop.svg",
+                                    false,
+                                    !is_playing_or_paused,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.engine.stop();
+                                    this.snapshot = this.engine.snapshot();
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+            // Signal Path Banner
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
+                    .rounded_lg()
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(0xe2e8f0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0284c7))
+                                    .child("1. 輸入來源 (本機 / Step 3-4 AirPlay・DLNA)"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0f172a))
+                                    .child(if snap.input_rate > 0 {
+                                        format!("本機檔案 @ {}", Self::format_rate_khz(snap.input_rate))
+                                    } else {
+                                        "等待載入音檔".to_string()
+                                    }),
+                            ),
+                    )
+                    .child(div().text_color(rgb(0x0284c7)).child("➔"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0284c7))
+                                    .child("2. roo-dsp 升頻與調變"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0f172a))
+                                    .child(dsp_stage_text),
+                            ),
+                    )
+                    .child(div().text_color(rgb(0x0284c7)).child("➔"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0284c7))
+                                    .child("3. 輸出目標 (WASAPI / DLNA 音響)"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0f172a))
+                                    .child(out_stage_text),
+                            ),
+                    ),
+            )
+            .when(shared_dop_warning, |el| {
+                el.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(0xfffbeb))
+                        .border_1()
+                        .border_color(rgb(0xf59e0b))
+                        .text_xs()
+                        .text_color(rgb(0x92400e))
+                        .child("提示：WASAPI 共用模式經由 Windows 混音器，無法傳送 DoP DSD。請切換為「WASAPI 獨占」、「DLNA 音響」，或改選 PCM 升頻目標。"),
+                )
+            })
+            .when(native_dsd_local_notice, |el| {
+                el.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(0xfffbeb))
+                        .border_1()
+                        .border_color(rgb(0xf59e0b))
+                        .text_xs()
+                        .text_color(rgb(0x92400e))
+                        .child("提示：Native DSD (DSF 位元流) 僅支援輸出至「DLNA 音響」；若要使用本機 Windows WASAPI 輸出，請選擇 DSD64 (DoP) 或 PCM 升頻。"),
+                )
+            })
+            .when(dlna_dsd_undeclared_notice, |el| {
+                el.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(0xfffbeb))
+                        .border_1()
+                        .border_color(rgb(0xf59e0b))
+                        .text_xs()
+                        .text_color(rgb(0x92400e))
+                        .child("注意：所選 DLNA 音響未於 UPnP 宣告 audio/x-dsf 支援，播放時仍會嘗試推送；若音響無聲可改選 DSD64 (DoP) 或 PCM 升頻。"),
+                )
+            })
+            // Main 2-column workspace
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_4()
+                    // Left Column: Output Mode & Devices (WASAPI / DLNA)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w(px(390.0))
+                            .h_full()
+                            .min_h_0()
+                            .gap_3()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(rgb(0xffffff))
+                            .border_1()
+                            .border_color(rgb(0xe2e8f0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(0x0284c7))
+                                    .child("音訊輸出目標 (WASAPI / DLNA)"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        Self::render_pill_button(
+                                            "mode-exclusive",
+                                            "WASAPI 獨占",
+                                            self.output_mode == OutputMode::WasapiExclusive,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.output_mode = OutputMode::WasapiExclusive;
+                                            this.restart_if_active(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        Self::render_pill_button(
+                                            "mode-shared",
+                                            "WASAPI 共用",
+                                            self.output_mode == OutputMode::WasapiShared,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.output_mode = OutputMode::WasapiShared;
+                                            this.restart_if_active(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        Self::render_pill_button(
+                                            "mode-dlna",
+                                            "DLNA 音響",
+                                            self.output_mode == OutputMode::DlnaRenderer,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.output_mode = OutputMode::DlnaRenderer;
+                                            if this.dlna_devices.is_empty() && !this.dlna_scanning {
+                                                this.scan_dlna(cx);
+                                            }
+                                            this.restart_if_active(cx);
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_xs().text_color(rgb(0x475569)).child("輸出音量"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1()
+                                            .children([100u8, 80, 50, 25].into_iter().map(|pct| {
+                                                Self::render_pill_button(
+                                                    SharedString::from(format!("vol-{}", pct)),
+                                                    format!("{}%", pct),
+                                                    self.volume_pct == pct,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.volume_pct = pct;
+                                                    this.engine.set_volume_gain(pct as f64 / 100.0);
+                                                    cx.notify();
+                                                }))
+                                            })),
+                                    ),
+                            )
+                            // WASAPI devices pane
+                            .when(self.output_mode != OutputMode::DlnaRenderer, |col| {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x334155))
+                                                .child(format!("本機 WASAPI 裝置 ({})", self.devices.len())),
+                                        )
+                                        .child(
+                                            Self::render_pill_button("btn-refresh-dev", "重新掃描", false, false)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.refresh_devices(cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("device-list")
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .gap_2()
+                                        .children(self.devices.iter().enumerate().map(|(idx, dev)| {
+                                            let is_sel = dev.id == self.selected_device_id;
+                                            let dev_id = dev.id.clone();
+                                            div()
+                                                .id(SharedString::from(format!("dev-{}", idx)))
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(if is_sel {
+                                                    rgb(0x0284c7)
+                                                } else {
+                                                    rgb(0xe2e8f0)
+                                                })
+                                                .bg(if is_sel { rgb(0xf0f9ff) } else { rgb(0xf8fafc) })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0xe0f2fe)))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0x0f172a))
+                                                        .child(if dev.is_default {
+                                                            format!("★ {} (系統預設)", dev.name)
+                                                        } else {
+                                                            dev.name.clone()
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x64748b))
+                                                        .child(format!(
+                                                            "Mix: {} Hz / {}ch / {}-bit",
+                                                            dev.mix_rate, dev.mix_channels, dev.mix_bits
+                                                        )),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_device_id = dev_id.clone();
+                                                    this.probe = Self::probe_selected(&this.selected_device_id);
+                                                    this.restart_if_active(cx);
+                                                }))
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(rgb(0xf8fafc))
+                                        .border_1()
+                                        .border_color(rgb(0xe2e8f0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x0284c7))
+                                                .child("獨占模式支援格式 (Probe)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x475569))
+                                                .child(supported_rates_text),
+                                        ),
+                                )
+                            })
+                            // DLNA renderers pane
+                            .when(self.output_mode == OutputMode::DlnaRenderer, |col| {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x334155))
+                                                .child(format!("區網 DLNA 音響 ({})", self.dlna_devices.len())),
+                                        )
+                                        .child(
+                                            Self::render_pill_button(
+                                                "btn-scan-dlna",
+                                                if self.dlna_scanning { "掃描中..." } else { "掃描 DLNA 音響" },
+                                                self.dlna_scanning,
+                                                self.dlna_scanning,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.scan_dlna(cx);
+                                            })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("dlna-list")
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .gap_2()
+                                        .when(self.dlna_devices.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .p_3()
+                                                    .rounded_md()
+                                                    .bg(rgb(0xf8fafc))
+                                                    .border_1()
+                                                    .border_color(rgb(0xe2e8f0))
+                                                    .text_xs()
+                                                    .text_color(rgb(0x64748b))
+                                                    .child(if self.dlna_scanning {
+                                                        "正在透過 SSDP 探索區網內的 DLNA MediaRenderer 裝置..."
+                                                    } else {
+                                                        "尚未找到區網 DLNA 音響，請確認音響與電腦在同一區網後點擊「掃描 DLNA 音響」。"
+                                                    }),
+                                            )
+                                        })
+                                        .children(self.dlna_devices.iter().enumerate().map(|(idx, dev)| {
+                                            let is_sel = selected_dlna
+                                                .as_ref()
+                                                .is_some_and(|s| s.udn == dev.udn);
+                                            let udn = dev.udn.clone();
+                                            let subtitle = if dev.model.is_empty() {
+                                                dev.ip.clone()
+                                            } else {
+                                                format!("{} · {}", dev.model, dev.ip)
+                                            };
+                                            div()
+                                                .id(SharedString::from(format!("dlna-{}", idx)))
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(if is_sel {
+                                                    rgb(0x0284c7)
+                                                } else {
+                                                    rgb(0xe2e8f0)
+                                                })
+                                                .bg(if is_sel { rgb(0xf0f9ff) } else { rgb(0xf8fafc) })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0xe0f2fe)))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(0x0f172a))
+                                                                .child(dev.name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .bg(if dev.supports_dsd {
+                                                                    rgb(0xdcfce7)
+                                                                } else {
+                                                                    rgb(0xf1f5f9)
+                                                                })
+                                                                .text_xs()
+                                                                .text_color(if dev.supports_dsd {
+                                                                    rgb(0x15803d)
+                                                                } else {
+                                                                    rgb(0x475569)
+                                                                })
+                                                                .child(if dev.supports_dsd {
+                                                                    "DSD/PCM"
+                                                                } else {
+                                                                    "PCM/DoP"
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x64748b))
+                                                        .child(subtitle),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_dlna_udn = udn.clone();
+                                                    this.restart_if_active(cx);
+                                                }))
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(rgb(0xf8fafc))
+                                        .border_1()
+                                        .border_color(rgb(0xe2e8f0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x0284c7))
+                                                .child(format!("HTTP 串流伺服器 (Port {})", stream_port)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x475569))
+                                                .child(if snap.stream_url.is_empty() {
+                                                    "待命中：播放時自動產生 WAV / DSF 區網串流網址".to_string()
+                                                } else {
+                                                    snap.stream_url.clone()
+                                                }),
+                                        ),
+                                )
+                            }),
+                    )
+                    // Right Column: DSP Upsampling, Modulator, Filter Buttons
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .gap_3()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(rgb(0xffffff))
+                            .border_1()
+                            .border_color(rgb(0xe2e8f0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0x0284c7))
+                                            .child("DSP 升頻 / 濾波 / DSD 調變器 (roo-dsp)"),
+                                    )
+                                    .child(
+                                        Self::render_pill_button(
+                                            "btn-dsp-toggle",
+                                            if self.dsp_enabled { "DSP: 啟用中" } else { "DSP: Bypass" },
+                                            self.dsp_enabled,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.dsp_enabled = !this.dsp_enabled;
+                                            this.restart_if_active(cx);
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(div().text_xs().text_color(rgb(0x475569)).child("目標取樣率 / 調變格式"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .children(TargetFormat::ALL.into_iter().enumerate().map(|(i, fmt)| {
+                                                Self::render_pill_button(
+                                                    SharedString::from(format!("fmt-{}", i)),
+                                                    fmt.label(),
+                                                    self.target_format == fmt,
+                                                    !self.dsp_enabled && fmt != TargetFormat::Native,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.target_format = fmt;
+                                                    if fmt != TargetFormat::Native {
+                                                        this.dsp_enabled = true;
+                                                    }
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().text_xs().text_color(rgb(0x475569)).child("Headroom:"))
+                                            .children([0.0f64, -1.5, -3.0, -6.0].into_iter().enumerate().map(|(i, db)| {
+                                                Self::render_pill_button(
+                                                    SharedString::from(format!("hr-{}", i)),
+                                                    format!("{:.1} dB", db),
+                                                    (self.headroom_db - db).abs() < 0.05,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.headroom_db = db;
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().text_xs().text_color(rgb(0x475569)).child("DSD 調變器:"))
+                                            .children([(5u8, "5 階 CIFF/ASDM5"), (7u8, "7 階 ASDM7")].into_iter().map(|(ord, lbl)| {
+                                                Self::render_pill_button(
+                                                    SharedString::from(format!("ord-{}", ord)),
+                                                    lbl,
+                                                    self.dsd_order == ord,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.dsd_order = ord;
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x334155))
+                                            .child(format!("升頻濾波器 ({})", self.filters.len())),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .children(self.filters.iter().enumerate().map(|(idx, f)| {
+                                                let is_sel = f.id == self.selected_filter_id;
+                                                let fid = f.id.clone();
+                                                Self::render_pill_button(
+                                                    SharedString::from(format!("flt-{}", idx)),
+                                                    f.label.clone(),
+                                                    is_sel,
+                                                    !self.dsp_enabled,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_filter_id = fid.clone();
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt::init();
+
+    let engine = AudioEngine::new();
+    let engine_on_close = Arc::clone(&engine);
+
+    Application::new()
+        .with_assets(EmbeddedAssets)
+        .run(move |cx: &mut App| {
+            cx.on_window_closed(move |cx| {
+                if cx.windows().is_empty() {
+                    engine_on_close.stop();
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            let bounds = Bounds::centered(None, size(px(1220.0), px(760.0)), cx);
+            let engine_for_win = Arc::clone(&engine);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |_, cx| cx.new(|cx| RooUpscalerApp::new(engine_for_win, cx)),
+            )
+            .expect("open main window");
+            cx.activate(true);
+        });
+}

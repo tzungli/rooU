@@ -1,0 +1,972 @@
+use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+pub use roo_dsp::StreamingHermiteResampler;
+use roo_dsp::{RealtimeDspConfig, RealtimeDspPipeline};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+#[cfg(target_os = "windows")]
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+#[cfg(target_os = "windows")]
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(target_os = "windows")]
+use windows::Win32::Media::Audio::{
+    eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, DEVICE_STATE_ACTIVE,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+#[cfg(target_os = "windows")]
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, SetThreadPriority, WaitForSingleObject,
+    THREAD_PRIORITY_TIME_CRITICAL,
+};
+#[cfg(target_os = "windows")]
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+
+#[cfg(target_os = "windows")]
+use crate::probe::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureAudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_loopback: bool,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioCaptureDspConfig {
+    pub enabled: bool,
+    pub target_rate: u32,
+    pub filter_name: String,
+    pub headroom_db: f64,
+    pub dsd_mode: String,
+    pub dsd_order: u8,
+}
+
+impl Default for AudioCaptureDspConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target_rate: 48000,
+            filter_name: "gauss".to_string(),
+            headroom_db: -3.0,
+            dsd_mode: String::new(),
+            dsd_order: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioCaptureStatus {
+    pub running: bool,
+    pub streaming: bool,
+    pub device_id: String,
+    pub device_name: String,
+    pub is_loopback: bool,
+    pub input_rate: u32,
+    pub output_rate: u32,
+    pub dsd_mode: String,
+    pub dsd_rate: u32,
+    pub stream_id: u64,
+    pub local_ip: String,
+}
+
+impl Default for AudioCaptureStatus {
+    fn default() -> Self {
+        Self {
+            running: false,
+            streaming: false,
+            device_id: String::new(),
+            device_name: String::new(),
+            is_loopback: false,
+            input_rate: 48000,
+            output_rate: 48000,
+            dsd_mode: String::new(),
+            dsd_rate: 0,
+            stream_id: 0,
+            local_ip: String::new(),
+        }
+    }
+}
+
+fn detect_local_lan_ip() -> String {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("192.168.1.1:80").is_ok() || sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                let ip = addr.ip().to_string();
+                if !ip.starts_with("127.") {
+                    return ip;
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+/// Resamples arbitrary input sample rate to 44.1 kHz interleaved `i16` stereo for AirPlay RAOP.
+pub struct AirPlay44kResampler {
+    inner: StreamingHermiteResampler,
+    buf_l: Vec<f64>,
+    buf_r: Vec<f64>,
+}
+
+impl AirPlay44kResampler {
+    pub fn new(input_rate: u32) -> Self {
+        Self {
+            inner: StreamingHermiteResampler::new(input_rate, 44100),
+            buf_l: Vec::with_capacity(2048),
+            buf_r: Vec::with_capacity(2048),
+        }
+    }
+
+    pub fn input_rate(&self) -> u32 {
+        self.inner.in_rate()
+    }
+
+    pub fn process(&mut self, in_l: &[f64], in_r: &[f64], gain: f64) -> Vec<i16> {
+        let n = in_l.len().min(in_r.len());
+        if n == 0 {
+            return Vec::new();
+        }
+        self.buf_l.clear();
+        self.buf_r.clear();
+        self.inner.process(&in_l[..n], &in_r[..n], &mut self.buf_l, &mut self.buf_r);
+        let mut out = Vec::with_capacity(self.buf_l.len() * 2);
+        for i in 0..self.buf_l.len() {
+            let l = ((self.buf_l[i] * gain).clamp(-1.0, 0.999969482421875) * 32768.0).round() as i16;
+            let r = ((self.buf_r[i] * gain).clamp(-1.0, 0.999969482421875) * 32768.0).round() as i16;
+            out.push(l);
+            out.push(r);
+        }
+        out
+    }
+}
+
+impl From<&AudioCaptureDspConfig> for RealtimeDspConfig {
+    fn from(cfg: &AudioCaptureDspConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            target_rate: cfg.target_rate,
+            filter_name: cfg.filter_name.clone(),
+            headroom_db: cfg.headroom_db,
+            dsd_mode: cfg.dsd_mode.clone(),
+            dsd_order: cfg.dsd_order,
+        }
+    }
+}
+
+/// Real-time polyphase FIR upsampler + optional Sigma-Delta DSD modulator for arbitrary capture rates.
+pub struct RealtimeCaptureDsp(RealtimeDspPipeline);
+
+impl RealtimeCaptureDsp {
+    pub fn compute_rates(input_rate: u32, cfg: &AudioCaptureDspConfig) -> (u32, u32, usize, bool) {
+        RealtimeDspPipeline::compute_rates(input_rate, &RealtimeDspConfig::from(cfg))
+    }
+
+    pub fn new(input_rate: u32, cfg: &AudioCaptureDspConfig) -> Self {
+        Self(RealtimeDspPipeline::new(input_rate, &RealtimeDspConfig::from(cfg)))
+    }
+
+    pub fn input_rate(&self) -> u32 {
+        self.0.input_rate()
+    }
+
+    pub fn output_rate(&self) -> u32 {
+        self.0.output_rate()
+    }
+
+    pub fn dsd_rate(&self) -> u32 {
+        self.0.dsd_rate()
+    }
+
+    pub fn headroom_gain(&self) -> f64 {
+        self.0.headroom_gain()
+    }
+
+    pub fn process_to_output(&mut self, in_l: &[f64], in_r: &[f64], volume_gain: f64) -> Vec<u8> {
+        self.0.process_to_output(in_l, in_r, volume_gain)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) unsafe fn read_device_friendly_name(dev: &IMMDevice, fallback_id: &str) -> String {
+    let Ok(store): Result<IPropertyStore, _> = dev.OpenPropertyStore(STGM_READ) else {
+        return fallback_id.to_string();
+    };
+    let Ok(mut prop) = store.GetValue(&PKEY_Device_FriendlyName) else {
+        return fallback_id.to_string();
+    };
+    let name = prop.to_string();
+    let _ = PropVariantClear(&mut prop);
+    if name.trim().is_empty() {
+        fallback_id.to_string()
+    } else {
+        name
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) unsafe fn read_device_mix_format_info(dev: &IMMDevice) -> (u32, u16, u16) {
+    let Ok(client): Result<IAudioClient, _> = dev.Activate(CLSCTX_ALL, None) else {
+        return (48000, 2, 32);
+    };
+    let Ok(fmt_ptr) = client.GetMixFormat() else {
+        return (48000, 2, 32);
+    };
+    let fmt = &*fmt_ptr;
+    let sr = fmt.nSamplesPerSec;
+    let ch = fmt.nChannels;
+    let bits = fmt.wBitsPerSample;
+    CoTaskMemFree(Some(fmt_ptr as *const _));
+    (sr, ch, bits)
+}
+
+#[cfg(target_os = "windows")]
+pub fn list_capture_devices() -> Vec<CaptureAudioDevice> {
+    let mut devices = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return devices;
+        };
+
+        let default_capture_id = enumerator
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .ok()
+            .and_then(|d| d.GetId().ok())
+            .and_then(|p| p.to_string().ok())
+            .unwrap_or_default();
+
+        let default_render_id = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .ok()
+            .and_then(|d| d.GetId().ok())
+            .and_then(|p| p.to_string().ok())
+            .unwrap_or_default();
+
+        // 1. Enumerate standard capture endpoints (VB-Cable Output, Line-In, Mic, etc.)
+        if let Ok(col) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) {
+            let count = col.GetCount().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(dev) = col.Item(i) {
+                    let id = dev
+                        .GetId()
+                        .ok()
+                        .and_then(|p| p.to_string().ok())
+                        .unwrap_or_default();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let name = read_device_friendly_name(&dev, &id);
+                    let (sample_rate, channels, bits) = read_device_mix_format_info(&dev);
+                    devices.push(CaptureAudioDevice {
+                        is_default: id == default_capture_id,
+                        id,
+                        name,
+                        is_loopback: false,
+                        sample_rate,
+                        channels,
+                        bits,
+                    });
+                }
+            }
+        }
+
+        // 2. Enumerate render endpoints usable as WASAPI loopback sources
+        if let Ok(col) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+            let count = col.GetCount().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(dev) = col.Item(i) {
+                    let id = dev
+                        .GetId()
+                        .ok()
+                        .and_then(|p| p.to_string().ok())
+                        .unwrap_or_default();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let name = read_device_friendly_name(&dev, &id);
+                    let (sample_rate, channels, bits) = read_device_mix_format_info(&dev);
+                    devices.push(CaptureAudioDevice {
+                        is_default: id == default_render_id,
+                        id,
+                        name,
+                        is_loopback: true,
+                        sample_rate,
+                        channels,
+                        bits,
+                    });
+                }
+            }
+        }
+    }
+    devices
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_capture_devices() -> Vec<CaptureAudioDevice> {
+    Vec::new()
+}
+
+#[derive(Clone)]
+pub struct AudioCaptureController {
+    pcm_tx: broadcast::Sender<Vec<u8>>,
+    airplay_tx: broadcast::Sender<Vec<i16>>,
+    output_rate: Arc<AtomicU32>,
+    dsd_rate: Arc<AtomicU32>,
+    stream_id: Arc<AtomicU64>,
+    running: Arc<AtomicBool>,
+    dsp_config: Arc<RwLock<AudioCaptureDspConfig>>,
+    dsp_gen: Arc<AtomicU64>,
+    status: Arc<RwLock<AudioCaptureStatus>>,
+    worker: Arc<std::sync::Mutex<Option<thread::JoinHandle<()>>>>,
+}
+
+impl Default for AudioCaptureController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioCaptureController {
+    pub fn new() -> Self {
+        let (pcm_tx, _) = broadcast::channel(512);
+        let (airplay_tx, _) = broadcast::channel(512);
+        Self {
+            pcm_tx,
+            airplay_tx,
+            output_rate: Arc::new(AtomicU32::new(48000)),
+            dsd_rate: Arc::new(AtomicU32::new(0)),
+            stream_id: Arc::new(AtomicU64::new(0)),
+            running: Arc::new(AtomicBool::new(false)),
+            dsp_config: Arc::new(RwLock::new(AudioCaptureDspConfig::default())),
+            dsp_gen: Arc::new(AtomicU64::new(0)),
+            status: Arc::new(RwLock::new(AudioCaptureStatus::default())),
+            worker: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    pub fn pcm_sender(&self) -> broadcast::Sender<Vec<u8>> {
+        self.pcm_tx.clone()
+    }
+
+    pub fn airplay_sender(&self) -> broadcast::Sender<Vec<i16>> {
+        self.airplay_tx.clone()
+    }
+
+    pub fn output_rate_atomic(&self) -> Arc<AtomicU32> {
+        self.output_rate.clone()
+    }
+
+    pub fn dsd_rate_atomic(&self) -> Arc<AtomicU32> {
+        self.dsd_rate.clone()
+    }
+
+    pub fn status(&self) -> AudioCaptureStatus {
+        self.status.read().unwrap().clone()
+    }
+
+    pub fn update_dsp_config(&self, cfg: AudioCaptureDspConfig) -> AudioCaptureStatus {
+        *self.dsp_config.write().unwrap() = cfg.clone();
+        self.dsp_gen.fetch_add(1, Ordering::AcqRel);
+        let in_rate = self.status.read().unwrap().input_rate.max(8000);
+        let (out_rate, dsd_rate, _, _) = RealtimeCaptureDsp::compute_rates(in_rate, &cfg);
+        self.output_rate.store(out_rate, Ordering::Release);
+        self.dsd_rate.store(dsd_rate, Ordering::Release);
+        {
+            let mut st = self.status.write().unwrap();
+            st.output_rate = out_rate;
+            st.dsd_rate = dsd_rate;
+            st.dsd_mode = if dsd_rate > 0 { cfg.dsd_mode } else { String::new() };
+        }
+        self.status()
+    }
+
+    pub fn stop(&self) -> AudioCaptureStatus {
+        self.running.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+        {
+            let mut st = self.status.write().unwrap();
+            st.running = false;
+            st.streaming = false;
+        }
+        self.status()
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn start(
+        &self,
+        device_id: String,
+        is_loopback: bool,
+        dsp_config: Option<AudioCaptureDspConfig>,
+    ) -> Result<AudioCaptureStatus> {
+        self.stop();
+
+        if let Some(cfg) = dsp_config {
+            *self.dsp_config.write().unwrap() = cfg;
+        }
+
+        // Probe format synchronously on caller thread so UI gets immediate rate & validation errors
+        let (dev_id, dev_name, input_rate) = probe_capture_endpoint(&device_id, is_loopback)?;
+        let cfg_snapshot = self.dsp_config.read().unwrap().clone();
+        let (out_rate, dsd_rate, _, _) = RealtimeCaptureDsp::compute_rates(input_rate, &cfg_snapshot);
+        let sid = self.stream_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let local_ip = detect_local_lan_ip();
+
+        self.output_rate.store(out_rate, Ordering::Release);
+        self.dsd_rate.store(dsd_rate, Ordering::Release);
+        self.running.store(true, Ordering::Release);
+        self.dsp_gen.fetch_add(1, Ordering::AcqRel);
+
+        {
+            let mut st = self.status.write().unwrap();
+            st.running = true;
+            st.streaming = true;
+            st.device_id = dev_id.clone();
+            st.device_name = dev_name.clone();
+            st.is_loopback = is_loopback;
+            st.input_rate = input_rate;
+            st.output_rate = out_rate;
+            st.dsd_mode = if dsd_rate > 0 {
+                cfg_snapshot.dsd_mode.clone()
+            } else {
+                String::new()
+            };
+            st.dsd_rate = dsd_rate;
+            st.stream_id = sid;
+            st.local_ip = local_ip;
+        }
+
+        let running_flag = self.running.clone();
+        let pcm_tx = self.pcm_tx.clone();
+        let airplay_tx = self.airplay_tx.clone();
+        let dsp_cfg_arc = self.dsp_config.clone();
+        let dsp_gen_arc = self.dsp_gen.clone();
+        let out_rate_arc = self.output_rate.clone();
+        let dsd_rate_arc = self.dsd_rate.clone();
+        let status_arc = self.status.clone();
+
+        let join_handle = thread::spawn(move || {
+            if let Err(err) = run_wasapi_capture_loop(
+                &dev_id,
+                is_loopback,
+                running_flag.clone(),
+                pcm_tx,
+                airplay_tx,
+                dsp_cfg_arc,
+                dsp_gen_arc,
+                out_rate_arc,
+                dsd_rate_arc,
+            ) {
+                tracing::warn!("Audio capture loop terminated with error: {}", err);
+            }
+            running_flag.store(false, Ordering::Release);
+            if let Ok(mut st) = status_arc.write() {
+                st.running = false;
+                st.streaming = false;
+            }
+        });
+
+        *self.worker.lock().unwrap() = Some(join_handle);
+        Ok(self.status())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn start(
+        &self,
+        _device_id: String,
+        _is_loopback: bool,
+        _dsp_config: Option<AudioCaptureDspConfig>,
+    ) -> Result<AudioCaptureStatus> {
+        anyhow::bail!("外部音訊輸入擷取目前僅支援 Windows WASAPI")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_imm_device(
+    enumerator: &IMMDeviceEnumerator,
+    device_id: &str,
+    is_loopback: bool,
+) -> Result<IMMDevice> {
+    if !device_id.trim().is_empty() {
+        let h_id: windows::core::HSTRING = device_id.into();
+        if let Ok(dev) = unsafe { enumerator.GetDevice(&h_id) } {
+            return Ok(dev);
+        }
+    }
+    let flow = if is_loopback { eRender } else { eCapture };
+    let dev = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) }
+        .map_err(|e| anyhow::anyhow!("找不到音訊擷取裝置: {}", e))?;
+    Ok(dev)
+}
+
+#[cfg(target_os = "windows")]
+fn probe_capture_endpoint(device_id: &str, is_loopback: bool) -> Result<(String, String, u32)> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| anyhow::anyhow!("無法建立 WASAPI 裝置列舉器: {}", e))?;
+        let dev = resolve_imm_device(&enumerator, device_id, is_loopback)?;
+        let resolved_id = dev
+            .GetId()
+            .ok()
+            .and_then(|p| p.to_string().ok())
+            .unwrap_or_else(|| device_id.to_string());
+        let name = read_device_friendly_name(&dev, &resolved_id);
+        let client: IAudioClient = dev
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| anyhow::anyhow!("無法啟用音訊裝置 {}: {}", name, e))?;
+        let fmt_ptr = client
+            .GetMixFormat()
+            .map_err(|e| anyhow::anyhow!("讀取音訊裝置格式失敗: {}", e))?;
+        let rate = (*fmt_ptr).nSamplesPerSec.max(8000);
+        CoTaskMemFree(Some(fmt_ptr as *const _));
+        Ok((resolved_id, name, rate))
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+enum WasapiSampleFormat {
+    Float32,
+    Pcm16,
+    Pcm24In32,
+    Pcm24Packed,
+    Pcm32,
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn detect_wasapi_sample_format(fmt_ptr: *const WAVEFORMATEX) -> WasapiSampleFormat {
+    let wf = &*fmt_ptr;
+    if wf.wFormatTag == 3 {
+        return WasapiSampleFormat::Float32;
+    }
+    if wf.wFormatTag == 0xFFFE && wf.cbSize >= 22 {
+        let ext = &*(fmt_ptr as *const WAVEFORMATEXTENSIBLE);
+        let sub_fmt = std::ptr::addr_of!(ext.SubFormat).read_unaligned();
+        if sub_fmt == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+            return WasapiSampleFormat::Float32;
+        }
+        if sub_fmt == KSDATAFORMAT_SUBTYPE_PCM {
+            if wf.wBitsPerSample == 32 {
+                let valid = std::ptr::addr_of!(ext.Samples.wValidBitsPerSample).read_unaligned();
+                if valid == 24 {
+                    return WasapiSampleFormat::Pcm24In32;
+                }
+                return WasapiSampleFormat::Pcm32;
+            } else if wf.wBitsPerSample == 24 {
+                return WasapiSampleFormat::Pcm24Packed;
+            }
+        }
+    }
+    match wf.wBitsPerSample {
+        16 => WasapiSampleFormat::Pcm16,
+        24 => WasapiSampleFormat::Pcm24Packed,
+        32 => WasapiSampleFormat::Pcm32,
+        _ => WasapiSampleFormat::Pcm16,
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn decode_wasapi_packet_to_stereo_f64(
+    data_ptr: *const u8,
+    num_frames: u32,
+    channels: usize,
+    block_align: usize,
+    sample_fmt: WasapiSampleFormat,
+    silent: bool,
+    out_l: &mut Vec<f64>,
+    out_r: &mut Vec<f64>,
+) {
+    let nf = num_frames as usize;
+    if nf == 0 {
+        return;
+    }
+    out_l.reserve(nf);
+    out_r.reserve(nf);
+    if silent || data_ptr.is_null() {
+        let target_len = out_l.len() + nf;
+        out_l.resize(target_len, 0.0);
+        out_r.resize(target_len, 0.0);
+        return;
+    }
+    let ch = channels.max(1);
+    let raw = std::slice::from_raw_parts(data_ptr, nf * block_align);
+    let bps = match sample_fmt {
+        WasapiSampleFormat::Float32 | WasapiSampleFormat::Pcm32 | WasapiSampleFormat::Pcm24In32 => 4,
+        WasapiSampleFormat::Pcm24Packed => 3,
+        WasapiSampleFormat::Pcm16 => 2,
+    };
+
+    let read_sample = |offset: usize| -> f64 {
+        match sample_fmt {
+            WasapiSampleFormat::Float32 => {
+                f32::from_le_bytes([raw[offset], raw[offset + 1], raw[offset + 2], raw[offset + 3]]) as f64
+            }
+            WasapiSampleFormat::Pcm16 => {
+                i16::from_le_bytes([raw[offset], raw[offset + 1]]) as f64 / 32768.0
+            }
+            WasapiSampleFormat::Pcm24Packed => {
+                let s = ((raw[offset] as i32)
+                    | ((raw[offset + 1] as i32) << 8)
+                    | ((raw[offset + 2] as i8 as i32) << 16)) as f64;
+                s / 8_388_608.0
+            }
+            WasapiSampleFormat::Pcm24In32 => {
+                let v = i32::from_le_bytes([raw[offset], raw[offset + 1], raw[offset + 2], raw[offset + 3]]) >> 8;
+                v as f64 / 8_388_608.0
+            }
+            WasapiSampleFormat::Pcm32 => {
+                i32::from_le_bytes([raw[offset], raw[offset + 1], raw[offset + 2], raw[offset + 3]]) as f64
+                    / 2_147_483_648.0
+            }
+        }
+    };
+
+    for f in 0..nf {
+        let base = f * block_align;
+        let sl = read_sample(base);
+        let sr = if ch >= 2 && (base + 2 * bps) <= raw.len() {
+            read_sample(base + bps)
+        } else {
+            sl
+        };
+        out_l.push(sl);
+        out_r.push(sr);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn run_wasapi_capture_loop(
+    device_id: &str,
+    is_loopback: bool,
+    running: Arc<AtomicBool>,
+    pcm_tx: broadcast::Sender<Vec<u8>>,
+    airplay_tx: broadcast::Sender<Vec<i16>>,
+    dsp_cfg_arc: Arc<RwLock<AudioCaptureDspConfig>>,
+    dsp_gen_arc: Arc<AtomicU64>,
+    out_rate_arc: Arc<AtomicU32>,
+    dsd_rate_arc: Arc<AtomicU32>,
+) -> Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let dev = resolve_imm_device(&enumerator, device_id, is_loopback)?;
+        let mut client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+        let fmt_ptr = client.GetMixFormat()?;
+        let wf = &*fmt_ptr;
+        let in_rate = wf.nSamplesPerSec.max(8000);
+        let channels = wf.nChannels as usize;
+        let block_align = wf.nBlockAlign as usize;
+        let sample_fmt = detect_wasapi_sample_format(fmt_ptr);
+
+        const CAPTURE_BUF_HNS: i64 = 2_000_000; // 200ms shared buffer
+        let mut capture_event: Option<HANDLE> = None;
+
+        let init_res: Result<()> = if is_loopback {
+            // Windows forbids combining AUDCLNT_STREAMFLAGS_LOOPBACK with EVENTCALLBACK
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    CAPTURE_BUF_HNS,
+                    0,
+                    fmt_ptr,
+                    None,
+                )
+                .map_err(Into::into)
+        } else {
+            let ev_init = (|| -> Result<HANDLE> {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    CAPTURE_BUF_HNS,
+                    0,
+                    fmt_ptr,
+                    None,
+                )?;
+                let ev = CreateEventW(None, false, false, None)?;
+                if let Err(e) = client.SetEventHandle(ev) {
+                    let _ = CloseHandle(ev);
+                    return Err(e.into());
+                }
+                Ok(ev)
+            })();
+
+            match ev_init {
+                Ok(ev) => {
+                    capture_event = Some(ev);
+                    Ok(())
+                }
+                Err(_) => {
+                    // Fallback to polling shared capture when a driver rejects EVENTCALLBACK
+                    client = dev.Activate(CLSCTX_ALL, None)?;
+                    client
+                        .Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            0,
+                            CAPTURE_BUF_HNS,
+                            0,
+                            fmt_ptr,
+                            None,
+                        )
+                        .map_err(Into::into)
+                }
+            }
+        };
+
+        CoTaskMemFree(Some(fmt_ptr as *const _));
+        if let Err(e) = init_res {
+            if let Some(ev) = capture_event {
+                let _ = CloseHandle(ev);
+            }
+            return Err(e);
+        }
+
+        let capture_client: IAudioCaptureClient = match client.GetService() {
+            Ok(cc) => cc,
+            Err(e) => {
+                if let Some(ev) = capture_event {
+                    let _ = CloseHandle(ev);
+                }
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = client.Start() {
+            if let Some(ev) = capture_event {
+                let _ = CloseHandle(ev);
+            }
+            return Err(e.into());
+        }
+
+        let mut last_gen = dsp_gen_arc.load(Ordering::Acquire);
+        let mut dsp = {
+            let cfg = dsp_cfg_arc.read().unwrap().clone();
+            let d = RealtimeCaptureDsp::new(in_rate, &cfg);
+            out_rate_arc.store(d.output_rate(), Ordering::Release);
+            dsd_rate_arc.store(d.dsd_rate(), Ordering::Release);
+            d
+        };
+        let mut airplay_resampler = AirPlay44kResampler::new(in_rate);
+
+        let mut in_l = Vec::with_capacity(4096);
+        let mut in_r = Vec::with_capacity(4096);
+        let keepalive_frames = (in_rate as usize / 50).max(64); // 20ms keepalive
+        let silence_l = vec![0.0f64; keepalive_frames];
+        let silence_r = vec![0.0f64; keepalive_frames];
+        let idle_threshold = if is_loopback {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(250)
+        };
+        let mut last_audio_at = Instant::now();
+        let mut last_keepalive_at = Instant::now();
+        let mut idle_mode = false;
+
+        while running.load(Ordering::Relaxed) {
+            let cur_gen = dsp_gen_arc.load(Ordering::Acquire);
+            if cur_gen != last_gen {
+                last_gen = cur_gen;
+                let cfg = dsp_cfg_arc.read().unwrap().clone();
+                dsp = RealtimeCaptureDsp::new(in_rate, &cfg);
+                out_rate_arc.store(dsp.output_rate(), Ordering::Release);
+                dsd_rate_arc.store(dsp.dsd_rate(), Ordering::Release);
+            }
+
+            in_l.clear();
+            in_r.clear();
+            loop {
+                let pkt_len = capture_client.GetNextPacketSize().unwrap_or(0);
+                if pkt_len == 0 {
+                    break;
+                }
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut num_frames: u32 = 0;
+                let mut buf_flags: u32 = 0;
+                if capture_client
+                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut buf_flags, None, None)
+                    .is_err()
+                {
+                    break;
+                }
+
+                let is_silent = (buf_flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
+                decode_wasapi_packet_to_stereo_f64(
+                    data_ptr,
+                    num_frames,
+                    channels,
+                    block_align,
+                    sample_fmt,
+                    is_silent,
+                    &mut in_l,
+                    &mut in_r,
+                );
+                let _ = capture_client.ReleaseBuffer(num_frames);
+            }
+
+            if !in_l.is_empty() {
+                last_audio_at = Instant::now();
+                idle_mode = false;
+                if pcm_tx.receiver_count() > 0 {
+                    let out_bytes = dsp.process_to_output(&in_l, &in_r, 1.0);
+                    if !out_bytes.is_empty() {
+                        let _ = pcm_tx.send(out_bytes);
+                    }
+                }
+                if airplay_tx.receiver_count() > 0 {
+                    let i16_samples =
+                        airplay_resampler.process(&in_l, &in_r, dsp.headroom_gain());
+                    if !i16_samples.is_empty() {
+                        let _ = airplay_tx.send(i16_samples);
+                    }
+                }
+            } else {
+                if !idle_mode && last_audio_at.elapsed() >= idle_threshold {
+                    idle_mode = true;
+                    last_keepalive_at = Instant::now();
+                }
+                if idle_mode && last_keepalive_at.elapsed() >= Duration::from_millis(20) {
+                    last_keepalive_at = Instant::now();
+                    if pcm_tx.receiver_count() > 0 {
+                        let out_bytes = dsp.process_to_output(&silence_l, &silence_r, 1.0);
+                        if !out_bytes.is_empty() {
+                            let _ = pcm_tx.send(out_bytes);
+                        }
+                    }
+                    if airplay_tx.receiver_count() > 0 {
+                        let i16_samples =
+                            airplay_resampler.process(&silence_l, &silence_r, dsp.headroom_gain());
+                        if !i16_samples.is_empty() {
+                            let _ = airplay_tx.send(i16_samples);
+                        }
+                    }
+                }
+            }
+
+            if let Some(ev) = capture_event {
+                let _ = WaitForSingleObject(ev, 20);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let _ = client.Stop();
+        if let Some(ev) = capture_event {
+            let _ = CloseHandle(ev);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_realtime_capture_dsp_48k_to_192k_pcm() {
+        let cfg = AudioCaptureDspConfig {
+            enabled: true,
+            target_rate: 192_000,
+            filter_name: "gauss".to_string(),
+            headroom_db: -3.0,
+            dsd_mode: String::new(),
+            dsd_order: 5,
+        };
+        let mut dsp = RealtimeCaptureDsp::new(48_000, &cfg);
+        assert_eq!(dsp.input_rate(), 48_000);
+        assert_eq!(dsp.output_rate(), 192_000);
+        assert_eq!(dsp.dsd_rate(), 0);
+
+        let in_l = vec![0.25f64; 480];
+        let in_r = vec![-0.25f64; 480];
+        let out = dsp.process_to_output(&in_l, &in_r, 1.0);
+        // 480 input frames * 4x = 1920 frames * 6 bytes/frame (24-bit stereo)
+        assert_eq!(out.len(), 1920 * 6);
+    }
+
+    #[test]
+    fn test_realtime_capture_dsp_44k1_to_176k4_pcm() {
+        let cfg = AudioCaptureDspConfig {
+            enabled: true,
+            target_rate: 176_400,
+            filter_name: "precise".to_string(),
+            headroom_db: -3.0,
+            dsd_mode: String::new(),
+            dsd_order: 5,
+        };
+        let mut dsp = RealtimeCaptureDsp::new(44_100, &cfg);
+        assert_eq!(dsp.output_rate(), 176_400);
+        let in_l = vec![0.1f64; 441];
+        let in_r = vec![0.1f64; 441];
+        let out = dsp.process_to_output(&in_l, &in_r, 1.0);
+        assert_eq!(out.len(), 441 * 4 * 6);
+    }
+
+    #[test]
+    fn test_realtime_capture_dsp_48k_to_dsd64() {
+        let cfg = AudioCaptureDspConfig {
+            enabled: true,
+            target_rate: 352_800,
+            filter_name: "gauss".to_string(),
+            headroom_db: -3.0,
+            dsd_mode: "dsd64".to_string(),
+            dsd_order: 5,
+        };
+        let mut dsp = RealtimeCaptureDsp::new(48_000, &cfg);
+        assert_eq!(dsp.output_rate(), 352_800);
+        assert_eq!(dsp.dsd_rate(), 2_822_400);
+
+        let mut total_bytes = 0usize;
+        for _ in 0..15 {
+            let in_l = vec![0.2f64; 480];
+            let in_r = vec![-0.2f64; 480];
+            let out = dsp.process_to_output(&in_l, &in_r, 1.0);
+            assert_eq!(out.len() % 8192, 0);
+            total_bytes += out.len();
+        }
+        assert!(total_bytes >= 8192, "expected at least one packed DSF block");
+    }
+
+    #[test]
+    fn test_airplay_44k_resampler_48k_ratio() {
+        let mut rs = AirPlay44kResampler::new(48_000);
+        let in_l = vec![0.1f64; 4800];
+        let in_r = vec![-0.1f64; 4800];
+        let out = rs.process(&in_l, &in_r, 1.0);
+        let frames = out.len() / 2;
+        assert!(
+            frames >= 4390 && frames <= 4420,
+            "expected ~4410 frames from 4800 @ 48kHz, got {}",
+            frames
+        );
+    }
+}
