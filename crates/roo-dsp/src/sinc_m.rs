@@ -105,10 +105,14 @@ struct CachedFftBlock {
     out_r: Vec<f64>,
 }
 
-struct SincMKernel {
-    phase_spectra: Vec<Vec<Complex<f64>>>,
-    fft_fwd: Arc<dyn Fft<f64>>,
-    fft_inv: Arc<dyn Fft<f64>>,
+pub(crate) struct SincMKernel {
+    pub(crate) phase_spectra: Vec<Vec<Complex<f64>>>,
+    pub(crate) fft_fwd: Arc<dyn Fft<f64>>,
+    pub(crate) fft_inv: Arc<dyn Fft<f64>>,
+}
+
+pub(crate) fn get_or_build_sinc_kernel(p: usize, preset: SincLongPreset) -> Arc<SincMKernel> {
+    SincMIntegerStage::new_with_preset(p, preset).kernel
 }
 
 static SINC_M_KERNEL_CACHE: LazyLock<RwLock<HashMap<(SincLongPreset, usize), Arc<SincMKernel>>>> =

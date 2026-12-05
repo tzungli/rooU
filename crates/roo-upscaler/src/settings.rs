@@ -1,6 +1,7 @@
 //! Persistent user configuration saved under `%LOCALAPPDATA%\rooU\settings.json`.
 
 use crate::audio_engine::{OutputMode, TargetFormat};
+use roo_dsp::DitherType;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -17,10 +18,13 @@ pub struct AppSettings {
     pub selected_filter_id: String,
     pub headroom_db: f64,
     pub dsd_order: u8,
+    pub dither_type: DitherType,
     pub volume_pct: u8,
     pub airplay_rx_enabled: bool,
     pub dlna_rx_enabled: bool,
     pub close_to_tray: bool,
+    pub window_width: f32,
+    pub window_height: f32,
 }
 
 impl Default for AppSettings {
@@ -36,10 +40,13 @@ impl Default for AppSettings {
             selected_filter_id: "precise-linear".to_string(),
             headroom_db: -3.0,
             dsd_order: 5,
+            dither_type: DitherType::Gauss,
             volume_pct: 100,
             airplay_rx_enabled: true,
             dlna_rx_enabled: true,
             close_to_tray: false,
+            window_width: 1400.0,
+            window_height: 820.0,
         }
     }
 }
@@ -120,10 +127,13 @@ mod tests {
             selected_filter_id: "gauss-long".to_string(),
             headroom_db: -6.0,
             dsd_order: 7,
+            dither_type: DitherType::NoiseShaped,
             volume_pct: 80,
             airplay_rx_enabled: false,
             dlna_rx_enabled: true,
             close_to_tray: true,
+            window_width: 1280.0,
+            window_height: 760.0,
         };
         save_settings_to_path(&path, &cfg);
         let loaded = load_settings_from_path(&path);
@@ -135,8 +145,11 @@ mod tests {
         assert!(partial.close_to_tray);
         assert_eq!(partial.volume_pct, 50);
         assert_eq!(partial.target_format, TargetFormat::Pcm192k);
+        assert_eq!(partial.dither_type, DitherType::Gauss);
         assert!(!partial.ai_restore_enabled);
         assert!(partial.airplay_rx_enabled);
+        assert!((partial.window_width - 1400.0).abs() < 0.01);
+        assert!((partial.window_height - 820.0).abs() < 0.01);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -13,7 +13,7 @@ use roo_dsp::live_bridge::{
     parse_query_rate, register_live_reader_factory, LiveAudioRingFeed,
 };
 use roo_dsp::{
-    FilterDescriptor, RealtimeDspConfig, RealtimeDspPipeline, REGISTRY,
+    DitherType, FilterDescriptor, RealtimeDspConfig, RealtimeDspPipeline, REGISTRY,
 };
 use roo_output::{
     list_capture_devices, list_render_devices, probe_exclusive_device, stream_wasapi_capture_f64,
@@ -224,6 +224,7 @@ pub struct RoutingConfig {
     pub filter_id: String,
     pub headroom_db: f64,
     pub dsd_order: u8,
+    pub dither_type: DitherType,
     pub output_target: OutputTarget,
 }
 
@@ -235,6 +236,7 @@ impl RoutingConfig {
             &self.filter_id,
             self.headroom_db,
             self.dsd_order,
+            self.dither_type,
         )
     }
 }
@@ -305,6 +307,7 @@ impl TargetFormat {
         filter_id: &str,
         headroom_db: f64,
         dsd_order: u8,
+        dither_type: DitherType,
     ) -> RealtimeDspConfig {
         let (enabled, target_rate, dsd_mode) = if !dsp_enabled || *self == Self::Native {
             (false, 44_100, String::new())
@@ -327,6 +330,7 @@ impl TargetFormat {
             headroom_db,
             dsd_mode,
             dsd_order,
+            dither_type,
             ai_restore_enabled: dsp_enabled && ai_restore_enabled,
         }
     }
@@ -466,6 +470,7 @@ impl AudioEngine {
             filter_id: "precise-linear".to_string(),
             headroom_db: -3.0,
             dsd_order: 5,
+            dither_type: DitherType::Gauss,
             output_target: OutputTarget::WasapiExclusive {
                 device_id: String::new(),
             },
@@ -553,11 +558,7 @@ impl AudioEngine {
     }
 
     pub fn list_filters() -> Vec<FilterDescriptor> {
-        REGISTRY
-            .list()
-            .into_iter()
-            .filter(|f| f.id != "sinc-m" && f.id != "sinc-l")
-            .collect()
+        REGISTRY.list()
     }
 
     pub fn list_devices() -> Vec<RenderAudioDevice> {
@@ -2346,53 +2347,57 @@ mod tests {
 
     #[test]
     fn test_target_format_to_dsp_config() {
-        let cfg_native = TargetFormat::Native.to_dsp_config(true, false, "precise-linear", -3.0, 5);
+        let cfg_native = TargetFormat::Native.to_dsp_config(true, false, "precise-linear", -3.0, 5, DitherType::Gauss);
         assert!(!cfg_native.enabled);
         assert!(!cfg_native.ai_restore_enabled);
 
-        let cfg_native_ai = TargetFormat::Native.to_dsp_config(true, true, "precise-linear", -3.0, 5);
+        let cfg_native_ai = TargetFormat::Native.to_dsp_config(true, true, "precise-linear", -3.0, 5, DitherType::Tpdf);
         assert!(!cfg_native_ai.enabled);
         assert!(cfg_native_ai.ai_restore_enabled);
+        assert_eq!(cfg_native_ai.dither_type, DitherType::Tpdf);
 
-        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, true, "gauss-long", -1.5, 5);
+        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, true, "gauss-long", -1.5, 5, DitherType::NoiseShaped);
         assert!(cfg_pcm.enabled);
         assert!(cfg_pcm.ai_restore_enabled);
         assert_eq!(cfg_pcm.target_rate, 192_000);
         assert_eq!(cfg_pcm.dsd_mode, "");
         assert_eq!(cfg_pcm.filter_name, "gauss-long");
+        assert_eq!(cfg_pcm.dither_type, DitherType::NoiseShaped);
 
-        let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, false, "poly-ext2", -3.0, 5);
+        let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, false, "poly-ext2", -3.0, 5, DitherType::Gauss);
         assert!(cfg_dsd_dop.enabled);
         assert_eq!(cfg_dsd_dop.dsd_mode, "dsd64");
         assert!(TargetFormat::Dsd64Dop.is_dop());
         assert!(!TargetFormat::Dsd64Dop.is_native_dsd());
 
-        let cfg_dsd64_native = TargetFormat::Dsd64Native.to_dsp_config(true, false, "poly-ext2", -3.0, 5);
+        let cfg_dsd64_native = TargetFormat::Dsd64Native.to_dsp_config(true, false, "poly-ext2", -3.0, 5, DitherType::Gauss);
         assert_eq!(cfg_dsd64_native.dsd_mode, "dsd64");
         assert!(TargetFormat::Dsd64Native.is_native_dsd());
 
-        let cfg_dsd128 = TargetFormat::Dsd128Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7);
+        let cfg_dsd128 = TargetFormat::Dsd128Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7, DitherType::Gauss);
         assert_eq!(cfg_dsd128.dsd_mode, "dsd128");
         assert_eq!(cfg_dsd128.dsd_order, 7);
         assert!(TargetFormat::Dsd128Native.is_native_dsd());
 
-        let cfg_dsd256 = TargetFormat::Dsd256Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7);
+        let cfg_dsd256 = TargetFormat::Dsd256Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7, DitherType::Gauss);
         assert_eq!(cfg_dsd256.dsd_mode, "dsd256");
         assert!(TargetFormat::Dsd256Native.is_native_dsd());
         assert_eq!(TargetFormat::Dsd256Native.label(), "DSD256");
 
-        let cfg_dsd512 = TargetFormat::Dsd512Native.to_dsp_config(true, false, "poly-ext2", -3.0, 70);
+        let cfg_dsd512 = TargetFormat::Dsd512Native.to_dsp_config(true, false, "poly-ext2", -3.0, 75, DitherType::None);
         assert_eq!(cfg_dsd512.dsd_mode, "dsd512");
-        assert_eq!(cfg_dsd512.dsd_order, 70);
+        assert_eq!(cfg_dsd512.dsd_order, 75);
+        assert_eq!(cfg_dsd512.dither_type, DitherType::None);
         assert!(TargetFormat::Dsd512Native.is_native_dsd());
         assert_eq!(TargetFormat::Dsd512Native.label(), "DSD512");
     }
 
     #[test]
-    fn test_list_filters_excludes_sinc_m_and_sinc_l() {
+    fn test_list_filters_includes_sinc_m_and_sinc_l() {
         let filters = AudioEngine::list_filters();
         assert!(!filters.is_empty());
-        assert!(filters.iter().all(|f| f.id != "sinc-m" && f.id != "sinc-l"));
+        assert!(filters.iter().any(|f| f.id == "sinc-m"));
+        assert!(filters.iter().any(|f| f.id == "sinc-l"));
     }
 
     #[test]

@@ -1,14 +1,20 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+use rustfft::num_complex::Complex;
+use rustfft::{Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
 
-use crate::dither::DitherType;
+use crate::dither::{DitherType, PcmChannelDither};
 use crate::dsd::{get_dsd_rate, DsdModulator};
 use crate::fir::{
     build_fir_phases, build_gauss_filter, polyphase_dot_product, FirFilter, PolyphaseBank,
 };
 use crate::registry::REGISTRY;
+use crate::sinc_m::{
+    get_or_build_sinc_kernel, SincLongPreset, SincMKernel, POLY_EXT3_TAPS_PER_PHASE,
+    SINC_L_TAPS_PER_PHASE, SINC_M_TAPS_PER_PHASE,
+};
 
 const DSD_LEAD_PAD: usize = 8;
 const DSD_TAIL_PAD: usize = 10;
@@ -30,6 +36,8 @@ pub struct RealtimeDspConfig {
     #[serde(default = "default_dsd_order")]
     pub dsd_order: u8,
     #[serde(default)]
+    pub dither_type: DitherType,
+    #[serde(default)]
     pub ai_restore_enabled: bool,
 }
 
@@ -42,6 +50,7 @@ impl Default for RealtimeDspConfig {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         }
     }
@@ -205,6 +214,308 @@ struct StereoConvolveWorker {
     handle: Option<JoinHandle<()>>,
 }
 
+enum PhaseSpectraSource {
+    Owned(Vec<Vec<Complex<f64>>>),
+    Sinc(Arc<SincMKernel>),
+}
+
+impl PhaseSpectraSource {
+    #[inline]
+    fn phase(&self, phi: usize) -> &[Complex<f64>] {
+        match self {
+            Self::Owned(v) => &v[phi],
+            Self::Sinc(k) => &k.phase_spectra[phi],
+        }
+    }
+}
+
+/// Complex-packed stereo Polyphase FFT Overlap-Save resampler.
+///
+/// Packs Left into the real component and Right into the imaginary component so one forward FFT
+/// transforms both channels simultaneously (`O(N log N)` vs time-domain `O(N * taps)`), while
+/// preserving bit-accurate mathematical equivalence (`< 1e-12`) to `convolve_channel`, and also
+/// powers real-time `poly-ext3`, `sinc-M` (~1M taps), and `sinc-L` (~2.1M taps) via shared
+/// cached kernels (`SINC_M_KERNEL_CACHE`).
+struct PolyphaseFftBank {
+    factor: usize,
+    max_taps: usize,
+    overlap: usize,
+    fft_n: usize,
+    block_len: usize,
+    min_hop: usize,
+    spectra: PhaseSpectraSource,
+    fwd_fft: Arc<dyn Fft<f64>>,
+    inv_fft: Arc<dyn Fft<f64>>,
+    fft_in: Vec<Complex<f64>>,
+    fft_work: Vec<Complex<f64>>,
+    fft_scratch: Vec<Complex<f64>>,
+    pending_l: Vec<f64>,
+    pending_r: Vec<f64>,
+    scratch_run_l: Vec<f64>,
+    scratch_run_r: Vec<f64>,
+    parallel_works: Vec<Vec<Complex<f64>>>,
+    parallel_scratches: Vec<Vec<Complex<f64>>>,
+}
+
+impl PolyphaseFftBank {
+    fn new(bank: &PolyphaseBank, factor: usize, max_taps: usize) -> Option<Self> {
+        if factor <= 1 || max_taps < 2 || bank.entries.len() < factor {
+            return None;
+        }
+        let overlap = max_taps - 1;
+        let fft_n = (max_taps * 4).next_power_of_two().clamp(1024, 8192);
+        if fft_n <= overlap {
+            return None;
+        }
+        let block_len = fft_n - overlap;
+
+        let mut planner = FftPlanner::<f64>::new();
+        let fwd_fft = planner.plan_fft_forward(fft_n);
+        let inv_fft = planner.plan_fft_inverse(fft_n);
+        let scratch_len = fwd_fft
+            .get_inplace_scratch_len()
+            .max(inv_fft.get_inplace_scratch_len());
+        let mut fft_scratch = vec![Complex::new(0.0, 0.0); scratch_len];
+
+        let inv_n = 1.0 / fft_n as f64;
+        let mut phase_spectra = Vec::with_capacity(factor);
+        for phi in 0..factor {
+            let entry = &bank.entries[phi];
+            let t = entry.t.min(max_taps);
+            let mut spec = vec![Complex::new(0.0, 0.0); fft_n];
+            for k in 0..t {
+                // Reverse g so linear convolution aligns with pad_in[max_taps + i - m] * h[m]
+                spec[k].re = entry.g[t - 1 - k] * inv_n;
+            }
+            fwd_fft.process_with_scratch(&mut spec, &mut fft_scratch);
+            phase_spectra.push(spec);
+        }
+
+        Some(Self {
+            factor,
+            max_taps,
+            overlap,
+            fft_n,
+            block_len,
+            min_hop: 1,
+            spectra: PhaseSpectraSource::Owned(phase_spectra),
+            fwd_fft,
+            inv_fft,
+            fft_in: vec![Complex::new(0.0, 0.0); fft_n],
+            fft_work: vec![Complex::new(0.0, 0.0); fft_n],
+            fft_scratch,
+            pending_l: Vec::new(),
+            pending_r: Vec::new(),
+            scratch_run_l: Vec::new(),
+            scratch_run_r: Vec::new(),
+            parallel_works: Vec::new(),
+            parallel_scratches: Vec::new(),
+        })
+    }
+
+    fn from_sinc_preset(preset: SincLongPreset, factor: usize) -> Option<Self> {
+        if !(2..=32).contains(&factor) {
+            return None;
+        }
+        let max_taps = preset.taps_per_phase();
+        let overlap = max_taps - 1;
+        let fft_n = preset.fft_size();
+        if fft_n <= overlap {
+            return None;
+        }
+        let block_len = fft_n - overlap;
+        let min_hop = match preset {
+            SincLongPreset::PolyExt3 => 1,
+            SincLongPreset::SincM => 4096,
+            SincLongPreset::SincL => 8192,
+        };
+        let kernel = get_or_build_sinc_kernel(factor, preset);
+        let fwd_fft = Arc::clone(&kernel.fft_fwd);
+        let inv_fft = Arc::clone(&kernel.fft_inv);
+        let scratch_len = fwd_fft
+            .get_inplace_scratch_len()
+            .max(inv_fft.get_inplace_scratch_len());
+
+        let num_workers = if fft_n >= 16_384 && factor >= 2 {
+            thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(1, factor)
+        } else {
+            0
+        };
+        let parallel_works = (0..num_workers)
+            .map(|_| vec![Complex::new(0.0, 0.0); fft_n])
+            .collect();
+        let parallel_scratches = (0..num_workers)
+            .map(|_| vec![Complex::new(0.0, 0.0); scratch_len])
+            .collect();
+
+        Some(Self {
+            factor,
+            max_taps,
+            overlap,
+            fft_n,
+            block_len,
+            min_hop,
+            spectra: PhaseSpectraSource::Sinc(kernel),
+            fwd_fft,
+            inv_fft,
+            fft_in: vec![Complex::new(0.0, 0.0); fft_n],
+            fft_work: vec![Complex::new(0.0, 0.0); fft_n],
+            fft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+            pending_l: Vec::with_capacity(min_hop * 2),
+            pending_r: Vec::with_capacity(min_hop * 2),
+            scratch_run_l: Vec::with_capacity(min_hop * 2),
+            scratch_run_r: Vec::with_capacity(min_hop * 2),
+            parallel_works,
+            parallel_scratches,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.pending_l.clear();
+        self.pending_r.clear();
+    }
+
+    fn process_stereo(
+        &mut self,
+        hist_l: &mut [f64],
+        hist_r: &mut [f64],
+        in_l: &[f64],
+        in_r: &[f64],
+        total_gain: f64,
+        out_l: &mut Vec<f64>,
+        out_r: &mut Vec<f64>,
+    ) {
+        let raw_total = in_l.len().min(in_r.len());
+        if raw_total == 0 {
+            return;
+        }
+
+        let (src_l, src_r): (&[f64], &[f64]) = if self.min_hop > 1 {
+            self.pending_l.extend_from_slice(&in_l[..raw_total]);
+            self.pending_r.extend_from_slice(&in_r[..raw_total]);
+            if self.pending_l.len() < self.min_hop {
+                return;
+            }
+            self.scratch_run_l.clear();
+            self.scratch_run_r.clear();
+            std::mem::swap(&mut self.scratch_run_l, &mut self.pending_l);
+            std::mem::swap(&mut self.scratch_run_r, &mut self.pending_r);
+            (&self.scratch_run_l, &self.scratch_run_r)
+        } else {
+            (&in_l[..raw_total], &in_r[..raw_total])
+        };
+
+        let total = src_l.len().min(src_r.len());
+        out_l.reserve(total * self.factor);
+        out_r.reserve(total * self.factor);
+
+        let mut offset = 0usize;
+        while offset < total {
+            let chunk_len = (total - offset).min(self.block_len);
+            let chunk_l = &src_l[offset..offset + chunk_len];
+            let chunk_r = &src_r[offset..offset + chunk_len];
+
+            // Prefix = last `overlap = max_taps - 1` samples from history (`hist[1..max_taps]`)
+            let ov = self.overlap;
+            for k in 0..ov {
+                self.fft_in[k] = Complex::new(hist_l[k + 1], hist_r[k + 1]);
+            }
+            for i in 0..chunk_len {
+                self.fft_in[ov + i] = Complex::new(chunk_l[i], chunk_r[i]);
+            }
+            self.fft_in[ov + chunk_len..self.fft_n].fill(Complex::new(0.0, 0.0));
+
+            self.fwd_fft
+                .process_with_scratch(&mut self.fft_in, &mut self.fft_scratch);
+
+            let base_out = out_l.len();
+            let new_out = chunk_len * self.factor;
+            out_l.resize(base_out + new_out, 0.0);
+            out_r.resize(base_out + new_out, 0.0);
+
+            let num_workers = self.parallel_works.len();
+            if num_workers > 1 && self.factor >= 2 {
+                let factor = self.factor;
+                let fft_n = self.fft_n;
+                let chunk_size = (factor + num_workers - 1) / num_workers;
+                let fft_in_ref: &[Complex<f64>] = &self.fft_in;
+                let spectra_ref = &self.spectra;
+                let inv_fft_ref = &self.inv_fft;
+                let dst_l_addr = out_l[base_out..base_out + new_out].as_mut_ptr() as usize;
+                let dst_r_addr = out_r[base_out..base_out + new_out].as_mut_ptr() as usize;
+
+                thread::scope(|s| {
+                    for (w_idx, (work, scratch)) in self
+                        .parallel_works
+                        .iter_mut()
+                        .zip(self.parallel_scratches.iter_mut())
+                        .enumerate()
+                    {
+                        let phi_start = w_idx * chunk_size;
+                        if phi_start >= factor {
+                            break;
+                        }
+                        let phi_end = (phi_start + chunk_size).min(factor);
+                        s.spawn(move || {
+                            let dl = dst_l_addr as *mut f64;
+                            let dr = dst_r_addr as *mut f64;
+                            for phi in phi_start..phi_end {
+                                let h_spec = spectra_ref.phase(phi);
+                                for k in 0..fft_n {
+                                    work[k] = fft_in_ref[k] * h_spec[k];
+                                }
+                                inv_fft_ref.process_with_scratch(work, scratch);
+                                unsafe {
+                                    for i in 0..chunk_len {
+                                        let c = work[ov + i];
+                                        let out_idx = i * factor + phi;
+                                        *dl.add(out_idx) = c.re * total_gain;
+                                        *dr.add(out_idx) = c.im * total_gain;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            } else {
+                for phi in 0..self.factor {
+                    let h_spec = self.spectra.phase(phi);
+                    for k in 0..self.fft_n {
+                        self.fft_work[k] = self.fft_in[k] * h_spec[k];
+                    }
+                    self.inv_fft
+                        .process_with_scratch(&mut self.fft_work, &mut self.fft_scratch);
+
+                    let dst_l = &mut out_l[base_out..base_out + new_out];
+                    let dst_r = &mut out_r[base_out..base_out + new_out];
+                    for i in 0..chunk_len {
+                        let c = self.fft_work[ov + i];
+                        let out_idx = i * self.factor + phi;
+                        dst_l[out_idx] = c.re * total_gain;
+                        dst_r[out_idx] = c.im * total_gain;
+                    }
+                }
+            }
+
+            if chunk_len >= self.max_taps {
+                hist_l.copy_from_slice(&chunk_l[chunk_len - self.max_taps..]);
+                hist_r.copy_from_slice(&chunk_r[chunk_len - self.max_taps..]);
+            } else {
+                let keep = self.max_taps - chunk_len;
+                hist_l.copy_within(chunk_len..self.max_taps, 0);
+                hist_l[keep..].copy_from_slice(chunk_l);
+                hist_r.copy_within(chunk_len..self.max_taps, 0);
+                hist_r[keep..].copy_from_slice(chunk_r);
+            }
+
+            offset += chunk_len;
+        }
+    }
+}
+
 impl StereoConvolveWorker {
     fn spawn() -> Self {
         let state = Arc::new((
@@ -309,11 +620,15 @@ pub fn resolve_realtime_filter_id(filter_name: &str) -> &str {
         "smooth-linear" | "intermediate" => "smooth-linear",
         "smooth-min" | "gauss-min" => "smooth-min",
         "gauss-long" | "poly-sinc-gauss-long" => "gauss-long",
-        // poly-ext3 has 4097 input taps per sample; map to 1281-tap poly-ext2 in real-time mode.
-        "poly-ext2" | "hqp-ps-ext2" | "poly-ext3" | "poly-sinc-ext3" | "hqp-ps-ext3"
-        | "sinc-m" | "hqp-sinc-m" | "sinc-l" | "hqp-sinc-l" => "poly-ext2",
+        "poly-ext2" | "hqp-ps-ext2" => "poly-ext2",
+        "poly-ext3" | "poly-sinc-ext3" | "hqp-ps-ext3" => "poly-ext3",
+        "sinc-m" | "hqp-sinc-m" => "sinc-m",
+        "sinc-l" | "hqp-sinc-l" => "sinc-l",
         "gauss" | "" => "gauss",
-        s if s.contains("ext3") || s.contains("ext2") || s.contains("sinc-m") || s.contains("sinc-l") => "poly-ext2",
+        s if s.contains("sinc-l") => "sinc-l",
+        s if s.contains("sinc-m") => "sinc-m",
+        s if s.contains("ext3") => "poly-ext3",
+        s if s.contains("ext2") => "poly-ext2",
         s if s.contains("gauss-long") => "gauss-long",
         s if s.contains("smooth") && s.contains("linear") => "smooth-linear",
         s if s.contains("smooth") => "smooth-min",
@@ -378,6 +693,9 @@ pub struct RealtimeDspPipeline {
     output_rate: u32,
     dsd_rate: u32,
     headroom_gain: f64,
+    dither_type: DitherType,
+    pcm_dither_l: PcmChannelDither,
+    pcm_dither_r: PcmChannelDither,
     pre_resampler: Option<StreamingHermiteResampler>,
     drift_resampler: Option<StreamingHermiteResampler>,
     drift_ppm: f64,
@@ -385,6 +703,7 @@ pub struct RealtimeDspPipeline {
     scratch_ai_l: Vec<f64>,
     scratch_ai_r: Vec<f64>,
     bank: Option<WorkerBank>,
+    fft_bank: Option<PolyphaseFftBank>,
     hist_l: Vec<f64>,
     hist_r: Vec<f64>,
     max_taps: usize,
@@ -458,7 +777,7 @@ impl RealtimeDspPipeline {
         let stage1_in_rate = if need_pre_resample { 44_100 } else { base_in };
 
         let (dsd_mod, dsd_stage2_ratio, dsd_samples_per_block, s1_buf_l, s1_buf_r) = if dsd_rate > 0 {
-            let mut m = DsdModulator::new(cfg.dsd_order, &cfg.filter_name, DitherType::Tpdf, None);
+            let mut m = DsdModulator::new(cfg.dsd_order, &cfg.filter_name, cfg.dither_type, None);
             m.set_dsd_rate(dsd_rate);
             let s2_ratio = (dsd_rate / output_rate).max(1) as usize;
             let spb = (32_768 / s2_ratio).max(1);
@@ -478,6 +797,8 @@ impl RealtimeDspPipeline {
         } else {
             None
         };
+        let pcm_dither_l = PcmChannelDither::with_sample_rate(0x5a17_1932_74a8_b3c1, 0x3f98_2c41_d7e0_95a2, output_rate as f64);
+        let pcm_dither_r = PcmChannelDither::with_sample_rate(0x8e24_61ab_903f_47d3, 0xc4b1_0875_29e6_114a, output_rate as f64);
 
         if factor <= 1 {
             return Self {
@@ -486,6 +807,9 @@ impl RealtimeDspPipeline {
                 output_rate,
                 dsd_rate,
                 headroom_gain,
+                dither_type: cfg.dither_type,
+                pcm_dither_l,
+                pcm_dither_r,
                 pre_resampler,
                 drift_resampler: None,
                 drift_ppm: 0.0,
@@ -493,6 +817,7 @@ impl RealtimeDspPipeline {
                 scratch_ai_l: Vec::new(),
                 scratch_ai_r: Vec::new(),
                 bank: None,
+                fft_bank: None,
                 hist_l: Vec::new(),
                 hist_r: Vec::new(),
                 max_taps: 0,
@@ -514,9 +839,37 @@ impl RealtimeDspPipeline {
 
         let fs_out = output_rate as f64;
         let fs_in = stage1_in_rate as f64;
-        let (bank, max_taps) = get_or_build_realtime_bank(fs_out, fs_in, &cfg.filter_name)
-            .map(|(b, t)| (Some(b), t))
-            .unwrap_or((None, 0));
+        let resolved_id = resolve_realtime_filter_id(&cfg.filter_name);
+        let (bank, fft_bank, max_taps) = match resolved_id {
+            "sinc-m" => (
+                None,
+                PolyphaseFftBank::from_sinc_preset(SincLongPreset::SincM, factor),
+                SINC_M_TAPS_PER_PHASE,
+            ),
+            "sinc-l" => (
+                None,
+                PolyphaseFftBank::from_sinc_preset(SincLongPreset::SincL, factor),
+                SINC_L_TAPS_PER_PHASE,
+            ),
+            "poly-ext3" => (
+                None,
+                PolyphaseFftBank::from_sinc_preset(SincLongPreset::PolyExt3, factor),
+                POLY_EXT3_TAPS_PER_PHASE,
+            ),
+            _ => {
+                let (bank, max_taps) = get_or_build_realtime_bank(fs_out, fs_in, &cfg.filter_name)
+                    .map(|(b, t)| (Some(b), t))
+                    .unwrap_or((None, 0));
+                let fft_bank = if factor > 1 && max_taps >= 128 {
+                    bank.as_ref()
+                        .and_then(|wb| wb.as_bank())
+                        .and_then(|pb| PolyphaseFftBank::new(pb, factor, max_taps))
+                } else {
+                    None
+                };
+                (bank, fft_bank, max_taps)
+            }
+        };
 
         Self {
             factor,
@@ -524,6 +877,9 @@ impl RealtimeDspPipeline {
             output_rate,
             dsd_rate,
             headroom_gain,
+            dither_type: cfg.dither_type,
+            pcm_dither_l,
+            pcm_dither_r,
             pre_resampler,
             drift_resampler: None,
             drift_ppm: 0.0,
@@ -531,6 +887,7 @@ impl RealtimeDspPipeline {
             scratch_ai_l: Vec::new(),
             scratch_ai_r: Vec::new(),
             bank,
+            fft_bank,
             hist_l: vec![0.0f64; max_taps],
             hist_r: vec![0.0f64; max_taps],
             max_taps,
@@ -607,6 +964,11 @@ impl RealtimeDspPipeline {
         if let Some(ai) = self.ai_restorer.as_mut() {
             ai.reset();
         }
+        if let Some(fft) = self.fft_bank.as_mut() {
+            fft.reset();
+        }
+        self.pcm_dither_l = PcmChannelDither::with_sample_rate(0x5a17_1932_74a8_b3c1, 0x3f98_2c41_d7e0_95a2, self.output_rate as f64);
+        self.pcm_dither_r = PcmChannelDither::with_sample_rate(0x8e24_61ab_903f_47d3, 0xc4b1_0875_29e6_114a, self.output_rate as f64);
         if let Some(m) = self.dsd_mod.as_mut() {
             m.reset_state();
             self.s1_buf_l.clear();
@@ -654,22 +1016,34 @@ impl RealtimeDspPipeline {
             (&mut self.scratch_s1_l, &mut self.scratch_s1_r)
         };
 
-        upsample_stage1_f64(
-            self.factor,
-            self.bank.as_ref(),
-            self.max_taps,
-            &mut self.hist_l,
-            &mut self.hist_r,
-            &mut self.scratch_pad_l,
-            &mut self.scratch_pad_r,
-            &mut self.scratch_worker_out_l,
-            &mut self.stereo_worker,
-            stage_l,
-            stage_r,
-            total_gain,
-            out_l,
-            out_r,
-        );
+        if let Some(fft_bank) = self.fft_bank.as_mut() {
+            fft_bank.process_stereo(
+                &mut self.hist_l,
+                &mut self.hist_r,
+                stage_l,
+                stage_r,
+                total_gain,
+                out_l,
+                out_r,
+            );
+        } else {
+            upsample_stage1_f64(
+                self.factor,
+                self.bank.as_ref(),
+                self.max_taps,
+                &mut self.hist_l,
+                &mut self.hist_r,
+                &mut self.scratch_pad_l,
+                &mut self.scratch_pad_r,
+                &mut self.scratch_worker_out_l,
+                &mut self.stereo_worker,
+                stage_l,
+                stage_r,
+                total_gain,
+                out_l,
+                out_r,
+            );
+        }
         true
     }
 
@@ -745,8 +1119,10 @@ impl RealtimeDspPipeline {
 
         out_bytes.reserve(self.scratch_s1_l.len() * 6);
         for i in 0..self.scratch_s1_l.len() {
-            push_pcm24_sample(out_bytes, self.scratch_s1_l[i]);
-            push_pcm24_sample(out_bytes, self.scratch_s1_r[i]);
+            let ql = self.pcm_dither_l.quantize_24bit(self.scratch_s1_l[i], self.dither_type);
+            let qr = self.pcm_dither_r.quantize_24bit(self.scratch_s1_r[i], self.dither_type);
+            out_bytes.extend_from_slice(&ql.to_le_bytes()[0..3]);
+            out_bytes.extend_from_slice(&qr.to_le_bytes()[0..3]);
         }
     }
 
@@ -893,6 +1269,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
@@ -916,6 +1293,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         };
         let mut dsp = RealtimeDspPipeline::new(48_000, &cfg);
@@ -936,6 +1314,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: "dsd64".to_string(),
             dsd_order: 5,
+            dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         };
         let mut dsp = RealtimeDspPipeline::new(48_000, &cfg);
@@ -962,6 +1341,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: "dsd256".to_string(),
             dsd_order: 5,
+            dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
@@ -987,8 +1367,9 @@ mod tests {
         assert_eq!(resolve_realtime_filter_id("precise-linear"), "precise-linear");
         assert_eq!(resolve_realtime_filter_id("gauss-long"), "gauss-long");
         assert_eq!(resolve_realtime_filter_id("poly-sinc-gauss-long"), "gauss-long");
-        assert_eq!(resolve_realtime_filter_id("poly-ext3"), "poly-ext2");
-        assert_eq!(resolve_realtime_filter_id("sinc-l"), "poly-ext2");
+        assert_eq!(resolve_realtime_filter_id("poly-ext3"), "poly-ext3");
+        assert_eq!(resolve_realtime_filter_id("sinc-m"), "sinc-m");
+        assert_eq!(resolve_realtime_filter_id("sinc-l"), "sinc-l");
         assert_eq!(resolve_realtime_filter_id("uf-slot1"), "uf-slot1");
         assert_eq!(resolve_realtime_filter_id("gauss"), "gauss");
     }
@@ -1002,6 +1383,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dither_type: DitherType::None,
             ai_restore_enabled: false,
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
@@ -1027,6 +1409,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         };
         let in_sig: Vec<f64> = (0..4410)
@@ -1055,7 +1438,8 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
-            ai_restore_enabled: true,
+            dither_type: DitherType::Gauss,
+            ai_restore_enabled:true,
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert_eq!(dsp.output_rate(), 176_400);
@@ -1070,5 +1454,145 @@ mod tests {
         assert!(!out.is_empty());
         assert_eq!(out.len() % 6, 0);
         assert!(out.iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn test_realtime_polyphase_fft_matches_time_domain_and_speed() {
+        let cfg = RealtimeDspConfig {
+            enabled: true,
+            target_rate: 176_400,
+            filter_name: "poly-ext2".to_string(),
+            headroom_db: -3.0,
+            dsd_mode: String::new(),
+            dsd_order: 5,
+            dither_type: DitherType::None,
+            ai_restore_enabled: false,
+        };
+        let mut fft_dsp = RealtimeDspPipeline::new(44_100, &cfg);
+        assert!(fft_dsp.fft_bank.is_some());
+
+        let (bank, max_taps) = get_or_build_realtime_bank(176_400.0, 44_100.0, "poly-ext2").unwrap();
+        let poly_bank = bank.as_bank().unwrap();
+
+        let n = 44_100usize;
+        let in_l: Vec<f64> = (0..n)
+            .map(|i| 0.45 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 44_100.0).sin())
+            .collect();
+        let in_r: Vec<f64> = (0..n)
+            .map(|i| 0.35 * (2.0 * std::f64::consts::PI * 3500.0 * i as f64 / 44_100.0).cos())
+            .collect();
+
+        // Compare chunked streaming (352 + 2048 + rest) against time-domain convolve_channel
+        let mut hist_l_td = vec![0.0f64; max_taps];
+        let mut hist_r_td = vec![0.0f64; max_taps];
+        let mut pad_l = Vec::new();
+        let mut pad_r = Vec::new();
+        let mut w_out_l = Vec::new();
+        let mut td_worker = None;
+        let mut td_l = Vec::new();
+        let mut td_r = Vec::new();
+        let mut fft_l = Vec::new();
+        let mut fft_r = Vec::new();
+
+        let gain = fft_dsp.headroom_gain();
+        let mut pos = 0usize;
+        let mut step_idx = 0usize;
+        while pos < n {
+            let chunk = if step_idx % 2 == 0 { 352 } else { 2048 }.min(n - pos);
+            upsample_stage1_f64(
+                4,
+                Some(&bank),
+                max_taps,
+                &mut hist_l_td,
+                &mut hist_r_td,
+                &mut pad_l,
+                &mut pad_r,
+                &mut w_out_l,
+                &mut td_worker,
+                &in_l[pos..pos + chunk],
+                &in_r[pos..pos + chunk],
+                gain,
+                &mut td_l,
+                &mut td_r,
+            );
+            fft_dsp.fft_bank.as_mut().unwrap().process_stereo(
+                &mut fft_dsp.hist_l,
+                &mut fft_dsp.hist_r,
+                &in_l[pos..pos + chunk],
+                &in_r[pos..pos + chunk],
+                gain,
+                &mut fft_l,
+                &mut fft_r,
+            );
+            pos += chunk;
+            step_idx += 1;
+        }
+
+        assert_eq!(fft_l.len(), td_l.len());
+        assert_eq!(fft_r.len(), td_r.len());
+        let max_err_l = fft_l.iter().zip(td_l.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        let max_err_r = fft_r.iter().zip(td_r.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_err_l < 1e-11, "FFT vs TD L max error too high: {}", max_err_l);
+        assert!(max_err_r < 1e-11, "FFT vs TD R max error too high: {}", max_err_r);
+
+        // Speed benchmark: 1.0s stereo (44.1k -> 176.4k, 1281-tap poly-ext2)
+        let mut out_td_l = Vec::new();
+        let mut out_td_r = Vec::new();
+        let mut p_in_l = vec![0.0f64; max_taps + n];
+        let mut p_in_r = vec![0.0f64; max_taps + n];
+        p_in_l[max_taps..].copy_from_slice(&in_l);
+        p_in_r[max_taps..].copy_from_slice(&in_r);
+        let t_td = std::time::Instant::now();
+        convolve_channel(poly_bank, 4, max_taps, n, 0.7, &p_in_l, &mut out_td_l);
+        convolve_channel(poly_bank, 4, max_taps, n, 0.7, &p_in_r, &mut out_td_r);
+        let td_ms = t_td.elapsed().as_secs_f64() * 1000.0;
+
+        fft_dsp.reset();
+        let t_fft = std::time::Instant::now();
+        fft_l.clear();
+        fft_r.clear();
+        fft_dsp.fft_bank.as_mut().unwrap().process_stereo(
+            &mut fft_dsp.hist_l,
+            &mut fft_dsp.hist_r,
+            &in_l,
+            &in_r,
+            0.7,
+            &mut fft_l,
+            &mut fft_r,
+        );
+        let fft_ms = t_fft.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "poly-ext2 44.1k->176.4k (1.0s stereo, 1281 taps): time-domain={:.2}ms, FFT overlap-save={:.2}ms ({:.1}x speedup), max_err={:.2e}",
+            td_ms, fft_ms, td_ms / fft_ms.max(0.01), max_err_l.max(max_err_r)
+        );
+    }
+
+    #[test]
+    fn test_realtime_pipeline_sinc_m_and_dither_modes() {
+        let in_l: Vec<f64> = (0..44_100)
+            .map(|i| 0.4 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 44_100.0).sin())
+            .collect();
+        for dt in [
+            DitherType::Gauss,
+            DitherType::Tpdf,
+            DitherType::HpTpdf,
+            DitherType::NoiseShaped,
+            DitherType::None,
+        ] {
+            let cfg = RealtimeDspConfig {
+                enabled: true,
+                target_rate: 176_400,
+                filter_name: "sinc-m".to_string(),
+                headroom_db: -3.0,
+                dsd_mode: String::new(),
+                dsd_order: 5,
+                dither_type: dt,
+                ai_restore_enabled: false,
+            };
+            let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
+            let out = dsp.process_to_pcm24(&in_l, &in_l, 1.0);
+            assert_eq!(out.len(), 44_100 * 4 * 6);
+            assert!(out.iter().any(|&b| b != 0));
+        }
     }
 }

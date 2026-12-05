@@ -4,7 +4,7 @@ use std::thread;
 
 use ort::environment::Environment;
 use ort::session::{builder::GraphOptimizationLevel, Session};
-use ort::value::Tensor;
+use ort::value::TensorRef;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
@@ -57,7 +57,7 @@ fn create_flashsr_session() -> Result<(Session, &'static str), String> {
         if let Ok(mut sess) = try_dml() {
             // Probe DirectML with a dummy run so unsupported ops/drivers fall back cleanly to CPU.
             let dummy = vec![0.0f32; CHUNK_16K];
-            if let Ok(t) = Tensor::from_array(([1usize, CHUNK_16K], dummy)) {
+            if let Ok(t) = TensorRef::from_array_view(([1usize, CHUNK_16K], dummy.as_slice())) {
                 if sess.run(ort::inputs!["audio_values" => t]).is_ok() {
                     return Ok((sess, "DirectML"));
                 }
@@ -164,9 +164,9 @@ fn resample_48k_to_input_frame(src_48k: &[f32], n_in: usize, dst: &mut [f64]) {
     }
 }
 
-fn infer_flashsr_single(session: &mut Session, nn_in: Vec<f32>, out_48k: &mut Vec<f32>) -> bool {
+fn infer_flashsr_single(session: &mut Session, nn_in: &[f32], out_48k: &mut Vec<f32>) -> bool {
     out_48k.clear();
-    let Ok(input_tensor) = Tensor::from_array(([1usize, CHUNK_16K], nn_in)) else {
+    let Ok(input_tensor) = TensorRef::from_array_view(([1usize, CHUNK_16K], nn_in)) else {
         return false;
     };
     let Ok(outputs) = session.run(ort::inputs!["audio_values" => input_tensor]) else {
@@ -454,8 +454,7 @@ impl AiAudioRestorer {
             }
             Self::downsample_frame_to_16k(&self.ds_table, &self.mid_frame, &mut self.nn_in);
 
-            let nn_vec = std::mem::replace(&mut self.nn_in, vec![0.0f32; CHUNK_16K]);
-            let ok_infer = infer_flashsr_single(&mut self.session, nn_vec, &mut self.out_48k);
+            let ok_infer = infer_flashsr_single(&mut self.session, &self.nn_in, &mut self.out_48k);
 
             if ok_infer {
                 resample_48k_to_input_frame(&self.out_48k, self.n_in, &mut self.ai_frame_mid);
@@ -553,10 +552,10 @@ mod tests {
         let mut out_48k = Vec::with_capacity(OUT_48K);
 
         // Warmup run
-        assert!(infer_flashsr_single(&mut session, input_mid.clone(), &mut out_48k));
+        assert!(infer_flashsr_single(&mut session, &input_mid, &mut out_48k));
 
         let t0 = std::time::Instant::now();
-        let ok = infer_flashsr_single(&mut session, input_mid, &mut out_48k);
+        let ok = infer_flashsr_single(&mut session, &input_mid, &mut out_48k);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         assert!(ok);
