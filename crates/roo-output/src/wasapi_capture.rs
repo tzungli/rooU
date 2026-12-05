@@ -170,6 +170,7 @@ impl From<&AudioCaptureDspConfig> for RealtimeDspConfig {
             headroom_db: cfg.headroom_db,
             dsd_mode: cfg.dsd_mode.clone(),
             dsd_order: cfg.dsd_order,
+            dsd_48k: false,
             dither_type: roo_dsp::DitherType::default(),
             ai_restore_enabled: false,
         }

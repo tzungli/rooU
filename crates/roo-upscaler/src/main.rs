@@ -138,6 +138,7 @@ struct RooUpscalerApp {
     selected_filter_id: String,
     headroom_db: f64,
     dsd_order: u8,
+    dsd_48k: bool,
     dither_type: DitherType,
     volume_pct: u8,
     window_width: f32,
@@ -296,6 +297,7 @@ impl RooUpscalerApp {
             selected_filter_id,
             headroom_db,
             dsd_order,
+            dsd_48k: initial.dsd_48k,
             dither_type: initial.dither_type,
             volume_pct,
             window_width: initial.window_width.clamp(800.0, 3840.0),
@@ -324,6 +326,7 @@ impl RooUpscalerApp {
             selected_filter_id: self.selected_filter_id.clone(),
             headroom_db: self.headroom_db,
             dsd_order: self.dsd_order,
+            dsd_48k: self.dsd_48k,
             dither_type: self.dither_type,
             volume_pct: self.volume_pct,
             airplay_rx_enabled: snap.airplay_rx_enabled,
@@ -370,6 +373,7 @@ impl RooUpscalerApp {
             filter_id: self.selected_filter_id.clone(),
             headroom_db: self.headroom_db,
             dsd_order: self.dsd_order,
+            dsd_48k: self.dsd_48k,
             dither_type: self.dither_type,
             output_target,
         })
@@ -748,9 +752,18 @@ impl Render for RooUpscalerApp {
             } else {
                 let ai_tag = if self.ai_restore_enabled { " | AI壓縮修復" } else { "" };
                 if self.target_format.is_dsd() {
+                    let allow_48k = self.output_mode != OutputMode::DlnaRenderer;
+                    let is_48k_dsd = allow_48k
+                        && ((snap.dsd_rate > 0 && snap.dsd_rate % 48_000 == 0)
+                            || (self.dsd_48k && snap.input_rate > 0 && snap.input_rate % 48_000 == 0));
+                    let dsd_label = if is_48k_dsd {
+                        format!("{}×48", self.target_format.label())
+                    } else {
+                        self.target_format.label().to_string()
+                    };
                     format!(
                         "{} | {} ({}) | {:.1} dB{}",
-                        self.target_format.label(),
+                        dsd_label,
                         self.selected_filter_id,
                         Self::dsd_modulator_label(self.dsd_order),
                         self.headroom_db,
@@ -1413,7 +1426,28 @@ impl Render for RooUpscalerApp {
                                                     this.dsp_enabled = !this.dsp_enabled;
                                                     this.restart_if_active(cx);
                                                 })),
-                                            ),
+                                            )
+                                            .child({
+                                                let dsd_48k_allowed = self.dsp_enabled
+                                                    && self.target_format.is_dsd()
+                                                    && self.output_mode != OutputMode::DlnaRenderer;
+                                                Self::render_pill_button(
+                                                    "btn-dsd-48k-toggle",
+                                                    "48K DSD",
+                                                    self.dsd_48k && dsd_48k_allowed,
+                                                    !dsd_48k_allowed,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if !this.dsp_enabled
+                                                        || !this.target_format.is_dsd()
+                                                        || this.output_mode == OutputMode::DlnaRenderer
+                                                    {
+                                                        return;
+                                                    }
+                                                    this.dsd_48k = !this.dsd_48k;
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            }),
                                     ),
                             )
                             .child(

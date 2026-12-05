@@ -14,7 +14,8 @@ const FLASHSR_ONNX_BYTES: &[u8] = include_bytes!("../assets/flashsr.onnx");
 /// 2048 @ 16 kHz = 128 ms window; with 25% overlap (512) and 75% advance (1536), each hop is 96 ms.
 const CHUNK_16K: usize = 2048;
 const OUT_48K: usize = 6144;
-const DS_HALF_TAPS: usize = 8;
+const SINC_HALF_TAPS: usize = 16;
+const KAISER_BETA: f64 = 10.0;
 
 static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 
@@ -83,84 +84,104 @@ fn create_flashsr_session() -> Result<(Session, &'static str), String> {
     Ok((sess, "CPU"))
 }
 
-/// Precomputed sparse anti-aliased windowed-sinc tap row for downsampling `n_in` -> `CHUNK_16K`.
-struct DownsampleTapRow {
+/// Precomputed sparse anti-aliased Kaiser-windowed sinc tap row.
+struct ResampleTapRow {
     start_idx: usize,
     weights: Vec<f64>,
 }
 
-fn build_downsample_table(n_in: usize, input_rate: u32) -> Vec<DownsampleTapRow> {
+fn build_kaiser_sinc_row(
+    center: f64,
+    src_len: usize,
+    half: isize,
+    fc: f64,
+    inv_i0: f64,
+) -> ResampleTapRow {
+    let half_f = half as f64 + 0.5;
+    let ic = center.floor() as isize;
+    let i0 = (ic - half).max(0);
+    let i1 = (ic + half).min(src_len as isize - 1);
+    let two_fc = 2.0 * fc;
+
+    let mut weights = Vec::with_capacity((i1 - i0 + 1) as usize);
+    let mut sum = 0.0;
+    for idx in i0..=i1 {
+        let dx = idx as f64 - center;
+        let x = (dx / half_f).clamp(-1.0, 1.0);
+        let sinc = if dx.abs() < 1e-12 {
+            two_fc
+        } else {
+            (PI * two_fc * dx).sin() / (PI * dx)
+        };
+        let win = crate::fir::bessel_i0(KAISER_BETA * (1.0 - x * x).max(0.0).sqrt()) * inv_i0;
+        let w = sinc * win;
+        weights.push(w);
+        sum += w;
+    }
+    if sum.abs() > 1e-12 {
+        let inv = 1.0 / sum;
+        for w in &mut weights {
+            *w *= inv;
+        }
+    }
+    ResampleTapRow {
+        start_idx: i0 as usize,
+        weights,
+    }
+}
+
+fn build_downsample_table(n_in: usize, input_rate: u32) -> Vec<ResampleTapRow> {
     let fs = input_rate as f64;
     let cutoff = 7_400.0_f64.min(fs * 0.45);
     let fc = cutoff / fs;
     let ratio = n_in as f64 / CHUNK_16K as f64;
-    let half = ((DS_HALF_TAPS as f64) * (ratio / 3.0).max(1.0)).ceil() as isize;
-    let half_f = half as f64 + 0.5;
+    let half = ((SINC_HALF_TAPS as f64) * (ratio / 3.0).max(1.0)).ceil() as isize;
+    let inv_i0 = 1.0 / crate::fir::bessel_i0(KAISER_BETA);
 
     let mut table = Vec::with_capacity(CHUNK_16K);
     for j in 0..CHUNK_16K {
         let center = (j as f64 + 0.5) * ratio - 0.5;
-        let ic = center.floor() as isize;
-        let i0 = (ic - half).max(0);
-        let i1 = (ic + half).min(n_in as isize - 1);
-
-        let mut weights = Vec::with_capacity((i1 - i0 + 1) as usize);
-        let mut sum = 0.0;
-        for idx in i0..=i1 {
-            let dx = idx as f64 - center;
-            let sinc = if dx.abs() < 1e-9 {
-                2.0 * fc
-            } else {
-                (2.0 * PI * fc * dx).sin() / (PI * dx)
-            };
-            let u = (dx / half_f).clamp(-1.0, 1.0);
-            let win = 0.5 * (1.0 + (PI * u).cos());
-            let w = sinc * win;
-            weights.push(w);
-            sum += w;
-        }
-        if sum.abs() > 1e-12 {
-            let inv = 1.0 / sum;
-            for w in &mut weights {
-                *w *= inv;
-            }
-        }
-        table.push(DownsampleTapRow {
-            start_idx: i0 as usize,
-            weights,
-        });
+        table.push(build_kaiser_sinc_row(center, n_in, half, fc, inv_i0));
     }
     table
 }
 
-#[inline]
-fn catmull_rom(y0: f64, y1: f64, y2: f64, y3: f64, t: f64) -> f64 {
-    let t2 = t * t;
-    let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-    let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-    let a2 = -0.5 * y0 + 0.5 * y2;
-    let a3 = y1;
-    ((a0 * t + a1) * t2) + (a2 * t + a3)
+fn build_upsample_table(n_in: usize) -> Option<Vec<ResampleTapRow>> {
+    if n_in == OUT_48K {
+        return None;
+    }
+    let scale = OUT_48K as f64 / n_in as f64;
+    let fc = (0.48 * (n_in as f64 / OUT_48K as f64)).min(0.48);
+    let half = SINC_HALF_TAPS as isize;
+    let inv_i0 = 1.0 / crate::fir::bessel_i0(KAISER_BETA);
+
+    let mut table = Vec::with_capacity(n_in);
+    for i in 0..n_in {
+        let center = (i as f64 + 0.5) * scale - 0.5;
+        table.push(build_kaiser_sinc_row(center, OUT_48K, half, fc, inv_i0));
+    }
+    Some(table)
 }
 
-fn resample_48k_to_input_frame(src_48k: &[f32], n_in: usize, dst: &mut [f64]) {
-    if n_in == OUT_48K {
+fn resample_48k_to_input_frame(
+    us_table: Option<&[ResampleTapRow]>,
+    src_48k: &[f32],
+    n_in: usize,
+    dst: &mut [f64],
+) {
+    let Some(table) = us_table else {
         for (d, &s) in dst[..n_in].iter_mut().zip(src_48k[..OUT_48K].iter()) {
             *d = s as f64;
         }
         return;
-    }
-    let scale = (OUT_48K - 1) as f64 / (n_in - 1).max(1) as f64;
-    let max_idx = (OUT_48K - 1) as isize;
-    for (i, d) in dst[..n_in].iter_mut().enumerate() {
-        let pos = i as f64 * scale;
-        let idx = pos.floor() as isize;
-        let mu = pos - idx as f64;
-        let p0 = src_48k[(idx - 1).clamp(0, max_idx) as usize] as f64;
-        let p1 = src_48k[idx.clamp(0, max_idx) as usize] as f64;
-        let p2 = src_48k[(idx + 1).clamp(0, max_idx) as usize] as f64;
-        let p3 = src_48k[(idx + 2).clamp(0, max_idx) as usize] as f64;
-        *d = catmull_rom(p0, p1, p2, p3, mu);
+    };
+    for (row, d) in table.iter().zip(dst[..n_in].iter_mut()) {
+        let slice = &src_48k[row.start_idx..row.start_idx + row.weights.len()];
+        let mut acc = 0.0;
+        for (&s, &w) in slice.iter().zip(row.weights.iter()) {
+            acc += (s as f64) * w;
+        }
+        *d = acc;
     }
 }
 
@@ -199,7 +220,8 @@ pub struct AiAudioRestorer {
     hop_in: usize,
     fft_n: usize,
     win: Vec<f64>,
-    ds_table: Vec<DownsampleTapRow>,
+    ds_table: Vec<ResampleTapRow>,
+    us_table: Option<Vec<ResampleTapRow>>,
     fwd_fft: Arc<dyn Fft<f64>>,
     inv_fft: Arc<dyn Fft<f64>>,
     in_buf_l: Vec<f64>,
@@ -250,6 +272,7 @@ impl AiAudioRestorer {
             .collect();
 
         let ds_table = build_downsample_table(n_in, input_rate);
+        let us_table = build_upsample_table(n_in);
 
         let mut planner = FftPlanner::<f64>::new();
         let fwd_fft = planner.plan_fft_forward(fft_n);
@@ -288,6 +311,7 @@ impl AiAudioRestorer {
             fft_n,
             win,
             ds_table,
+            us_table,
             fwd_fft,
             inv_fft,
             in_buf_l: Vec::with_capacity(n_in * 2),
@@ -328,7 +352,7 @@ impl AiAudioRestorer {
         self.ola_r.fill(0.0);
     }
 
-    fn downsample_frame_to_16k(ds_table: &[DownsampleTapRow], src: &[f64], dst: &mut [f32]) {
+    fn downsample_frame_to_16k(ds_table: &[ResampleTapRow], src: &[f64], dst: &mut [f32]) {
         for (row, out) in ds_table.iter().zip(dst[..CHUNK_16K].iter_mut()) {
             let slice = &src[row.start_idx..row.start_idx + row.weights.len()];
             let mut acc = 0.0;
@@ -457,7 +481,12 @@ impl AiAudioRestorer {
             let ok_infer = infer_flashsr_single(&mut self.session, &self.nn_in, &mut self.out_48k);
 
             if ok_infer {
-                resample_48k_to_input_frame(&self.out_48k, self.n_in, &mut self.ai_frame_mid);
+                resample_48k_to_input_frame(
+                    self.us_table.as_deref(),
+                    &self.out_48k,
+                    self.n_in,
+                    &mut self.ai_frame_mid,
+                );
 
                 for i in 0..self.n_in {
                     self.fft_ai[i] = Complex::new(self.ai_frame_mid[i] * self.win[i], 0.0);

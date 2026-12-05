@@ -224,18 +224,21 @@ pub struct RoutingConfig {
     pub filter_id: String,
     pub headroom_db: f64,
     pub dsd_order: u8,
+    pub dsd_48k: bool,
     pub dither_type: DitherType,
     pub output_target: OutputTarget,
 }
 
 impl RoutingConfig {
     pub fn dsp_config(&self) -> RealtimeDspConfig {
+        let effective_dsd_48k = self.dsd_48k && !matches!(self.output_target, OutputTarget::Dlna(_));
         self.target_format.to_dsp_config(
             self.dsp_enabled,
             self.ai_restore_enabled,
             &self.filter_id,
             self.headroom_db,
             self.dsd_order,
+            effective_dsd_48k,
             self.dither_type,
         )
     }
@@ -307,6 +310,7 @@ impl TargetFormat {
         filter_id: &str,
         headroom_db: f64,
         dsd_order: u8,
+        dsd_48k: bool,
         dither_type: DitherType,
     ) -> RealtimeDspConfig {
         let (enabled, target_rate, dsd_mode) = if !dsp_enabled || *self == Self::Native {
@@ -330,6 +334,7 @@ impl TargetFormat {
             headroom_db,
             dsd_mode,
             dsd_order,
+            dsd_48k,
             dither_type,
             ai_restore_enabled: dsp_enabled && ai_restore_enabled,
         }
@@ -470,6 +475,7 @@ impl AudioEngine {
             filter_id: "precise-linear".to_string(),
             headroom_db: -3.0,
             dsd_order: 5,
+            dsd_48k: false,
             dither_type: DitherType::Gauss,
             output_target: OutputTarget::WasapiExclusive {
                 device_id: String::new(),
@@ -2347,16 +2353,16 @@ mod tests {
 
     #[test]
     fn test_target_format_to_dsp_config() {
-        let cfg_native = TargetFormat::Native.to_dsp_config(true, false, "precise-linear", -3.0, 5, DitherType::Gauss);
+        let cfg_native = TargetFormat::Native.to_dsp_config(true, false, "precise-linear", -3.0, 5, false, DitherType::Gauss);
         assert!(!cfg_native.enabled);
         assert!(!cfg_native.ai_restore_enabled);
 
-        let cfg_native_ai = TargetFormat::Native.to_dsp_config(true, true, "precise-linear", -3.0, 5, DitherType::Tpdf);
+        let cfg_native_ai = TargetFormat::Native.to_dsp_config(true, true, "precise-linear", -3.0, 5, false, DitherType::Tpdf);
         assert!(!cfg_native_ai.enabled);
         assert!(cfg_native_ai.ai_restore_enabled);
         assert_eq!(cfg_native_ai.dither_type, DitherType::Tpdf);
 
-        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, true, "gauss-long", -1.5, 5, DitherType::NoiseShaped);
+        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, true, "gauss-long", -1.5, 5, false, DitherType::NoiseShaped);
         assert!(cfg_pcm.enabled);
         assert!(cfg_pcm.ai_restore_enabled);
         assert_eq!(cfg_pcm.target_rate, 192_000);
@@ -2364,32 +2370,71 @@ mod tests {
         assert_eq!(cfg_pcm.filter_name, "gauss-long");
         assert_eq!(cfg_pcm.dither_type, DitherType::NoiseShaped);
 
-        let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, false, "poly-ext2", -3.0, 5, DitherType::Gauss);
+        let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, false, "poly-ext2", -3.0, 5, false, DitherType::Gauss);
         assert!(cfg_dsd_dop.enabled);
         assert_eq!(cfg_dsd_dop.dsd_mode, "dsd64");
+        assert!(!cfg_dsd_dop.dsd_48k);
         assert!(TargetFormat::Dsd64Dop.is_dop());
         assert!(!TargetFormat::Dsd64Dop.is_native_dsd());
 
-        let cfg_dsd64_native = TargetFormat::Dsd64Native.to_dsp_config(true, false, "poly-ext2", -3.0, 5, DitherType::Gauss);
+        let cfg_dsd64_native = TargetFormat::Dsd64Native.to_dsp_config(true, false, "poly-ext2", -3.0, 5, true, DitherType::Gauss);
         assert_eq!(cfg_dsd64_native.dsd_mode, "dsd64");
+        assert!(cfg_dsd64_native.dsd_48k);
         assert!(TargetFormat::Dsd64Native.is_native_dsd());
 
-        let cfg_dsd128 = TargetFormat::Dsd128Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7, DitherType::Gauss);
+        let cfg_dsd128 = TargetFormat::Dsd128Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7, false, DitherType::Gauss);
         assert_eq!(cfg_dsd128.dsd_mode, "dsd128");
         assert_eq!(cfg_dsd128.dsd_order, 7);
         assert!(TargetFormat::Dsd128Native.is_native_dsd());
 
-        let cfg_dsd256 = TargetFormat::Dsd256Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7, DitherType::Gauss);
+        let cfg_dsd256 = TargetFormat::Dsd256Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7, false, DitherType::Gauss);
         assert_eq!(cfg_dsd256.dsd_mode, "dsd256");
         assert!(TargetFormat::Dsd256Native.is_native_dsd());
         assert_eq!(TargetFormat::Dsd256Native.label(), "DSD256");
 
-        let cfg_dsd512 = TargetFormat::Dsd512Native.to_dsp_config(true, false, "poly-ext2", -3.0, 75, DitherType::None);
+        let cfg_dsd512 = TargetFormat::Dsd512Native.to_dsp_config(true, false, "poly-ext2", -3.0, 75, true, DitherType::None);
         assert_eq!(cfg_dsd512.dsd_mode, "dsd512");
         assert_eq!(cfg_dsd512.dsd_order, 75);
+        assert!(cfg_dsd512.dsd_48k);
         assert_eq!(cfg_dsd512.dither_type, DitherType::None);
         assert!(TargetFormat::Dsd512Native.is_native_dsd());
         assert_eq!(TargetFormat::Dsd512Native.label(), "DSD512");
+
+        let dlna_dev = DlnaDevice {
+            udn: "uuid:test-t8".to_string(),
+            name: "T8".to_string(),
+            model: "T8".to_string(),
+            manufacturer: "Eversolo".to_string(),
+            ip: "192.168.1.10".to_string(),
+            location: "http://192.168.1.10/desc.xml".to_string(),
+            av_transport_url: "http://192.168.1.10/avt".to_string(),
+            av_transport_service_type: "urn:schemas-upnp-org:service:AVTransport:1".to_string(),
+            rendering_control_url: None,
+            rendering_control_service_type: String::new(),
+            connection_manager_url: None,
+            connection_manager_service_type: String::new(),
+            supports_dsd: true,
+        };
+        let routing_dlna = RoutingConfig {
+            target_format: TargetFormat::Dsd512Native,
+            dsp_enabled: true,
+            ai_restore_enabled: false,
+            filter_id: "poly-ext2".to_string(),
+            headroom_db: -3.0,
+            dsd_order: 75,
+            dsd_48k: true,
+            dither_type: DitherType::None,
+            output_target: OutputTarget::Dlna(dlna_dev),
+        };
+        assert!(!routing_dlna.dsp_config().dsd_48k);
+
+        let routing_wasapi = RoutingConfig {
+            output_target: OutputTarget::WasapiExclusive {
+                device_id: String::new(),
+            },
+            ..routing_dlna
+        };
+        assert!(routing_wasapi.dsp_config().dsd_48k);
     }
 
     #[test]

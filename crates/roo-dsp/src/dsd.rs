@@ -39,13 +39,21 @@ impl DsdMode {
     }
 }
 
-pub fn get_dsd_rate(mode: &str) -> u32 {
-    match mode.to_lowercase().as_str() {
-        "dsd128" => 5644800,
-        "dsd256" => 11289600,
-        "dsd512" => 22579200,
-        _ => 2822400,
+pub fn get_dsd_rate_for_family(mode: &str, use_48k_family: bool) -> u32 {
+    match (mode.to_lowercase().as_str(), use_48k_family) {
+        ("dsd128", true) => 6_144_000,
+        ("dsd256", true) => 12_288_000,
+        ("dsd512", true) => 24_576_000,
+        (_, true) => 3_072_000,
+        ("dsd128", false) => 5_644_800,
+        ("dsd256", false) => 11_289_600,
+        ("dsd512", false) => 22_579_200,
+        (_, false) => 2_822_400,
     }
+}
+
+pub fn get_dsd_rate(mode: &str) -> u32 {
+    get_dsd_rate_for_family(mode, false)
 }
 
 pub const CIFFR_5_C: [f64; 5] = [0.5, 0.5, 0.4, 0.3, 0.15];

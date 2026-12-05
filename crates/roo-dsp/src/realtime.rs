@@ -1,4 +1,6 @@
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::HashMap;
+use std::f64::consts::PI;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 
 use rustfft::num_complex::Complex;
@@ -6,9 +8,9 @@ use rustfft::{Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
 
 use crate::dither::{DitherType, PcmChannelDither};
-use crate::dsd::{get_dsd_rate, DsdModulator};
+use crate::dsd::{get_dsd_rate_for_family, DsdModulator};
 use crate::fir::{
-    build_fir_phases, build_gauss_filter, polyphase_dot_product, FirFilter, PolyphaseBank,
+    bessel_i0, build_fir_phases, build_gauss_filter, polyphase_dot_product, FirFilter, PolyphaseBank,
 };
 use crate::registry::REGISTRY;
 use crate::sinc_m::{
@@ -36,6 +38,8 @@ pub struct RealtimeDspConfig {
     #[serde(default = "default_dsd_order")]
     pub dsd_order: u8,
     #[serde(default)]
+    pub dsd_48k: bool,
+    #[serde(default)]
     pub dither_type: DitherType,
     #[serde(default)]
     pub ai_restore_enabled: bool,
@@ -50,38 +54,113 @@ impl Default for RealtimeDspConfig {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         }
     }
 }
 
-/// Stateful 4-point Catmull-Rom cubic Hermite resampler for continuous stereo `f64` chunks.
-pub struct StreamingHermiteResampler {
+const SINC_HALF: usize = 64;
+const SINC_TAPS: usize = SINC_HALF * 2;
+const SINC_PHASES: usize = 2048;
+const SINC_BETA: f64 = 13.0;
+
+static SINC_RESAMPLER_CACHE: LazyLock<RwLock<HashMap<u32, Arc<Vec<f64>>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn get_or_build_sinc_table(fc: f64) -> Arc<Vec<f64>> {
+    let key = (fc * 1_000_000.0).round() as u32;
+    if let Some(cached) = SINC_RESAMPLER_CACHE
+        .read()
+        .ok()
+        .and_then(|r| r.get(&key).cloned())
+    {
+        return cached;
+    }
+
+    let inv_i0 = 1.0 / bessel_i0(SINC_BETA);
+    let half_f = SINC_HALF as f64;
+    let center_base = (SINC_HALF - 1) as f64;
+    let two_fc = 2.0 * fc;
+    let mut table = Vec::with_capacity((SINC_PHASES + 1) * SINC_TAPS);
+
+    for p in 0..=SINC_PHASES {
+        let mu = p as f64 / SINC_PHASES as f64;
+        let row_start = table.len();
+        let mut sum = 0.0;
+        for k in 0..SINC_TAPS {
+            let dx = (k as f64 - center_base) - mu;
+            let x = dx / half_f;
+            let w = if x.abs() >= 1.0 {
+                0.0
+            } else {
+                let sinc = if dx.abs() < 1e-12 {
+                    two_fc
+                } else {
+                    (PI * two_fc * dx).sin() / (PI * dx)
+                };
+                let win = bessel_i0(SINC_BETA * (1.0 - x * x).max(0.0).sqrt()) * inv_i0;
+                sinc * win
+            };
+            table.push(w);
+            sum += w;
+        }
+        if sum.abs() > 1e-12 {
+            let inv_sum = 1.0 / sum;
+            for w in &mut table[row_start..row_start + SINC_TAPS] {
+                *w *= inv_sum;
+            }
+        }
+    }
+
+    let arc = Arc::new(table);
+    if let Ok(mut w) = SINC_RESAMPLER_CACHE.write() {
+        if w.len() >= 32 {
+            w.clear();
+        }
+        w.insert(key, Arc::clone(&arc));
+    }
+    arc
+}
+
+/// Stateful 128-tap × 2048-phase Kaiser-windowed Sinc resampler (β = 13.0, >120 dB alias rejection)
+/// for continuous stereo `f64` chunks and adaptive ASRC clock-drift compensation.
+pub struct StreamingSincResampler {
     in_rate: u32,
     out_rate: u32,
     base_step: f64,
     step: f64,
     pos: f64,
     allow_fractional_at_unity: bool,
+    table: Arc<Vec<f64>>,
     hist_l: Vec<f64>,
     hist_r: Vec<f64>,
 }
 
-impl StreamingHermiteResampler {
+pub type StreamingHermiteResampler = StreamingSincResampler;
+
+impl StreamingSincResampler {
     pub fn new(in_rate: u32, out_rate: u32) -> Self {
         let ir = in_rate.max(8000);
         let or = out_rate.max(8000);
         let base_step = ir as f64 / or as f64;
+        let nyq_limit = 0.5_f64.min(0.5 / base_step);
+        let fc = if base_step <= 1.005 {
+            0.485_f64.min(nyq_limit * 0.97)
+        } else {
+            (nyq_limit - 0.033).max(nyq_limit * 0.85)
+        };
         Self {
             in_rate: ir,
             out_rate: or,
             base_step,
             step: base_step,
-            pos: 1.0,
+            pos: (SINC_HALF - 1) as f64,
             allow_fractional_at_unity: false,
-            hist_l: vec![0.0, 0.0, 0.0],
-            hist_r: vec![0.0, 0.0, 0.0],
+            table: get_or_build_sinc_table(fc),
+            hist_l: vec![0.0; SINC_TAPS - 1],
+            hist_r: vec![0.0; SINC_TAPS - 1],
         }
     }
 
@@ -113,22 +192,12 @@ impl StreamingHermiteResampler {
     }
 
     pub fn reset(&mut self) {
-        self.pos = 1.0;
+        self.pos = (SINC_HALF - 1) as f64;
         self.step = self.base_step;
-        self.hist_l.resize(3, 0.0);
+        self.hist_l.resize(SINC_TAPS - 1, 0.0);
         self.hist_l.fill(0.0);
-        self.hist_r.resize(3, 0.0);
+        self.hist_r.resize(SINC_TAPS - 1, 0.0);
         self.hist_r.fill(0.0);
-    }
-
-    #[inline(always)]
-    fn hermite4(y0: f64, y1: f64, y2: f64, y3: f64, mu: f64) -> f64 {
-        let mu2 = mu * mu;
-        let a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-        let a1 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-        let a2 = -0.5 * y0 + 0.5 * y2;
-        let a3 = y1;
-        ((a0 * mu + a1) * mu2) + (a2 * mu + a3)
     }
 
     pub fn process(&mut self, in_l: &[f64], in_r: &[f64], out_l: &mut Vec<f64>, out_r: &mut Vec<f64>) {
@@ -145,30 +214,42 @@ impl StreamingHermiteResampler {
         self.hist_l.extend_from_slice(&in_l[..n]);
         self.hist_r.extend_from_slice(&in_r[..n]);
 
+        let est_out = ((n as f64) / self.step).ceil() as usize + 4;
+        out_l.reserve(est_out);
+        out_r.reserve(est_out);
+
         let len = self.hist_l.len();
-        while self.pos + 2.0 < len as f64 {
+        let table = &*self.table;
+        let phases_f = SINC_PHASES as f64;
+        while (self.pos.floor() as usize) + 1 + SINC_HALF <= len {
             let idx = self.pos.floor() as usize;
             let mu = self.pos - idx as f64;
-            let sl = Self::hermite4(
-                self.hist_l[idx - 1],
-                self.hist_l[idx],
-                self.hist_l[idx + 1],
-                self.hist_l[idx + 2],
-                mu,
-            );
-            let sr = Self::hermite4(
-                self.hist_r[idx - 1],
-                self.hist_r[idx],
-                self.hist_r[idx + 1],
-                self.hist_r[idx + 2],
-                mu,
-            );
-            out_l.push(sl);
-            out_r.push(sr);
+            let start = idx + 1 - SINC_HALF;
+            let end = start + SINC_TAPS;
+
+            let p_f = mu * phases_f;
+            let p0 = (p_f.floor() as usize).min(SINC_PHASES - 1);
+            let frac = p_f - p0 as f64;
+
+            let off0 = p0 * SINC_TAPS;
+            let off1 = off0 + SINC_TAPS;
+            let row0 = &table[off0..off0 + SINC_TAPS];
+            let row1 = &table[off1..off1 + SINC_TAPS];
+
+            let win_l = &self.hist_l[start..end];
+            let sl0 = polyphase_dot_product(win_l, row0);
+            let sl1 = polyphase_dot_product(win_l, row1);
+            out_l.push(sl0 + frac * (sl1 - sl0));
+
+            let win_r = &self.hist_r[start..end];
+            let sr0 = polyphase_dot_product(win_r, row0);
+            let sr1 = polyphase_dot_product(win_r, row1);
+            out_r.push(sr0 + frac * (sr1 - sr0));
+
             self.pos += self.step;
         }
 
-        let consumed = (self.pos.floor() as usize).saturating_sub(1);
+        let consumed = (self.pos.floor() as usize).saturating_sub(SINC_HALF - 1);
         if consumed > 0 && consumed < len {
             self.hist_l.drain(..consumed);
             self.hist_r.drain(..consumed);
@@ -696,8 +777,9 @@ pub struct RealtimeDspPipeline {
     dither_type: DitherType,
     pcm_dither_l: PcmChannelDither,
     pcm_dither_r: PcmChannelDither,
-    pre_resampler: Option<StreamingHermiteResampler>,
-    drift_resampler: Option<StreamingHermiteResampler>,
+    pre_resampler: Option<StreamingSincResampler>,
+    post_resampler: Option<StreamingSincResampler>,
+    drift_resampler: Option<StreamingSincResampler>,
     drift_ppm: f64,
     ai_restorer: Option<crate::ai_restore::AiAudioRestorer>,
     scratch_ai_l: Vec<f64>,
@@ -723,24 +805,46 @@ pub struct RealtimeDspPipeline {
 }
 
 impl RealtimeDspPipeline {
-    /// Compute `(output_rate, dsd_rate, stage1_factor, need_pre_resample)` for a given input rate.
-    pub fn compute_rates(input_rate: u32, cfg: &RealtimeDspConfig) -> (u32, u32, usize, bool) {
-        let base_in = input_rate.max(8000);
-        let dsd_rate = if cfg.enabled && !cfg.dsd_mode.trim().is_empty() {
-            get_dsd_rate(cfg.dsd_mode.trim())
+    /// Compute Stage-1 DSD upsample plan:
+    /// `(stage1_out_rate, factor, need_pre_resample, need_post_resample, is_48k_dsd)`.
+    ///
+    /// - 44.1k family -> direct integer upsample to 352.8 kHz (standard 44.1k DSD).
+    /// - 48k family (48k/96k/192k/384k) with `dsd_48k = true` -> pure integer upsample to 384 kHz
+    ///   and native 48k-family DSD (`3.072 / 6.144 / 12.288 / 24.576 MHz`), zero fractional resampling.
+    /// - 48k family with `dsd_48k = false` -> pure integer main-filter upsample to 384 kHz,
+    ///   followed by 128-tap Kaiser-Sinc conversion 384 kHz -> 352.8 kHz for standard 44.1k DSD DACs.
+    fn compute_dsd_stage1_plan(base_in: u32, dsd_48k: bool) -> (u32, usize, bool, bool, bool) {
+        let direct_factor = if 352_800 % base_in == 0 {
+            352_800 / base_in
         } else {
             0
         };
-        if dsd_rate > 0 {
-            let direct_factor = if 352_800 % base_in == 0 {
-                352_800 / base_in
-            } else {
-                0
-            };
-            if matches!(direct_factor, 1 | 2 | 4 | 8) {
-                return (352_800, dsd_rate, direct_factor as usize, false);
+        if matches!(direct_factor, 1 | 2 | 4 | 8) {
+            return (352_800, direct_factor as usize, false, false, false);
+        }
+        let factor_384 = if 384_000 % base_in == 0 {
+            384_000 / base_in
+        } else {
+            0
+        };
+        if matches!(factor_384, 1 | 2 | 4 | 8) {
+            if dsd_48k {
+                return (384_000, factor_384 as usize, false, false, true);
             }
-            return (352_800, dsd_rate, 8, true);
+            return (384_000, factor_384 as usize, false, true, false);
+        }
+        (352_800, 8, true, false, false)
+    }
+
+    /// Compute `(output_rate, dsd_rate, stage1_factor, need_pre_resample)` for a given input rate.
+    pub fn compute_rates(input_rate: u32, cfg: &RealtimeDspConfig) -> (u32, u32, usize, bool) {
+        let base_in = input_rate.max(8000);
+        if cfg.enabled && !cfg.dsd_mode.trim().is_empty() {
+            let (_stage1_out, factor, need_pre, need_post, is_48k_dsd) =
+                Self::compute_dsd_stage1_plan(base_in, cfg.dsd_48k);
+            let dsd_rate = get_dsd_rate_for_family(cfg.dsd_mode.trim(), is_48k_dsd);
+            let output_rate = if is_48k_dsd { 384_000 } else { 352_800 };
+            return (output_rate, dsd_rate, factor, need_pre || need_post);
         }
 
         if !cfg.enabled || cfg.target_rate <= base_in {
@@ -762,7 +866,14 @@ impl RealtimeDspPipeline {
 
     pub fn new(input_rate: u32, cfg: &RealtimeDspConfig) -> Self {
         let base_in = input_rate.max(8000);
-        let (output_rate, dsd_rate, factor, need_pre_resample) = Self::compute_rates(base_in, cfg);
+        let (output_rate, dsd_rate, factor, _) = Self::compute_rates(base_in, cfg);
+        let (stage1_out_rate, need_pre_resample, need_post_resample) = if dsd_rate > 0 {
+            let (s1_out, _f, pre, post, _is48k) =
+                Self::compute_dsd_stage1_plan(base_in, cfg.dsd_48k);
+            (s1_out, pre, post)
+        } else {
+            (output_rate, false, false)
+        };
         let headroom_gain = if cfg.enabled {
             10.0f64.powf(cfg.headroom_db.clamp(-12.0, 0.0) / 20.0)
         } else {
@@ -770,7 +881,12 @@ impl RealtimeDspPipeline {
         };
 
         let pre_resampler = if need_pre_resample {
-            Some(StreamingHermiteResampler::new(base_in, 44_100))
+            Some(StreamingSincResampler::new(base_in, 44_100))
+        } else {
+            None
+        };
+        let post_resampler = if need_post_resample {
+            Some(StreamingSincResampler::new(stage1_out_rate, 352_800))
         } else {
             None
         };
@@ -801,6 +917,7 @@ impl RealtimeDspPipeline {
         let pcm_dither_r = PcmChannelDither::with_sample_rate(0x8e24_61ab_903f_47d3, 0xc4b1_0875_29e6_114a, output_rate as f64);
 
         if factor <= 1 {
+            let s1_cap = if dsd_rate == 0 || need_post_resample { 4096 } else { 0 };
             return Self {
                 factor: 1,
                 input_rate: base_in,
@@ -811,6 +928,7 @@ impl RealtimeDspPipeline {
                 pcm_dither_l,
                 pcm_dither_r,
                 pre_resampler,
+                post_resampler,
                 drift_resampler: None,
                 drift_ppm: 0.0,
                 ai_restorer,
@@ -830,14 +948,14 @@ impl RealtimeDspPipeline {
                 scratch_pre_r: Vec::with_capacity(2048),
                 scratch_pad_l: Vec::new(),
                 scratch_pad_r: Vec::new(),
-                scratch_s1_l: Vec::with_capacity(2048),
-                scratch_s1_r: Vec::with_capacity(2048),
+                scratch_s1_l: Vec::with_capacity(s1_cap),
+                scratch_s1_r: Vec::with_capacity(s1_cap),
                 scratch_worker_out_l: Vec::new(),
                 stereo_worker: None,
             };
         }
 
-        let fs_out = output_rate as f64;
+        let fs_out = stage1_out_rate as f64;
         let fs_in = stage1_in_rate as f64;
         let resolved_id = resolve_realtime_filter_id(&cfg.filter_name);
         let (bank, fft_bank, max_taps) = match resolved_id {
@@ -881,6 +999,7 @@ impl RealtimeDspPipeline {
             pcm_dither_l,
             pcm_dither_r,
             pre_resampler,
+            post_resampler,
             drift_resampler: None,
             drift_ppm: 0.0,
             ai_restorer,
@@ -900,8 +1019,8 @@ impl RealtimeDspPipeline {
             scratch_pre_r: Vec::with_capacity(2048),
             scratch_pad_l: Vec::with_capacity(max_taps + 2048),
             scratch_pad_r: Vec::with_capacity(max_taps + 2048),
-            scratch_s1_l: Vec::with_capacity(if dsd_rate == 0 { 4096 } else { 0 }),
-            scratch_s1_r: Vec::with_capacity(if dsd_rate == 0 { 4096 } else { 0 }),
+            scratch_s1_l: Vec::with_capacity(if dsd_rate == 0 || need_post_resample { 4096 } else { 0 }),
+            scratch_s1_r: Vec::with_capacity(if dsd_rate == 0 || need_post_resample { 4096 } else { 0 }),
             scratch_worker_out_l: Vec::with_capacity(if dsd_rate == 0 { 4096 } else { 4096 }),
             stereo_worker: None,
         }
@@ -938,6 +1057,10 @@ impl RealtimeDspPipeline {
         let clamped = ppm.clamp(-1500.0, 1500.0);
         self.drift_ppm = clamped;
         let trim = 1.0 + clamped * 1e-6;
+        if let Some(post) = self.post_resampler.as_mut() {
+            post.set_step_trim(trim);
+            return;
+        }
         if let Some(pre) = self.pre_resampler.as_mut() {
             pre.set_step_trim(trim);
             return;
@@ -945,7 +1068,7 @@ impl RealtimeDspPipeline {
         if let Some(drift) = self.drift_resampler.as_mut() {
             drift.set_step_trim(trim);
         } else if clamped.abs() >= 5.0 {
-            let mut drift = StreamingHermiteResampler::new_drift_compensator(self.input_rate);
+            let mut drift = StreamingSincResampler::new_drift_compensator(self.input_rate);
             drift.set_step_trim(trim);
             self.drift_resampler = Some(drift);
         }
@@ -957,6 +1080,9 @@ impl RealtimeDspPipeline {
         self.drift_ppm = 0.0;
         if let Some(pre) = self.pre_resampler.as_mut() {
             pre.reset();
+        }
+        if let Some(post) = self.post_resampler.as_mut() {
+            post.reset();
         }
         if let Some(drift) = self.drift_resampler.as_mut() {
             drift.reset();
@@ -1008,7 +1134,8 @@ impl RealtimeDspPipeline {
             (ai_l, ai_r)
         };
 
-        let (out_l, out_r) = if into_dsd_buf {
+        let use_post_dsd = into_dsd_buf && self.post_resampler.is_some();
+        let (out_l, out_r) = if into_dsd_buf && !use_post_dsd {
             (&mut self.s1_buf_l, &mut self.s1_buf_r)
         } else {
             self.scratch_s1_l.clear();
@@ -1043,6 +1170,18 @@ impl RealtimeDspPipeline {
                 out_l,
                 out_r,
             );
+        }
+        if use_post_dsd {
+            if let Some(post) = self.post_resampler.as_mut() {
+                if !self.scratch_s1_l.is_empty() {
+                    post.process(
+                        &self.scratch_s1_l,
+                        &self.scratch_s1_r,
+                        &mut self.s1_buf_l,
+                        &mut self.s1_buf_r,
+                    );
+                }
+            }
         }
         true
     }
@@ -1269,6 +1408,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         };
@@ -1293,6 +1433,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         };
@@ -1314,6 +1455,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: "dsd64".to_string(),
             dsd_order: 5,
+            dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         };
@@ -1341,6 +1483,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: "dsd256".to_string(),
             dsd_order: 5,
+            dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         };
@@ -1383,6 +1526,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dsd_48k: false,
             dither_type: DitherType::None,
             ai_restore_enabled: false,
         };
@@ -1409,6 +1553,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
         };
@@ -1438,6 +1583,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled:true,
         };
@@ -1465,6 +1611,7 @@ mod tests {
             headroom_db: -3.0,
             dsd_mode: String::new(),
             dsd_order: 5,
+            dsd_48k: false,
             dither_type: DitherType::None,
             ai_restore_enabled: false,
         };
@@ -1586,6 +1733,7 @@ mod tests {
                 headroom_db: -3.0,
                 dsd_mode: String::new(),
                 dsd_order: 5,
+            dsd_48k: false,
                 dither_type: dt,
                 ai_restore_enabled: false,
             };
@@ -1594,5 +1742,351 @@ mod tests {
             assert_eq!(out.len(), 44_100 * 4 * 6);
             assert!(out.iter().any(|&b| b != 0));
         }
+    }
+
+    fn measure_tone_snr_and_gain_db(samples: &[f64], fs: f64, tone_hz: f64, expected_amp: f64) -> (f64, f64) {
+        let n = 16_384usize;
+        assert!(samples.len() >= n);
+        let slice = &samples[samples.len() - n..];
+
+        let half = n / 2;
+        let mut planner = FftPlanner::<f64>::new();
+        let fft = planner.plan_fft_forward(n);
+        let mut buf: Vec<Complex<f64>> = Vec::with_capacity(n);
+        let mut ref_buf: Vec<Complex<f64>> = Vec::with_capacity(n);
+        let beta = 18.0;
+        let inv_i0 = 1.0 / bessel_i0(beta);
+        let half_f = (n - 1) as f64 * 0.5;
+        for i in 0..n {
+            let x = (i as f64 - half_f) / half_f;
+            let w = bessel_i0(beta * (1.0 - x * x).max(0.0).sqrt()) * inv_i0;
+            buf.push(Complex::new(slice[i] * w, 0.0));
+            let ref_s = expected_amp * (2.0 * PI * tone_hz * i as f64 / fs).sin();
+            ref_buf.push(Complex::new(ref_s * w, 0.0));
+        }
+        fft.process(&mut buf);
+        fft.process(&mut ref_buf);
+
+        let expected_bin = ((tone_hz / fs) * n as f64).round() as usize;
+        let search_lo = expected_bin.saturating_sub(12).max(12);
+        let search_hi = (expected_bin + 12).min(half - 12);
+        let mut k_peak = search_lo;
+        let mut best_p = -1.0;
+        for k in search_lo..=search_hi {
+            let p = buf[k].norm_sqr();
+            if p > best_p {
+                best_p = p;
+                k_peak = k;
+            }
+        }
+
+        let mut sig_p = 0.0;
+        let mut ref_p = 0.0;
+        for k in (k_peak.saturating_sub(9))..=(k_peak + 9).min(half - 1) {
+            sig_p += buf[k].norm_sqr();
+            ref_p += ref_buf[k].norm_sqr();
+        }
+        let mut noise_p = 0.0;
+        for k in 12..half {
+            if k.abs_diff(k_peak) > 10 {
+                noise_p += buf[k].norm_sqr();
+            }
+        }
+
+        let snr_db = 10.0 * (sig_p / noise_p.max(1e-30)).log10();
+        let gain_db = 10.0 * (sig_p / ref_p.max(1e-30)).log10();
+        (snr_db, gain_db)
+    }
+
+    #[test]
+    fn test_kaiser_sinc_asrc_100ppm_snr_and_flatness() {
+        let fs = 44_100.0;
+        let tone_hz = 19_000.0;
+        let amp = 0.5;
+        let total_in = 32_768usize;
+        let in_sig: Vec<f64> = (0..total_in)
+            .map(|i| amp * (2.0 * PI * tone_hz * i as f64 / fs).sin())
+            .collect();
+
+        let mut resampler = StreamingSincResampler::new_drift_compensator(44_100);
+        resampler.set_step_trim(1.0 + 100.0 * 1e-6);
+        let mut out_l = Vec::new();
+        let mut out_r = Vec::new();
+        for chunk in in_sig.chunks(512) {
+            resampler.process(chunk, chunk, &mut out_l, &mut out_r);
+        }
+
+        let effective_fs = fs / resampler.step();
+        let (snr_db, gain_db) = measure_tone_snr_and_gain_db(&out_l, effective_fs, tone_hz, amp);
+        println!(
+            "ASRC +100ppm @ 19kHz/44.1k: SNR={:.2} dB, passband_gain={:+.4} dB",
+            snr_db, gain_db
+        );
+        assert!(snr_db > 115.0, "ASRC SNR too low: {:.2} dB", snr_db);
+        assert!(gain_db.abs() < 0.05, "ASRC passband droop too high: {:.4} dB", gain_db);
+    }
+
+    #[test]
+    fn test_kaiser_sinc_384k_to_352k8_hires_snr_and_flatness() {
+        let total_in = 32_768usize;
+        for (tone_hz, label) in [(20_000.0, "20kHz"), (40_000.0, "40kHz Hi-Res")] {
+            let amp = 0.5;
+            let in_sig: Vec<f64> = (0..total_in)
+                .map(|i| amp * (2.0 * PI * tone_hz * i as f64 / 384_000.0).sin())
+                .collect();
+
+            let mut resampler = StreamingSincResampler::new(384_000, 352_800);
+            let mut out_l = Vec::new();
+            let mut out_r = Vec::new();
+            for chunk in in_sig.chunks(2048) {
+                resampler.process(chunk, chunk, &mut out_l, &mut out_r);
+            }
+
+            let (snr_db, gain_db) = measure_tone_snr_and_gain_db(&out_l, 352_800.0, tone_hz, amp);
+            println!(
+                "Kaiser-Sinc 384k->352.8k @ {}: SNR={:.2} dB, passband_gain={:+.4} dB",
+                label, snr_db, gain_db
+            );
+            assert!(snr_db > 120.0, "384k->352.8k {} SNR too low: {:.2} dB", label, snr_db);
+            assert!(
+                gain_db.abs() < 0.01,
+                "384k->352.8k {} passband gain error too high: {:.4} dB",
+                label,
+                gain_db
+            );
+        }
+    }
+
+    #[test]
+    fn test_48k_and_96k_integer_384k_to_dsd64_poly_ext2() {
+        for (in_rate, tone_hz) in [(48_000u32, 20_000.0), (96_000u32, 35_000.0)] {
+            let cfg = RealtimeDspConfig {
+                enabled: true,
+                target_rate: 352_800,
+                filter_name: "poly-ext2".to_string(),
+                headroom_db: -3.0,
+                dsd_mode: "dsd64".to_string(),
+                dsd_order: 5,
+            dsd_48k: false,
+                dither_type: DitherType::Gauss,
+                ai_restore_enabled: false,
+            };
+            let (out_rate, dsd_rate, factor, need_resamp) =
+                RealtimeDspPipeline::compute_rates(in_rate, &cfg);
+            assert_eq!(out_rate, 352_800);
+            assert_eq!(dsd_rate, 2_822_400);
+            assert_eq!(factor, (384_000 / in_rate) as usize);
+            assert!(need_resamp);
+
+            let mut dsp = RealtimeDspPipeline::new(in_rate, &cfg);
+            assert!(dsp.post_resampler.is_some());
+            assert!(dsp.pre_resampler.is_none());
+
+            let total_samples = in_rate as usize / 2; // 0.5s
+            let in_sig: Vec<f64> = (0..total_samples)
+                .map(|i| 0.35 * (2.0 * PI * tone_hz * i as f64 / in_rate as f64).sin())
+                .collect();
+
+            let t0 = std::time::Instant::now();
+            let mut dsd_bytes = Vec::new();
+            for chunk in in_sig.chunks(2048) {
+                let out = dsp.process_to_output(chunk, chunk, 1.0);
+                assert_eq!(out.len() % 8192, 0);
+                dsd_bytes.extend_from_slice(&out);
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{}Hz ({}Hz tone) -> 384k (poly-ext2 {}x) -> 352.8k -> DSD64: {} bytes in {:.2} ms (0.5s stereo)",
+                in_rate,
+                tone_hz,
+                factor,
+                dsd_bytes.len(),
+                elapsed_ms
+            );
+            assert!(dsd_bytes.len() >= 40 * 8192);
+
+            // Decode LSB-first DSD bytes on Left channel (4096 bytes/block interleaved L/R) and verify tone peak
+            let mut bit_pcm = Vec::new();
+            for block in dsd_bytes.chunks_exact(8192) {
+                for &b in &block[..4096] {
+                    for bit in 0..8 {
+                        bit_pcm.push(if ((b >> bit) & 1) != 0 { 1.0 } else { -1.0 });
+                    }
+                }
+            }
+            let n_fft = 262_144usize;
+            assert!(bit_pcm.len() >= n_fft);
+            let slice = &bit_pcm[bit_pcm.len() - n_fft..];
+            let mut planner = FftPlanner::<f64>::new();
+            let fft = planner.plan_fft_forward(n_fft);
+            let mut buf: Vec<Complex<f64>> = slice
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| {
+                    let w = 0.5 * (1.0 - (2.0 * PI * i as f64 / n_fft as f64).cos());
+                    Complex::new(s * w, 0.0)
+                })
+                .collect();
+            fft.process(&mut buf);
+            let bin_tone = ((tone_hz / 2_822_400.0) * n_fft as f64).round() as usize;
+            let tone_p = (bin_tone - 4..=bin_tone + 4)
+                .map(|k| buf[k].norm_sqr())
+                .fold(0.0f64, f64::max);
+            let mut noise_sum = 0.0;
+            let mut noise_cnt = 0usize;
+            let passband_end = ((40_000.0 / 2_822_400.0) * n_fft as f64).round() as usize;
+            for k in 10..passband_end {
+                if k.abs_diff(bin_tone) > 8 {
+                    noise_sum += buf[k].norm_sqr();
+                    noise_cnt += 1;
+                }
+            }
+            let avg_bin_noise = (noise_sum / noise_cnt.max(1) as f64).max(1e-30);
+            let tone_above_floor_db = 10.0 * (tone_p / avg_bin_noise).log10();
+            println!(
+                "  DSD64 decoded {}Hz tone above noise floor: {:.2} dB",
+                tone_hz, tone_above_floor_db
+            );
+            assert!(
+                tone_above_floor_db > 65.0,
+                "Expected strong {}Hz tone in DSD64 stream, got {:.2} dB",
+                tone_hz,
+                tone_above_floor_db
+            );
+        }
+    }
+
+    #[test]
+    fn test_48k_native_dsd_rates_and_pure_integer_sinc_m() {
+        for (mode, exp_dsd_rate) in [
+            ("dsd64", 3_072_000u32),
+            ("dsd128", 6_144_000u32),
+            ("dsd256", 12_288_000u32),
+            ("dsd512", 24_576_000u32),
+        ] {
+            for (in_rate, exp_factor) in [(48_000u32, 8usize), (96_000, 4), (192_000, 2)] {
+                let cfg = RealtimeDspConfig {
+                    enabled: true,
+                    target_rate: 384_000,
+                    filter_name: "sinc-m".to_string(),
+                    headroom_db: -3.0,
+                    dsd_mode: mode.to_string(),
+                    dsd_order: 5,
+                    dsd_48k: true,
+                    dither_type: DitherType::Gauss,
+                    ai_restore_enabled: false,
+                };
+                let (out_rate, dsd_rate, factor, need_resamp) =
+                    RealtimeDspPipeline::compute_rates(in_rate, &cfg);
+                assert_eq!(out_rate, 384_000);
+                assert_eq!(dsd_rate, exp_dsd_rate);
+                assert_eq!(factor, exp_factor);
+                assert!(!need_resamp);
+            }
+        }
+
+        // Adaptive family matching: 44.1 kHz input stays pure-integer 44.1k DSD even when dsd_48k=true
+        let cfg_44k = RealtimeDspConfig {
+            enabled: true,
+            target_rate: 352_800,
+            filter_name: "sinc-m".to_string(),
+            headroom_db: -3.0,
+            dsd_mode: "dsd64".to_string(),
+            dsd_order: 5,
+            dsd_48k: true,
+            dither_type: DitherType::Gauss,
+            ai_restore_enabled: false,
+        };
+        let (out_44k, dsd_44k, factor_44k, resamp_44k) =
+            RealtimeDspPipeline::compute_rates(44_100, &cfg_44k);
+        assert_eq!(out_44k, 352_800);
+        assert_eq!(dsd_44k, 2_822_400);
+        assert_eq!(factor_44k, 8);
+        assert!(!resamp_44k);
+
+        // End-to-end 48 kHz (20 kHz tone) -> 384 kHz (sinc-m 8x) -> DSD64x48 (3.072 MHz)
+        let cfg_run = RealtimeDspConfig {
+            enabled: true,
+            target_rate: 384_000,
+            filter_name: "sinc-m".to_string(),
+            headroom_db: -3.0,
+            dsd_mode: "dsd64".to_string(),
+            dsd_order: 5,
+            dsd_48k: true,
+            dither_type: DitherType::Gauss,
+            ai_restore_enabled: false,
+        };
+        let mut dsp = RealtimeDspPipeline::new(48_000, &cfg_run);
+        assert_eq!(dsp.output_rate(), 384_000);
+        assert_eq!(dsp.dsd_rate(), 3_072_000);
+        assert!(dsp.pre_resampler.is_none());
+        assert!(dsp.post_resampler.is_none());
+
+        let total_samples = 48_000usize; // 1.0s @ 48kHz
+        let tone_hz = 20_000.0;
+        let in_sig: Vec<f64> = (0..total_samples)
+            .map(|i| 0.35 * (2.0 * PI * tone_hz * i as f64 / 48_000.0).sin())
+            .collect();
+        let t0 = std::time::Instant::now();
+        let mut dsd_bytes = Vec::new();
+        for chunk in in_sig.chunks(2048) {
+            let out = dsp.process_to_output(chunk, chunk, 1.0);
+            assert_eq!(out.len() % 8192, 0);
+            dsd_bytes.extend_from_slice(&out);
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "Native 48k DSD64x48 (3.072 MHz, sinc-m 8x, 1.0s stereo): {} bytes in {:.2} ms",
+            dsd_bytes.len(),
+            elapsed_ms
+        );
+        assert!(dsd_bytes.len() >= 80 * 8192);
+
+        let mut bit_pcm = Vec::new();
+        for block in dsd_bytes.chunks_exact(8192) {
+            for &b in &block[..4096] {
+                for bit in 0..8 {
+                    bit_pcm.push(if ((b >> bit) & 1) != 0 { 1.0 } else { -1.0 });
+                }
+            }
+        }
+        let n_fft = 262_144usize;
+        assert!(bit_pcm.len() >= n_fft);
+        let slice = &bit_pcm[bit_pcm.len() - n_fft..];
+        let mut planner = FftPlanner::<f64>::new();
+        let fft = planner.plan_fft_forward(n_fft);
+        let mut buf: Vec<Complex<f64>> = slice
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let w = 0.5 * (1.0 - (2.0 * PI * i as f64 / n_fft as f64).cos());
+                Complex::new(s * w, 0.0)
+            })
+            .collect();
+        fft.process(&mut buf);
+        let bin_tone = ((tone_hz / 3_072_000.0) * n_fft as f64).round() as usize;
+        let tone_p = (bin_tone - 4..=bin_tone + 4)
+            .map(|k| buf[k].norm_sqr())
+            .fold(0.0f64, f64::max);
+        let mut noise_sum = 0.0;
+        let mut noise_cnt = 0usize;
+        let passband_end = ((24_000.0 / 3_072_000.0) * n_fft as f64).round() as usize;
+        for k in 10..passband_end {
+            if k.abs_diff(bin_tone) > 8 {
+                noise_sum += buf[k].norm_sqr();
+                noise_cnt += 1;
+            }
+        }
+        let avg_bin_noise = (noise_sum / noise_cnt.max(1) as f64).max(1e-30);
+        let tone_above_floor_db = 10.0 * (tone_p / avg_bin_noise).log10();
+        println!(
+            "  DSD64x48 decoded 20kHz tone above noise floor: {:.2} dB",
+            tone_above_floor_db
+        );
+        assert!(
+            tone_above_floor_db > 65.0,
+            "Expected strong 20kHz tone in DSD64x48 stream, got {:.2} dB",
+            tone_above_floor_db
+        );
     }
 }
