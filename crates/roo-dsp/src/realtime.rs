@@ -1059,7 +1059,14 @@ impl RealtimeDspPipeline {
     pub fn ai_restore_using_gpu(&self) -> bool {
         self.ai_restorer
             .as_ref()
-            .is_some_and(|ai| ai.backend_name() == "DirectML")
+            .is_some_and(|ai| matches!(ai.backend_name(), "CUDA" | "DirectML"))
+    }
+
+    pub fn ai_restore_backend(&self) -> &'static str {
+        self.ai_restorer
+            .as_ref()
+            .map(|ai| ai.backend_name())
+            .unwrap_or("")
     }
 
     pub fn headroom_gain(&self) -> f64 {

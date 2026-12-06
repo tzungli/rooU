@@ -392,6 +392,7 @@ pub struct EngineSnapshot {
     pub dsd_rate: u32,
     pub stream_rate: u32,
     pub ai_active: bool,
+    pub ai_backend: String,
     pub gpu_active: bool,
     pub position_sec: f64,
     pub underruns: u64,
@@ -416,6 +417,7 @@ impl Default for EngineSnapshot {
             dsd_rate: 0,
             stream_rate: 0,
             ai_active: false,
+            ai_backend: String::new(),
             gpu_active: false,
             position_sec: 0.0,
             underruns: 0,
@@ -679,6 +681,7 @@ impl AudioEngine {
         snap.position_sec = 0.0;
         snap.buffered_ms = 0;
         snap.ai_active = false;
+        snap.ai_backend.clear();
         snap.gpu_active = false;
         snap.stream_url.clear();
         snap.capture_device_id.clear();
@@ -1445,6 +1448,7 @@ impl<'a> UpscalePump<'a> {
                 snap.dsd_rate = p.dsd_rate();
                 snap.stream_rate = sr;
                 snap.ai_active = p.ai_restore_active();
+                snap.ai_backend = p.ai_restore_backend().to_string();
                 snap.gpu_active = p.ai_restore_using_gpu();
             }
 
@@ -1507,6 +1511,7 @@ impl<'a> UpscalePump<'a> {
                             "eof" => {
                                 snap.status = PlaybackStatus::Stopped;
                                 snap.ai_active = false;
+                                snap.ai_backend.clear();
                                 snap.gpu_active = false;
                                 dlna_rx_ev.update_playback_progress("STOPPED", 0.0, None);
                             }
@@ -1518,6 +1523,7 @@ impl<'a> UpscalePump<'a> {
                                     .to_string();
                                 snap.status = PlaybackStatus::Error(msg);
                                 snap.ai_active = false;
+                                snap.ai_backend.clear();
                                 snap.gpu_active = false;
                                 stop_ev.store(true, Ordering::SeqCst);
                                 dlna_rx_ev.update_playback_progress("STOPPED", 0.0, None);
@@ -1561,6 +1567,7 @@ impl<'a> UpscalePump<'a> {
                         let mut snap = self.snapshot.lock().unwrap();
                         snap.status = PlaybackStatus::Error(err_msg);
                         snap.ai_active = false;
+                        snap.ai_backend.clear();
                         snap.gpu_active = false;
                         self.stop_flag.store(true, Ordering::SeqCst);
                         return false;
@@ -1730,6 +1737,7 @@ impl<'a> UpscalePump<'a> {
                             let mut snap = self.snapshot.lock().unwrap();
                             snap.status = PlaybackStatus::Stopped;
                             snap.ai_active = false;
+                            snap.ai_backend.clear();
                             snap.gpu_active = false;
                             self.dlna_rx.update_playback_progress("STOPPED", 0.0, None);
                             break;

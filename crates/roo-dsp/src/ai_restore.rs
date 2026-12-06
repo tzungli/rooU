@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use ort::environment::Environment;
-use ort::session::{builder::GraphOptimizationLevel, Session};
+use ort::session::{builder::GraphOptimizationLevel, builder::SessionBuilder, Session};
 use ort::value::TensorRef;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
@@ -221,9 +221,24 @@ fn ort_environment() -> Result<&'static Environment, String> {
         .map_err(|e| e.clone())
 }
 
+#[derive(Clone, Copy)]
 enum ModelSource<'a> {
     Bytes(&'a [u8]),
     File(&'a Path),
+}
+
+fn commit_onnx_builder(
+    mut b: SessionBuilder,
+    source: ModelSource<'_>,
+    dim_overrides: &[(&str, i64)],
+) -> Result<Session, String> {
+    for &(name, val) in dim_overrides {
+        b = b.with_dimension_override(name, val).map_err(|e| e.to_string())?;
+    }
+    match source {
+        ModelSource::Bytes(bytes) => b.commit_from_memory(bytes).map_err(|e| e.to_string()),
+        ModelSource::File(path) => b.commit_from_file(path).map_err(|e| e.to_string()),
+    }
 }
 
 fn create_onnx_session<P>(
@@ -236,6 +251,29 @@ where
 {
     let env = ort_environment()?;
 
+    // 1) Try CUDA + cuDNN first when available locally on Windows/Linux.
+    {
+        let try_cuda = || -> Result<Session, String> {
+            let mut b = Session::builder(env).map_err(|e| e.to_string())?;
+            b = b
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| e.to_string())?;
+            b = b
+                .with_execution_providers([ort::ep::CUDA::default()
+                    .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
+                    .build()
+                    .error_on_failure()])
+                .map_err(|e| e.to_string())?;
+            commit_onnx_builder(b, source, dim_overrides)
+        };
+        if let Ok(mut sess) = try_cuda() {
+            if probe_run(&mut sess) {
+                return Ok((sess, "CUDA"));
+            }
+        }
+    }
+
+    // 2) Fall back to Windows DirectML (GPU across NVIDIA/AMD/Intel without CUDA toolkit).
     #[cfg(target_os = "windows")]
     {
         let try_dml = || -> Result<Session, String> {
@@ -246,15 +284,9 @@ where
             b = b.with_parallel_execution(false).map_err(|e| e.to_string())?;
             b = b.with_memory_pattern(false).map_err(|e| e.to_string())?;
             b = b
-                .with_execution_providers([ort::ep::DirectML::default().build()])
+                .with_execution_providers([ort::ep::DirectML::default().build().error_on_failure()])
                 .map_err(|e| e.to_string())?;
-            for &(name, val) in dim_overrides {
-                b = b.with_dimension_override(name, val).map_err(|e| e.to_string())?;
-            }
-            match source {
-                ModelSource::Bytes(bytes) => b.commit_from_memory(bytes).map_err(|e| e.to_string()),
-                ModelSource::File(path) => b.commit_from_file(path).map_err(|e| e.to_string()),
-            }
+            commit_onnx_builder(b, source, dim_overrides)
         };
         if let Ok(mut sess) = try_dml() {
             if probe_run(&mut sess) {
@@ -297,20 +329,20 @@ where
     P2: FnMut(&mut Session) -> bool,
     P1: FnMut(&mut Session) -> bool,
 {
-    let mut dml_b2 = false;
+    let mut gpu_b2 = false;
     let (mut sess, backend) = create_onnx_session(source, &[], |s| {
         if probe_b2(s) {
-            dml_b2 = true;
+            gpu_b2 = true;
             true
         } else if probe_b1(s) {
-            dml_b2 = false;
+            gpu_b2 = false;
             true
         } else {
             false
         }
     })?;
-    let stereo_batch = if backend == "DirectML" {
-        dml_b2
+    let stereo_batch = if backend == "CUDA" || backend == "DirectML" {
+        gpu_b2
     } else {
         probe_b2(&mut sess)
     };
@@ -1647,7 +1679,11 @@ impl UniverSrEngine {
         )
         .ok()?;
 
-        let backend = if cond_backend == "DirectML" && step_backend == "DirectML" {
+        let backend = if cond_backend == "CUDA" && step_backend == "CUDA" {
+            "CUDA"
+        } else if matches!(cond_backend, "CUDA" | "DirectML")
+            || matches!(step_backend, "CUDA" | "DirectML")
+        {
             "DirectML"
         } else {
             "CPU"
@@ -2162,7 +2198,11 @@ impl AiAudioRestorer {
                     && stage2.model() == AiRestoreModel::UniverSr
                 {
                     let backend_name =
-                        if stage1.backend_name() == "DirectML" || stage2.backend_name() == "DirectML" {
+                        if stage1.backend_name() == "CUDA" && stage2.backend_name() == "CUDA" {
+                            "CUDA"
+                        } else if matches!(stage1.backend_name(), "CUDA" | "DirectML")
+                            || matches!(stage2.backend_name(), "CUDA" | "DirectML")
+                        {
                             "DirectML"
                         } else {
                             "CPU"

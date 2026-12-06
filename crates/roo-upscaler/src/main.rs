@@ -1431,6 +1431,33 @@ impl Render for RooUpscalerApp {
                                 matches!(
                                     snap.status,
                                     PlaybackStatus::Playing | PlaybackStatus::Decoding
+                                ) && snap.ai_active
+                                    && matches!(snap.ai_backend.as_str(), "CUDA" | "DirectML"),
+                                |d| {
+                                    let is_cuda = snap.ai_backend == "CUDA";
+                                    let (bg_hex, fg_hex) = if is_cuda {
+                                        (0xdcfce7, 0x15803d)
+                                    } else {
+                                        (0xe0f2fe, 0x0369a1)
+                                    };
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(bg_hex))
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(fg_hex))
+                                            .child(snap.ai_backend.clone()),
+                                    )
+                                },
+                            )
+                            .when(
+                                matches!(
+                                    snap.status,
+                                    PlaybackStatus::Playing | PlaybackStatus::Decoding
                                 ) && snap.gpu_active,
                                 |d| {
                                     let gpu_label = match self.last_gpu_pct {
