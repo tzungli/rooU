@@ -288,27 +288,58 @@ where
     Ok((sess, "CPU"))
 }
 
-// ---------- Shared Kaiser-Sinc & STFT/iSTFT Helpers ----------
+fn create_stereo_onnx_session<P2, P1>(
+    source: ModelSource<'_>,
+    mut probe_b2: P2,
+    mut probe_b1: P1,
+) -> Result<(Session, &'static str, bool), String>
+where
+    P2: FnMut(&mut Session) -> bool,
+    P1: FnMut(&mut Session) -> bool,
+{
+    let mut dml_b2 = false;
+    let (mut sess, backend) = create_onnx_session(source, &[], |s| {
+        if probe_b2(s) {
+            dml_b2 = true;
+            true
+        } else if probe_b1(s) {
+            dml_b2 = false;
+            true
+        } else {
+            false
+        }
+    })?;
+    let stereo_batch = if backend == "DirectML" {
+        dml_b2
+    } else {
+        probe_b2(&mut sess)
+    };
+    Ok((sess, backend, stereo_batch))
+}
 
-struct ResampleTapRow {
-    start_idx: usize,
+// ---------- Shared Kaiser-Sinc, Stereo-Packed FFT, & STFT/iSTFT Helpers ----------
+
+struct FlatResampleTable {
+    row_meta: Vec<(u32, u32, u16)>,
     weights: Vec<f64>,
 }
 
-fn build_kaiser_sinc_row(
+fn build_kaiser_sinc_row_into(
     center: f64,
     src_len: usize,
     half: isize,
     fc: f64,
     inv_i0: f64,
-) -> ResampleTapRow {
+    weights_out: &mut Vec<f64>,
+) -> (u32, u32, u16) {
     let half_f = half as f64 + 0.5;
     let ic = center.floor() as isize;
     let i0 = (ic - half).max(0);
     let i1 = (ic + half).min(src_len as isize - 1);
     let two_fc = 2.0 * fc;
 
-    let mut weights = Vec::with_capacity((i1 - i0 + 1) as usize);
+    let offset = weights_out.len() as u32;
+    let start_len = weights_out.len();
     let mut sum = 0.0;
     for idx in i0..=i1 {
         let dx = idx as f64 - center;
@@ -320,64 +351,175 @@ fn build_kaiser_sinc_row(
         };
         let win = crate::fir::bessel_i0(KAISER_BETA * (1.0 - x * x).max(0.0).sqrt()) * inv_i0;
         let w = sinc * win;
-        weights.push(w);
+        weights_out.push(w);
         sum += w;
     }
     if sum.abs() > 1e-12 {
         let inv = 1.0 / sum;
-        for w in &mut weights {
+        for w in &mut weights_out[start_len..] {
             *w *= inv;
         }
     }
-    ResampleTapRow {
-        start_idx: i0 as usize,
-        weights,
-    }
+    let count = (weights_out.len() - start_len) as u16;
+    (i0 as u32, offset, count)
 }
 
-fn build_resample_table(src_len: usize, dst_len: usize, fc_src: f64) -> Vec<ResampleTapRow> {
+fn build_resample_table(src_len: usize, dst_len: usize, fc_src: f64) -> FlatResampleTable {
     let scale = src_len as f64 / dst_len as f64;
     let half = ((SINC_HALF_TAPS as f64) * scale.max(1.0)).ceil() as isize;
     let inv_i0 = 1.0 / crate::fir::bessel_i0(KAISER_BETA);
 
-    let mut table = Vec::with_capacity(dst_len);
+    let mut row_meta = Vec::with_capacity(dst_len);
+    let est_taps = ((half as usize) * 2 + 2).max(4);
+    let mut weights = Vec::with_capacity(dst_len * est_taps);
     for j in 0..dst_len {
         let center = (j as f64 + 0.5) * scale - 0.5;
-        table.push(build_kaiser_sinc_row(center, src_len, half, fc_src, inv_i0));
+        row_meta.push(build_kaiser_sinc_row_into(
+            center,
+            src_len,
+            half,
+            fc_src,
+            inv_i0,
+            &mut weights,
+        ));
     }
-    table
+    FlatResampleTable { row_meta, weights }
 }
 
-fn apply_resample_f64_to_f32(table: &[ResampleTapRow], src: &[f64], dst: &mut [f32]) {
-    for (row, out) in table.iter().zip(dst.iter_mut()) {
-        let slice = &src[row.start_idx..row.start_idx + row.weights.len()];
+fn apply_resample_f64_to_f32(table: &FlatResampleTable, src: &[f64], dst: &mut [f32]) {
+    for (&(start_idx, offset, len), out) in table.row_meta.iter().zip(dst.iter_mut()) {
+        let s_idx = start_idx as usize;
+        let w_off = offset as usize;
+        let n = len as usize;
+        let slice = &src[s_idx..s_idx + n];
+        let w_slice = &table.weights[w_off..w_off + n];
         let mut acc = 0.0;
-        for (&s, &w) in slice.iter().zip(row.weights.iter()) {
+        for (&s, &w) in slice.iter().zip(w_slice.iter()) {
             acc += s * w;
         }
         *out = acc.clamp(-1.0, 1.0) as f32;
     }
 }
 
-fn apply_resample_f64_to_f64(table: &[ResampleTapRow], src: &[f64], dst: &mut [f64]) {
-    for (row, out) in table.iter().zip(dst.iter_mut()) {
-        let slice = &src[row.start_idx..row.start_idx + row.weights.len()];
+fn apply_resample_f64_to_f64(table: &FlatResampleTable, src: &[f64], dst: &mut [f64]) {
+    for (&(start_idx, offset, len), out) in table.row_meta.iter().zip(dst.iter_mut()) {
+        let s_idx = start_idx as usize;
+        let w_off = offset as usize;
+        let n = len as usize;
+        let slice = &src[s_idx..s_idx + n];
+        let w_slice = &table.weights[w_off..w_off + n];
         let mut acc = 0.0;
-        for (&s, &w) in slice.iter().zip(row.weights.iter()) {
+        for (&s, &w) in slice.iter().zip(w_slice.iter()) {
             acc += s * w;
         }
         *out = acc;
     }
 }
 
-fn apply_resample_f32_to_f64(table: &[ResampleTapRow], src: &[f32], dst: &mut [f64]) {
-    for (row, out) in table.iter().zip(dst.iter_mut()) {
-        let slice = &src[row.start_idx..row.start_idx + row.weights.len()];
+fn apply_resample_f32_to_f64(table: &FlatResampleTable, src: &[f32], dst: &mut [f64]) {
+    for (&(start_idx, offset, len), out) in table.row_meta.iter().zip(dst.iter_mut()) {
+        let s_idx = start_idx as usize;
+        let w_off = offset as usize;
+        let n = len as usize;
+        let slice = &src[s_idx..s_idx + n];
+        let w_slice = &table.weights[w_off..w_off + n];
         let mut acc = 0.0;
-        for (&s, &w) in slice.iter().zip(row.weights.iter()) {
+        for (&s, &w) in slice.iter().zip(w_slice.iter()) {
             acc += (s as f64) * w;
         }
         *out = acc;
+    }
+}
+
+/// Compute half-spectra (`0..=n_fft/2`) of two real signals in one complex FFT (`z = L + i*R`).
+#[allow(clippy::too_many_arguments)]
+fn fft_stereo_real_pair(
+    fft: &Arc<dyn Fft<f64>>,
+    buf: &mut [Complex<f64>],
+    scratch: &mut [Complex<f64>],
+    x_l: &[f64],
+    x_r: &[f64],
+    win: &[f64],
+    out_l: &mut [Complex<f64>],
+    out_r: &mut [Complex<f64>],
+) {
+    let n_fft = buf.len();
+    let n_samp = x_l.len().min(x_r.len()).min(win.len()).min(n_fft);
+    for i in 0..n_samp {
+        let w = win[i];
+        buf[i] = Complex::new(x_l[i] * w, x_r[i] * w);
+    }
+    for slot in &mut buf[n_samp..n_fft] {
+        *slot = Complex::new(0.0, 0.0);
+    }
+    fft.process_with_scratch(buf, scratch);
+
+    let half = n_fft / 2;
+    out_l[0] = Complex::new(buf[0].re, 0.0);
+    out_r[0] = Complex::new(buf[0].im, 0.0);
+    for k in 1..half {
+        let zk = buf[k];
+        let znk_conj = buf[n_fft - k].conj();
+        out_l[k] = Complex::new(0.5 * (zk.re + znk_conj.re), 0.5 * (zk.im + znk_conj.im));
+        out_r[k] = Complex::new(0.5 * (zk.im - znk_conj.im), 0.5 * (znk_conj.re - zk.re));
+    }
+    if half < out_l.len() {
+        out_l[half] = Complex::new(buf[half].re, 0.0);
+        out_r[half] = Complex::new(buf[half].im, 0.0);
+    }
+}
+
+/// Reconstruct two windowed real OLA frames from two half-spectra (`0..=n_fft/2`) in one inverse FFT.
+#[allow(clippy::too_many_arguments)]
+fn ifft_stereo_real_pair(
+    ifft: &Arc<dyn Fft<f64>>,
+    buf: &mut [Complex<f64>],
+    scratch: &mut [Complex<f64>],
+    spec_l: &[Complex<f64>],
+    spec_r: &[Complex<f64>],
+    inv_nfft: f64,
+    win: Option<&[f64]>,
+    ola_l: &mut [f64],
+    ola_r: &mut [f64],
+) {
+    let n_fft = buf.len();
+    let half = n_fft / 2;
+    buf[0] = Complex::new(spec_l[0].re, spec_r[0].re);
+    for k in 1..half {
+        let lk = spec_l[k];
+        let rk = spec_r[k];
+        buf[k] = Complex::new(lk.re - rk.im, lk.im + rk.re);
+        buf[n_fft - k] = Complex::new(lk.re + rk.im, rk.re - lk.im);
+    }
+    buf[half] = Complex::new(spec_l[half].re, spec_r[half].re);
+
+    ifft.process_with_scratch(buf, scratch);
+
+    let n_out = ola_l.len().min(ola_r.len()).min(n_fft);
+    if let Some(w_slice) = win {
+        let m = n_out.min(w_slice.len());
+        for j in 0..m {
+            let scale = inv_nfft * w_slice[j];
+            let sl = buf[j].re * scale;
+            let sr = buf[j].im * scale;
+            if sl.is_finite() {
+                ola_l[j] += sl;
+            }
+            if sr.is_finite() {
+                ola_r[j] += sr;
+            }
+        }
+    } else {
+        for j in 0..n_out {
+            let sl = buf[j].re * inv_nfft;
+            let sr = buf[j].im * inv_nfft;
+            if sl.is_finite() {
+                ola_l[j] += sl;
+            }
+            if sr.is_finite() {
+                ola_r[j] += sr;
+            }
+        }
     }
 }
 
@@ -431,8 +573,8 @@ fn build_tukey_cola_window(n_in: usize, overlap: usize, hop_in: usize) -> Vec<f6
 
 struct FlashSrEngine {
     session: Session,
-    ds_table: Vec<ResampleTapRow>,
-    us_table: Option<Vec<ResampleTapRow>>,
+    ds_table: FlatResampleTable,
+    us_table: Option<FlatResampleTable>,
     fwd_fft: Arc<dyn Fft<f64>>,
     inv_fft: Arc<dyn Fft<f64>>,
     fft_n: usize,
@@ -441,6 +583,8 @@ struct FlashSrEngine {
     nn_in: Vec<f32>,
     out_48k: Vec<f32>,
     fft_orig: Vec<Complex<f64>>,
+    spec_l: Vec<Complex<f64>>,
+    spec_r: Vec<Complex<f64>>,
     fft_ai: Vec<Complex<f64>>,
     fft_scratch: Vec<Complex<f64>>,
     bin_ref_start: usize,
@@ -472,42 +616,26 @@ impl FlashSrEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fuse_channel(
-        n_in: usize,
-        fft_n: usize,
-        win: &[f64],
-        fwd_fft: &Arc<dyn Fft<f64>>,
-        inv_fft: &Arc<dyn Fft<f64>>,
-        fft_orig: &mut [Complex<f64>],
+    fn fuse_spectrum(
+        spec: &mut [Complex<f64>],
         fft_ai: &[Complex<f64>],
         ref_ai_rms: f64,
-        fft_scratch: &mut [Complex<f64>],
         bin_ref_start: usize,
         bin_low: usize,
         bin_high: usize,
         bin_max: usize,
         bin_nyq: usize,
-        orig: &[f64],
-        ola: &mut [f64],
     ) {
-        for i in 0..n_in {
-            fft_orig[i] = Complex::new(orig[i] * win[i], 0.0);
-        }
-        for i in n_in..fft_n {
-            fft_orig[i] = Complex::new(0.0, 0.0);
-        }
-        fwd_fft.process_with_scratch(fft_orig, fft_scratch);
-
         let mut ref_orig_p = 0.0;
         for k in bin_ref_start..bin_low {
-            ref_orig_p += fft_orig[k].norm_sqr();
+            ref_orig_p += spec[k].norm_sqr();
         }
         let ref_bins = (bin_low - bin_ref_start).max(1) as f64;
         let ref_orig_rms = (ref_orig_p / ref_bins).sqrt();
 
         let mut hi_orig_p = 0.0;
         for k in bin_high..=bin_max {
-            hi_orig_p += fft_orig[k].norm_sqr();
+            hi_orig_p += spec[k].norm_sqr();
         }
         let hi_bins = (bin_max - bin_high + 1).max(1) as f64;
         let hi_orig_rms = (hi_orig_p / hi_bins).sqrt();
@@ -538,25 +666,12 @@ impl FlashSrEngine {
                 deficit * 0.5 * (1.0 + (PI * t).cos())
             };
 
-            let o = fft_orig[k];
+            let o = spec[k];
             let p = fft_ai[k] * level_scale;
-            let blended = o * (1.0 - alpha) + p * alpha;
-            fft_orig[k] = blended;
-            if k > 0 && k < bin_nyq {
-                fft_orig[fft_n - k] = blended.conj();
-            }
+            spec[k] = o * (1.0 - alpha) + p * alpha;
         }
-        fft_orig[0].im = 0.0;
-        fft_orig[bin_nyq].im = 0.0;
-
-        inv_fft.process_with_scratch(fft_orig, fft_scratch);
-        let inv_n = 1.0 / fft_n as f64;
-        for i in 0..n_in {
-            let sample = fft_orig[i].re * inv_n;
-            if sample.is_finite() {
-                ola[i] += sample;
-            }
-        }
+        spec[0].im = 0.0;
+        spec[bin_nyq].im = 0.0;
     }
 
     fn process_hop(
@@ -574,7 +689,7 @@ impl FlashSrEngine {
         apply_resample_f64_to_f32(&self.ds_table, &self.mid_frame, &mut self.nn_in);
 
         if self.infer_single() {
-            if let Some(us_table) = self.us_table.as_deref() {
+            if let Some(us_table) = self.us_table.as_ref() {
                 apply_resample_f32_to_f64(us_table, &self.out_48k, &mut self.ai_frame_mid);
             } else {
                 for (d, &s) in self.ai_frame_mid.iter_mut().zip(self.out_48k[..OUT_48K].iter()) {
@@ -598,41 +713,48 @@ impl FlashSrEngine {
             let ref_bins = (self.bin_low - self.bin_ref_start).max(1) as f64;
             let ref_ai_rms = (ref_ai_p / ref_bins).sqrt();
 
-            Self::fuse_channel(
-                n_in,
-                self.fft_n,
-                win,
+            fft_stereo_real_pair(
                 &self.fwd_fft,
-                &self.inv_fft,
                 &mut self.fft_orig,
-                &self.fft_ai,
-                ref_ai_rms,
                 &mut self.fft_scratch,
-                self.bin_ref_start,
-                self.bin_low,
-                self.bin_high,
-                self.bin_max,
-                self.bin_nyq,
-                orig_l,
-                ola_l,
+                &orig_l[..n_in],
+                &orig_r[..n_in],
+                &win[..n_in],
+                &mut self.spec_l,
+                &mut self.spec_r,
             );
-            Self::fuse_channel(
-                n_in,
-                self.fft_n,
-                win,
-                &self.fwd_fft,
-                &self.inv_fft,
-                &mut self.fft_orig,
+
+            Self::fuse_spectrum(
+                &mut self.spec_l,
                 &self.fft_ai,
                 ref_ai_rms,
-                &mut self.fft_scratch,
                 self.bin_ref_start,
                 self.bin_low,
                 self.bin_high,
                 self.bin_max,
                 self.bin_nyq,
-                orig_r,
-                ola_r,
+            );
+            Self::fuse_spectrum(
+                &mut self.spec_r,
+                &self.fft_ai,
+                ref_ai_rms,
+                self.bin_ref_start,
+                self.bin_low,
+                self.bin_high,
+                self.bin_max,
+                self.bin_nyq,
+            );
+
+            ifft_stereo_real_pair(
+                &self.inv_fft,
+                &mut self.fft_orig,
+                &mut self.fft_scratch,
+                &self.spec_l,
+                &self.spec_r,
+                1.0 / self.fft_n as f64,
+                None,
+                &mut ola_l[..n_in],
+                &mut ola_r[..n_in],
             );
         } else {
             for i in 0..n_in {
@@ -643,53 +765,128 @@ impl FlashSrEngine {
     }
 }
 
+// ---------- Shared Stereo STFT OLA Helpers ----------
+
+fn build_inv_win_sq_norm(
+    frames: usize,
+    hop: usize,
+    n_fft: usize,
+    win: &[f64],
+    seg_len: usize,
+    pad: usize,
+) -> Vec<f64> {
+    let mut win_sq_norm = vec![0.0; seg_len + 2 * pad];
+    for t in 0..frames {
+        let start = t * hop;
+        for j in 0..n_fft {
+            win_sq_norm[start + j] += win[j] * win[j];
+        }
+    }
+    (0..seg_len)
+        .map(|i| 1.0 / win_sq_norm[pad + i].max(1e-12))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_stereo_ola(
+    ola_seg_l: &[f64],
+    ola_seg_r: &[f64],
+    pad: usize,
+    seg_len: usize,
+    inv_win_sq_norm: &[f64],
+    out_seg_l: &mut [f64],
+    out_seg_r: &mut [f64],
+    us_to_in_rate: Option<&FlatResampleTable>,
+    restored_l: &mut [f64],
+    restored_r: &mut [f64],
+    win: &[f64],
+    ola_l: &mut [f64],
+    ola_r: &mut [f64],
+) {
+    for i in 0..seg_len {
+        let inv = inv_win_sq_norm[i];
+        let p = pad + i;
+        out_seg_l[i] = ola_seg_l[p] * inv;
+        out_seg_r[i] = ola_seg_r[p] * inv;
+    }
+    if let Some(us_back) = us_to_in_rate {
+        apply_resample_f64_to_f64(us_back, out_seg_l, restored_l);
+        apply_resample_f64_to_f64(us_back, out_seg_r, restored_r);
+        for i in 0..win.len() {
+            ola_l[i] += restored_l[i] * win[i];
+            ola_r[i] += restored_r[i] * win[i];
+        }
+    } else {
+        for i in 0..win.len() {
+            ola_l[i] += out_seg_l[i] * win[i];
+            ola_r[i] += out_seg_r[i] * win[i];
+        }
+    }
+}
+
 // ---------- Model 2: AP-BWE (24k -> 48k True Stereo Amplitude + Phase) ----------
 
 struct ApBweEngine {
     session: Session,
+    stereo_batch: bool,
     stft_fwd: Arc<dyn Fft<f64>>,
     stft_inv: Arc<dyn Fft<f64>>,
     hann_pad: Vec<f64>,
-    win_sq_norm: Vec<f64>,
-    ds_to_24k_in_48k: Vec<ResampleTapRow>,
-    ds_to_48k_full: Option<Vec<ResampleTapRow>>,
-    us_to_in_rate: Option<Vec<ResampleTapRow>>,
-    nb_48k: Vec<f64>,
-    orig_48k: Vec<f64>,
-    wb_48k: Vec<f64>,
-    padded: Vec<f64>,
+    inv_win_sq_norm: Vec<f64>,
+    ds_to_24k_in_48k: FlatResampleTable,
+    ds_to_48k_full: Option<FlatResampleTable>,
+    us_to_in_rate: Option<FlatResampleTable>,
+    nb_48k_l: Vec<f64>,
+    nb_48k_r: Vec<f64>,
+    orig_48k_l: Vec<f64>,
+    orig_48k_r: Vec<f64>,
+    wb_48k_l: Vec<f64>,
+    wb_48k_r: Vec<f64>,
+    padded_l: Vec<f64>,
+    padded_r: Vec<f64>,
     stft_buf: Vec<Complex<f64>>,
     stft_scratch: Vec<Complex<f64>>,
+    spec_l: Vec<Complex<f64>>,
+    spec_r: Vec<Complex<f64>>,
     mag_nb: Vec<f32>,
     pha_nb: Vec<f32>,
     orig_re: Vec<f64>,
     orig_im: Vec<f64>,
-    ola_48k: Vec<f64>,
-    restored_in: Vec<f64>,
+    out_mag: Vec<f32>,
+    out_pr: Vec<f32>,
+    out_pi: Vec<f32>,
+    ola_48k_l: Vec<f64>,
+    ola_48k_r: Vec<f64>,
+    restored_l: Vec<f64>,
+    restored_r: Vec<f64>,
 }
 
 impl ApBweEngine {
+    fn probe_batch(sess: &mut Session, batch: usize) -> bool {
+        let tensor_len = batch * APBWE_BINS * APBWE_FRAMES;
+        let d_mag = vec![-9.21f32; tensor_len];
+        let d_pha = vec![0.0f32; tensor_len];
+        let Ok(t_mag) =
+            TensorRef::from_array_view(([batch, APBWE_BINS, APBWE_FRAMES], d_mag.as_slice()))
+        else {
+            return false;
+        };
+        let Ok(t_pha) =
+            TensorRef::from_array_view(([batch, APBWE_BINS, APBWE_FRAMES], d_pha.as_slice()))
+        else {
+            return false;
+        };
+        sess.run(ort::inputs!["mag_nb" => t_mag, "pha_nb" => t_pha])
+            .is_ok()
+    }
+
     fn new(input_rate: u32, n_in: usize) -> Option<(Self, &'static str)> {
         let model_path = find_external_model("ap_bwe_24k_48k.onnx")?;
         let tensor_len = APBWE_BINS * APBWE_FRAMES;
-        let (session, backend) = create_onnx_session(
+        let (session, backend, stereo_batch) = create_stereo_onnx_session(
             ModelSource::File(&model_path),
-            &[],
-            |sess| {
-                let d_mag = vec![-9.21f32; tensor_len];
-                let d_pha = vec![0.0f32; tensor_len];
-                let Ok(t_mag) =
-                    TensorRef::from_array_view(([1usize, APBWE_BINS, APBWE_FRAMES], d_mag.as_slice()))
-                else {
-                    return false;
-                };
-                let Ok(t_pha) =
-                    TensorRef::from_array_view(([1usize, APBWE_BINS, APBWE_FRAMES], d_pha.as_slice()))
-                else {
-                    return false;
-                };
-                sess.run(ort::inputs!["mag_nb" => t_mag, "pha_nb" => t_pha]).is_ok()
-            },
+            |sess| Self::probe_batch(sess, 2),
+            |sess| Self::probe_batch(sess, 1),
         )
         .ok()?;
 
@@ -703,15 +900,15 @@ impl ApBweEngine {
         let hann_pad = build_centered_periodic_hann(APBWE_NFFT, APBWE_WIN);
         let pad = APBWE_NFFT / 2;
         let padded_len = APBWE_SEG_48K + 2 * pad;
-        let mut win_sq_norm = vec![0.0; padded_len];
-        for t in 0..APBWE_FRAMES {
-            let start = t * APBWE_HOP;
-            for j in 0..APBWE_NFFT {
-                win_sq_norm[start + j] += hann_pad[j] * hann_pad[j];
-            }
-        }
+        let inv_win_sq_norm = build_inv_win_sq_norm(
+            APBWE_FRAMES,
+            APBWE_HOP,
+            APBWE_NFFT,
+            &hann_pad,
+            APBWE_SEG_48K,
+            pad,
+        );
 
-        // Bandlimited 24k-equivalent input (cutoff 11.6 kHz at input_rate) for clean AP-BWE prediction
         let fc_24k = (11_600.0 / input_rate as f64).min(0.475);
         let ds_to_24k_in_48k = build_resample_table(n_in, APBWE_SEG_48K, fc_24k);
 
@@ -729,216 +926,114 @@ impl ApBweEngine {
         Some((
             Self {
                 session,
+                stereo_batch,
                 stft_fwd,
                 stft_inv,
                 hann_pad,
-                win_sq_norm,
+                inv_win_sq_norm,
                 ds_to_24k_in_48k,
                 ds_to_48k_full,
                 us_to_in_rate,
-                nb_48k: vec![0.0; APBWE_SEG_48K],
-                orig_48k: vec![0.0; APBWE_SEG_48K],
-                wb_48k: vec![0.0; APBWE_SEG_48K],
-                padded: vec![0.0; padded_len],
+                nb_48k_l: vec![0.0; APBWE_SEG_48K],
+                nb_48k_r: vec![0.0; APBWE_SEG_48K],
+                orig_48k_l: vec![0.0; APBWE_SEG_48K],
+                orig_48k_r: vec![0.0; APBWE_SEG_48K],
+                wb_48k_l: vec![0.0; APBWE_SEG_48K],
+                wb_48k_r: vec![0.0; APBWE_SEG_48K],
+                padded_l: vec![0.0; padded_len],
+                padded_r: vec![0.0; padded_len],
                 stft_buf: vec![Complex::new(0.0, 0.0); APBWE_NFFT],
                 stft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
-                mag_nb: vec![0.0; tensor_len],
-                pha_nb: vec![0.0; tensor_len],
-                orig_re: vec![0.0; tensor_len],
-                orig_im: vec![0.0; tensor_len],
-                ola_48k: vec![0.0; padded_len],
-                restored_in: vec![0.0; n_in],
+                spec_l: vec![Complex::new(0.0, 0.0); APBWE_BINS],
+                spec_r: vec![Complex::new(0.0, 0.0); APBWE_BINS],
+                mag_nb: vec![0.0; 2 * tensor_len],
+                pha_nb: vec![0.0; 2 * tensor_len],
+                orig_re: vec![0.0; 2 * tensor_len],
+                orig_im: vec![0.0; 2 * tensor_len],
+                out_mag: vec![0.0; 2 * tensor_len],
+                out_pr: vec![0.0; 2 * tensor_len],
+                out_pi: vec![0.0; 2 * tensor_len],
+                ola_48k_l: vec![0.0; padded_len],
+                ola_48k_r: vec![0.0; padded_len],
+                restored_l: vec![0.0; n_in],
+                restored_r: vec![0.0; n_in],
             },
             backend,
         ))
     }
 
-    fn process_channel(&mut self, orig_in: &[f64], win: &[f64], ola: &mut [f64]) {
-        let n_in = orig_in.len();
-        apply_resample_f64_to_f64(&self.ds_to_24k_in_48k, orig_in, &mut self.nb_48k);
-        if let Some(ds_full) = self.ds_to_48k_full.as_deref() {
-            apply_resample_f64_to_f64(ds_full, orig_in, &mut self.orig_48k);
+    fn run_inference(&mut self) -> bool {
+        let ch_len = APBWE_BINS * APBWE_FRAMES;
+        if self.stereo_batch {
+            let Ok(t_mag) = TensorRef::from_array_view((
+                [2usize, APBWE_BINS, APBWE_FRAMES],
+                self.mag_nb.as_slice(),
+            )) else {
+                return false;
+            };
+            let Ok(t_pha) = TensorRef::from_array_view((
+                [2usize, APBWE_BINS, APBWE_FRAMES],
+                self.pha_nb.as_slice(),
+            )) else {
+                return false;
+            };
+            let Ok(outputs) = self
+                .session
+                .run(ort::inputs!["mag_nb" => t_mag, "pha_nb" => t_pha])
+            else {
+                return false;
+            };
+            let (Ok((_, om)), Ok((_, opr)), Ok((_, opi))) = (
+                outputs["mag_wb"].try_extract_tensor::<f32>(),
+                outputs["pha_r"].try_extract_tensor::<f32>(),
+                outputs["pha_i"].try_extract_tensor::<f32>(),
+            ) else {
+                return false;
+            };
+            let tot = 2 * ch_len;
+            if om.len() < tot || opr.len() < tot || opi.len() < tot {
+                return false;
+            }
+            self.out_mag.copy_from_slice(&om[..tot]);
+            self.out_pr.copy_from_slice(&opr[..tot]);
+            self.out_pi.copy_from_slice(&opi[..tot]);
+            true
         } else {
-            self.orig_48k.copy_from_slice(orig_in);
-        }
-
-        let pad = APBWE_NFFT / 2;
-        // 1) Compute mag_nb, pha_nb from 24k-bandlimited 48k view
-        reflect_pad_1d(&self.nb_48k, pad, &mut self.padded);
-        for t in 0..APBWE_FRAMES {
-            let start = t * APBWE_HOP;
-            for j in 0..APBWE_NFFT {
-                self.stft_buf[j] = Complex::new(self.padded[start + j] * self.hann_pad[j], 0.0);
-            }
-            self.stft_fwd
-                .process_with_scratch(&mut self.stft_buf, &mut self.stft_scratch);
-            for k in 0..APBWE_BINS {
-                let c = self.stft_buf[k];
-                let idx = k * APBWE_FRAMES + t;
-                self.mag_nb[idx] = (c.norm() + 1e-4).ln() as f32;
-                self.pha_nb[idx] = c.im.atan2(c.re) as f32;
-            }
-        }
-
-        // 2) Compute fullband original complex spectrum for 0..11.2k preservation & real-highband retention
-        reflect_pad_1d(&self.orig_48k, pad, &mut self.padded);
-        let mut ref_orig_p = 0.0;
-        let mut hi_orig_p = 0.0;
-        let bin_ref_start = 128usize; // ~6.0 kHz
-        let bin_low = 239usize; // ~11.2 kHz
-        let bin_high = 256usize; // 12.0 kHz
-        let bin_max = 426usize; // ~20.0 kHz
-        for t in 0..APBWE_FRAMES {
-            let start = t * APBWE_HOP;
-            for j in 0..APBWE_NFFT {
-                self.stft_buf[j] = Complex::new(self.padded[start + j] * self.hann_pad[j], 0.0);
-            }
-            self.stft_fwd
-                .process_with_scratch(&mut self.stft_buf, &mut self.stft_scratch);
-            for k in 0..APBWE_BINS {
-                let c = self.stft_buf[k];
-                let idx = k * APBWE_FRAMES + t;
-                self.orig_re[idx] = c.re;
-                self.orig_im[idx] = c.im;
-                if (bin_ref_start..bin_low).contains(&k) {
-                    ref_orig_p += c.norm_sqr();
-                } else if (bin_high..=bin_max).contains(&k) {
-                    hi_orig_p += c.norm_sqr();
-                }
-            }
-        }
-
-        let ref_orig_rms =
-            (ref_orig_p / ((bin_low - bin_ref_start) * APBWE_FRAMES) as f64).sqrt();
-        let hi_orig_rms =
-            (hi_orig_p / ((bin_max - bin_high + 1) * APBWE_FRAMES) as f64).sqrt();
-        let deficit = if ref_orig_rms < 1e-6 {
-            0.0
-        } else {
-            let orig_ratio = hi_orig_rms / (ref_orig_rms + 1e-12);
-            ((0.45 - orig_ratio) / 0.40).clamp(0.15, 0.90)
-        };
-
-        let Ok(t_mag) =
-            TensorRef::from_array_view(([1usize, APBWE_BINS, APBWE_FRAMES], self.mag_nb.as_slice()))
-        else {
-            for i in 0..n_in {
-                ola[i] += orig_in[i] * win[i];
-            }
-            return;
-        };
-        let Ok(t_pha) =
-            TensorRef::from_array_view(([1usize, APBWE_BINS, APBWE_FRAMES], self.pha_nb.as_slice()))
-        else {
-            for i in 0..n_in {
-                ola[i] += orig_in[i] * win[i];
-            }
-            return;
-        };
-
-        let Ok(outputs) = self
-            .session
-            .run(ort::inputs!["mag_nb" => t_mag, "pha_nb" => t_pha])
-        else {
-            for i in 0..n_in {
-                ola[i] += orig_in[i] * win[i];
-            }
-            return;
-        };
-
-        let (Ok((_, out_mag)), Ok((_, out_pr)), Ok((_, out_pi))) = (
-            outputs["mag_wb"].try_extract_tensor::<f32>(),
-            outputs["pha_r"].try_extract_tensor::<f32>(),
-            outputs["pha_i"].try_extract_tensor::<f32>(),
-        ) else {
-            for i in 0..n_in {
-                ola[i] += orig_in[i] * win[i];
-            }
-            return;
-        };
-
-        let tensor_len = APBWE_BINS * APBWE_FRAMES;
-        if out_mag.len() < tensor_len || out_pr.len() < tensor_len || out_pi.len() < tensor_len {
-            for i in 0..n_in {
-                ola[i] += orig_in[i] * win[i];
-            }
-            return;
-        }
-
-        // 3) Reconstruct AP-BWE complex spectrum, preserve 0..11.2 kHz original untouched, iSTFT
-        self.ola_48k.fill(0.0);
-        let trans_span = (bin_high - bin_low) as f64;
-        let inv_nfft = 1.0 / APBWE_NFFT as f64;
-
-        for t in 0..APBWE_FRAMES {
-            for k in 0..APBWE_BINS {
-                let idx = k * APBWE_FRAMES + t;
-                let ore = self.orig_re[idx];
-                let oim = self.orig_im[idx];
-                let c = if k < bin_low {
-                    Complex::new(ore, oim)
-                } else {
-                    let amp = (out_mag[idx] as f64).clamp(-16.0, 8.0).exp();
-                    let pr = out_pr[idx] as f64;
-                    let pi = out_pi[idx] as f64;
-                    let norm = (pr * pr + pi * pi).sqrt();
-                    let (pre, pim) = if norm > 1e-12 {
-                        (amp * (pr / norm), amp * (pi / norm))
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    let alpha = if k < bin_high {
-                        let u = (k - bin_low) as f64 / trans_span;
-                        deficit * 0.5 * (1.0 - (PI * u).cos())
-                    } else {
-                        deficit
-                    };
-                    let orig_norm_sq = ore * ore + oim * oim;
-                    let pred_norm_sq = pre * pre + pim * pim;
-                    let eff_alpha = if orig_norm_sq > 0.25 * pred_norm_sq {
-                        alpha * 0.35
-                    } else {
-                        alpha
-                    };
-                    Complex::new(
-                        ore * (1.0 - eff_alpha) + pre * eff_alpha,
-                        oim * (1.0 - eff_alpha) + pim * eff_alpha,
-                    )
+            for ch in 0..2 {
+                let off = ch * ch_len;
+                let Ok(t_mag) = TensorRef::from_array_view((
+                    [1usize, APBWE_BINS, APBWE_FRAMES],
+                    &self.mag_nb[off..off + ch_len],
+                )) else {
+                    return false;
                 };
-                self.stft_buf[k] = c;
-                if k > 0 && k < APBWE_BINS - 1 {
-                    self.stft_buf[APBWE_NFFT - k] = c.conj();
+                let Ok(t_pha) = TensorRef::from_array_view((
+                    [1usize, APBWE_BINS, APBWE_FRAMES],
+                    &self.pha_nb[off..off + ch_len],
+                )) else {
+                    return false;
+                };
+                let Ok(outputs) = self
+                    .session
+                    .run(ort::inputs!["mag_nb" => t_mag, "pha_nb" => t_pha])
+                else {
+                    return false;
+                };
+                let (Ok((_, om)), Ok((_, opr)), Ok((_, opi))) = (
+                    outputs["mag_wb"].try_extract_tensor::<f32>(),
+                    outputs["pha_r"].try_extract_tensor::<f32>(),
+                    outputs["pha_i"].try_extract_tensor::<f32>(),
+                ) else {
+                    return false;
+                };
+                if om.len() < ch_len || opr.len() < ch_len || opi.len() < ch_len {
+                    return false;
                 }
+                self.out_mag[off..off + ch_len].copy_from_slice(&om[..ch_len]);
+                self.out_pr[off..off + ch_len].copy_from_slice(&opr[..ch_len]);
+                self.out_pi[off..off + ch_len].copy_from_slice(&opi[..ch_len]);
             }
-            self.stft_buf[0].im = 0.0;
-            self.stft_buf[APBWE_BINS - 1].im = 0.0;
-
-            self.stft_inv
-                .process_with_scratch(&mut self.stft_buf, &mut self.stft_scratch);
-            let start = t * APBWE_HOP;
-            for j in 0..APBWE_NFFT {
-                let s = self.stft_buf[j].re * inv_nfft * self.hann_pad[j];
-                if s.is_finite() {
-                    self.ola_48k[start + j] += s;
-                }
-            }
-        }
-
-        for i in 0..APBWE_SEG_48K {
-            let p_idx = pad + i;
-            let denom = self.win_sq_norm[p_idx].max(1e-12);
-            self.wb_48k[i] = self.ola_48k[p_idx] / denom;
-        }
-
-        if let Some(us_back) = self.us_to_in_rate.as_deref() {
-            apply_resample_f64_to_f64(us_back, &self.wb_48k, &mut self.restored_in);
-            for i in 0..n_in {
-                ola[i] += self.restored_in[i] * win[i];
-            }
-        } else {
-            for i in 0..n_in {
-                ola[i] += self.wb_48k[i] * win[i];
-            }
+            true
         }
     }
 
@@ -950,8 +1045,185 @@ impl ApBweEngine {
         ola_l: &mut [f64],
         ola_r: &mut [f64],
     ) {
-        self.process_channel(orig_l, win, ola_l);
-        self.process_channel(orig_r, win, ola_r);
+        let n_in = orig_l.len().min(orig_r.len());
+        apply_resample_f64_to_f64(&self.ds_to_24k_in_48k, orig_l, &mut self.nb_48k_l);
+        apply_resample_f64_to_f64(&self.ds_to_24k_in_48k, orig_r, &mut self.nb_48k_r);
+        if let Some(ds_full) = self.ds_to_48k_full.as_ref() {
+            apply_resample_f64_to_f64(ds_full, orig_l, &mut self.orig_48k_l);
+            apply_resample_f64_to_f64(ds_full, orig_r, &mut self.orig_48k_r);
+        } else {
+            self.orig_48k_l.copy_from_slice(orig_l);
+            self.orig_48k_r.copy_from_slice(orig_r);
+        }
+
+        let pad = APBWE_NFFT / 2;
+        let ch_len = APBWE_BINS * APBWE_FRAMES;
+
+        reflect_pad_1d(&self.nb_48k_l, pad, &mut self.padded_l);
+        reflect_pad_1d(&self.nb_48k_r, pad, &mut self.padded_r);
+        for t in 0..APBWE_FRAMES {
+            let start = t * APBWE_HOP;
+            fft_stereo_real_pair(
+                &self.stft_fwd,
+                &mut self.stft_buf,
+                &mut self.stft_scratch,
+                &self.padded_l[start..start + APBWE_NFFT],
+                &self.padded_r[start..start + APBWE_NFFT],
+                &self.hann_pad,
+                &mut self.spec_l,
+                &mut self.spec_r,
+            );
+            for k in 0..APBWE_BINS {
+                let idx = k * APBWE_FRAMES + t;
+                let cl = self.spec_l[k];
+                let cr = self.spec_r[k];
+                self.mag_nb[idx] = (cl.norm() + 1e-4).ln() as f32;
+                self.pha_nb[idx] = cl.im.atan2(cl.re) as f32;
+                self.mag_nb[ch_len + idx] = (cr.norm() + 1e-4).ln() as f32;
+                self.pha_nb[ch_len + idx] = cr.im.atan2(cr.re) as f32;
+            }
+        }
+
+        reflect_pad_1d(&self.orig_48k_l, pad, &mut self.padded_l);
+        reflect_pad_1d(&self.orig_48k_r, pad, &mut self.padded_r);
+        let mut ref_orig_p_l = 0.0;
+        let mut hi_orig_p_l = 0.0;
+        let mut ref_orig_p_r = 0.0;
+        let mut hi_orig_p_r = 0.0;
+        let bin_ref_start = 128usize;
+        let bin_low = 239usize;
+        let bin_high = 256usize;
+        let bin_max = 426usize;
+        for t in 0..APBWE_FRAMES {
+            let start = t * APBWE_HOP;
+            fft_stereo_real_pair(
+                &self.stft_fwd,
+                &mut self.stft_buf,
+                &mut self.stft_scratch,
+                &self.padded_l[start..start + APBWE_NFFT],
+                &self.padded_r[start..start + APBWE_NFFT],
+                &self.hann_pad,
+                &mut self.spec_l,
+                &mut self.spec_r,
+            );
+            for k in 0..APBWE_BINS {
+                let idx = k * APBWE_FRAMES + t;
+                let cl = self.spec_l[k];
+                let cr = self.spec_r[k];
+                self.orig_re[idx] = cl.re;
+                self.orig_im[idx] = cl.im;
+                self.orig_re[ch_len + idx] = cr.re;
+                self.orig_im[ch_len + idx] = cr.im;
+                if (bin_ref_start..bin_low).contains(&k) {
+                    ref_orig_p_l += cl.norm_sqr();
+                    ref_orig_p_r += cr.norm_sqr();
+                } else if (bin_high..=bin_max).contains(&k) {
+                    hi_orig_p_l += cl.norm_sqr();
+                    hi_orig_p_r += cr.norm_sqr();
+                }
+            }
+        }
+
+        let calc_deficit = |ref_p: f64, hi_p: f64| -> f64 {
+            let ref_rms = (ref_p / ((bin_low - bin_ref_start) * APBWE_FRAMES) as f64).sqrt();
+            let hi_rms = (hi_p / ((bin_max - bin_high + 1) * APBWE_FRAMES) as f64).sqrt();
+            if ref_rms < 1e-6 {
+                0.0
+            } else {
+                let orig_ratio = hi_rms / (ref_rms + 1e-12);
+                ((0.45 - orig_ratio) / 0.40).clamp(0.15, 0.90)
+            }
+        };
+        let deficit_l = calc_deficit(ref_orig_p_l, hi_orig_p_l);
+        let deficit_r = calc_deficit(ref_orig_p_r, hi_orig_p_r);
+
+        if !self.run_inference() {
+            for i in 0..n_in {
+                ola_l[i] += orig_l[i] * win[i];
+                ola_r[i] += orig_r[i] * win[i];
+            }
+            return;
+        }
+
+        self.ola_48k_l.fill(0.0);
+        self.ola_48k_r.fill(0.0);
+        let trans_span = (bin_high - bin_low) as f64;
+        let inv_nfft = 1.0 / APBWE_NFFT as f64;
+
+        let synth_bin = |off: usize, idx: usize, k: usize, deficit: f64| -> Complex<f64> {
+            let ore = self.orig_re[off + idx];
+            let oim = self.orig_im[off + idx];
+            if k < bin_low {
+                return Complex::new(ore, oim);
+            }
+            let amp = (self.out_mag[off + idx] as f64).clamp(-16.0, 8.0).exp();
+            let pr = self.out_pr[off + idx] as f64;
+            let pi = self.out_pi[off + idx] as f64;
+            let norm = (pr * pr + pi * pi).sqrt();
+            let (pre, pim) = if norm > 1e-12 {
+                (amp * (pr / norm), amp * (pi / norm))
+            } else {
+                (0.0, 0.0)
+            };
+            let alpha = if k < bin_high {
+                let u = (k - bin_low) as f64 / trans_span;
+                deficit * 0.5 * (1.0 - (PI * u).cos())
+            } else {
+                deficit
+            };
+            let orig_norm_sq = ore * ore + oim * oim;
+            let pred_norm_sq = pre * pre + pim * pim;
+            let eff_alpha = if orig_norm_sq > 0.25 * pred_norm_sq {
+                alpha * 0.35
+            } else {
+                alpha
+            };
+            Complex::new(
+                ore * (1.0 - eff_alpha) + pre * eff_alpha,
+                oim * (1.0 - eff_alpha) + pim * eff_alpha,
+            )
+        };
+
+        for t in 0..APBWE_FRAMES {
+            for k in 0..APBWE_BINS {
+                let idx = k * APBWE_FRAMES + t;
+                self.spec_l[k] = synth_bin(0, idx, k, deficit_l);
+                self.spec_r[k] = synth_bin(ch_len, idx, k, deficit_r);
+            }
+            self.spec_l[0].im = 0.0;
+            self.spec_l[APBWE_BINS - 1].im = 0.0;
+            self.spec_r[0].im = 0.0;
+            self.spec_r[APBWE_BINS - 1].im = 0.0;
+
+            let start = t * APBWE_HOP;
+            ifft_stereo_real_pair(
+                &self.stft_inv,
+                &mut self.stft_buf,
+                &mut self.stft_scratch,
+                &self.spec_l,
+                &self.spec_r,
+                inv_nfft,
+                Some(&self.hann_pad),
+                &mut self.ola_48k_l[start..start + APBWE_NFFT],
+                &mut self.ola_48k_r[start..start + APBWE_NFFT],
+            );
+        }
+
+        finalize_stereo_ola(
+            &self.ola_48k_l,
+            &self.ola_48k_r,
+            pad,
+            APBWE_SEG_48K,
+            &self.inv_win_sq_norm,
+            &mut self.wb_48k_l,
+            &mut self.wb_48k_r,
+            self.us_to_in_rate.as_ref(),
+            &mut self.restored_l,
+            &mut self.restored_r,
+            win,
+            ola_l,
+            ola_r,
+        );
     }
 }
 
@@ -959,45 +1231,59 @@ impl ApBweEngine {
 
 struct ApolloEngine {
     session: Session,
+    stereo_batch: bool,
     stft_fwd: Arc<dyn Fft<f64>>,
     stft_inv: Arc<dyn Fft<f64>>,
     hann_win: Vec<f64>,
-    win_sq_norm: Vec<f64>,
-    ds_to_44k: Option<Vec<ResampleTapRow>>,
-    us_to_in_rate: Option<Vec<ResampleTapRow>>,
-    in_44k: Vec<f64>,
-    out_44k: Vec<f64>,
-    padded: Vec<f64>,
+    inv_win_sq_norm: Vec<f64>,
+    ds_to_44k: Option<FlatResampleTable>,
+    us_to_in_rate: Option<FlatResampleTable>,
+    in_44k_l: Vec<f64>,
+    in_44k_r: Vec<f64>,
+    out_44k_l: Vec<f64>,
+    out_44k_r: Vec<f64>,
+    padded_l: Vec<f64>,
+    padded_r: Vec<f64>,
     stft_buf: Vec<Complex<f64>>,
     stft_scratch: Vec<Complex<f64>>,
+    spec_l: Vec<Complex<f64>>,
+    spec_r: Vec<Complex<f64>>,
     spec_re: Vec<f32>,
     spec_im: Vec<f32>,
-    ola_44k: Vec<f64>,
-    restored_in: Vec<f64>,
+    est_re: Vec<f32>,
+    est_im: Vec<f32>,
+    ola_44k_l: Vec<f64>,
+    ola_44k_r: Vec<f64>,
+    restored_l: Vec<f64>,
+    restored_r: Vec<f64>,
 }
 
 impl ApolloEngine {
+    fn probe_batch(sess: &mut Session, batch: usize) -> bool {
+        let tensor_len = batch * APOLLO_BINS * APOLLO_FRAMES;
+        let d_re = vec![0.01f32; tensor_len];
+        let d_im = vec![0.01f32; tensor_len];
+        let Ok(t_re) =
+            TensorRef::from_array_view(([batch, APOLLO_BINS, APOLLO_FRAMES], d_re.as_slice()))
+        else {
+            return false;
+        };
+        let Ok(t_im) =
+            TensorRef::from_array_view(([batch, APOLLO_BINS, APOLLO_FRAMES], d_im.as_slice()))
+        else {
+            return false;
+        };
+        sess.run(ort::inputs!["spec_re" => t_re, "spec_im" => t_im])
+            .is_ok()
+    }
+
     fn new(input_rate: u32, n_in: usize) -> Option<(Self, &'static str)> {
         let model_path = find_external_model("apollo.onnx")?;
         let tensor_len = APOLLO_BINS * APOLLO_FRAMES;
-        let (session, backend) = create_onnx_session(
+        let (session, backend, stereo_batch) = create_stereo_onnx_session(
             ModelSource::File(&model_path),
-            &[],
-            |sess| {
-                let d_re = vec![0.01f32; tensor_len];
-                let d_im = vec![0.01f32; tensor_len];
-                let Ok(t_re) =
-                    TensorRef::from_array_view(([1usize, APOLLO_BINS, APOLLO_FRAMES], d_re.as_slice()))
-                else {
-                    return false;
-                };
-                let Ok(t_im) =
-                    TensorRef::from_array_view(([1usize, APOLLO_BINS, APOLLO_FRAMES], d_im.as_slice()))
-                else {
-                    return false;
-                };
-                sess.run(ort::inputs!["spec_re" => t_re, "spec_im" => t_im]).is_ok()
-            },
+            |sess| Self::probe_batch(sess, 2),
+            |sess| Self::probe_batch(sess, 1),
         )
         .ok()?;
 
@@ -1011,13 +1297,14 @@ impl ApolloEngine {
         let hann_win = build_centered_periodic_hann(APOLLO_NFFT, APOLLO_NFFT);
         let pad = APOLLO_NFFT / 2;
         let padded_len = APOLLO_SEG_44K + 2 * pad;
-        let mut win_sq_norm = vec![0.0; padded_len];
-        for t in 0..APOLLO_FRAMES {
-            let start = t * APOLLO_HOP;
-            for j in 0..APOLLO_NFFT {
-                win_sq_norm[start + j] += hann_win[j] * hann_win[j];
-            }
-        }
+        let inv_win_sq_norm = build_inv_win_sq_norm(
+            APOLLO_FRAMES,
+            APOLLO_HOP,
+            APOLLO_NFFT,
+            &hann_win,
+            APOLLO_SEG_44K,
+            pad,
+        );
 
         let _ = input_rate;
         let (ds_to_44k, us_to_in_rate) = if n_in == APOLLO_SEG_44K {
@@ -1034,136 +1321,104 @@ impl ApolloEngine {
         Some((
             Self {
                 session,
+                stereo_batch,
                 stft_fwd,
                 stft_inv,
                 hann_win,
-                win_sq_norm,
+                inv_win_sq_norm,
                 ds_to_44k,
                 us_to_in_rate,
-                in_44k: vec![0.0; APOLLO_SEG_44K],
-                out_44k: vec![0.0; APOLLO_SEG_44K],
-                padded: vec![0.0; padded_len],
+                in_44k_l: vec![0.0; APOLLO_SEG_44K],
+                in_44k_r: vec![0.0; APOLLO_SEG_44K],
+                out_44k_l: vec![0.0; APOLLO_SEG_44K],
+                out_44k_r: vec![0.0; APOLLO_SEG_44K],
+                padded_l: vec![0.0; padded_len],
+                padded_r: vec![0.0; padded_len],
                 stft_buf: vec![Complex::new(0.0, 0.0); APOLLO_NFFT],
                 stft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
-                spec_re: vec![0.0; tensor_len],
-                spec_im: vec![0.0; tensor_len],
-                ola_44k: vec![0.0; padded_len],
-                restored_in: vec![0.0; n_in],
+                spec_l: vec![Complex::new(0.0, 0.0); APOLLO_BINS],
+                spec_r: vec![Complex::new(0.0, 0.0); APOLLO_BINS],
+                spec_re: vec![0.0; 2 * tensor_len],
+                spec_im: vec![0.0; 2 * tensor_len],
+                est_re: vec![0.0; 2 * tensor_len],
+                est_im: vec![0.0; 2 * tensor_len],
+                ola_44k_l: vec![0.0; padded_len],
+                ola_44k_r: vec![0.0; padded_len],
+                restored_l: vec![0.0; n_in],
+                restored_r: vec![0.0; n_in],
             },
             backend,
         ))
     }
 
-    fn process_channel(&mut self, orig_in: &[f64], win: &[f64], ola: &mut [f64]) {
-        let n_in = orig_in.len();
-        if let Some(ds) = self.ds_to_44k.as_deref() {
-            apply_resample_f64_to_f64(ds, orig_in, &mut self.in_44k);
+    fn run_inference(&mut self) -> bool {
+        let ch_len = APOLLO_BINS * APOLLO_FRAMES;
+        if self.stereo_batch {
+            let Ok(t_re) = TensorRef::from_array_view((
+                [2usize, APOLLO_BINS, APOLLO_FRAMES],
+                self.spec_re.as_slice(),
+            )) else {
+                return false;
+            };
+            let Ok(t_im) = TensorRef::from_array_view((
+                [2usize, APOLLO_BINS, APOLLO_FRAMES],
+                self.spec_im.as_slice(),
+            )) else {
+                return false;
+            };
+            let Ok(outputs) = self
+                .session
+                .run(ort::inputs!["spec_re" => t_re, "spec_im" => t_im])
+            else {
+                return false;
+            };
+            let (Ok((_, er)), Ok((_, ei))) = (
+                outputs["est_re"].try_extract_tensor::<f32>(),
+                outputs["est_im"].try_extract_tensor::<f32>(),
+            ) else {
+                return false;
+            };
+            let tot = 2 * ch_len;
+            if er.len() < tot || ei.len() < tot {
+                return false;
+            }
+            self.est_re.copy_from_slice(&er[..tot]);
+            self.est_im.copy_from_slice(&ei[..tot]);
+            true
         } else {
-            self.in_44k.copy_from_slice(orig_in);
-        }
-
-        let pad = APOLLO_NFFT / 2;
-        reflect_pad_1d(&self.in_44k, pad, &mut self.padded);
-        for t in 0..APOLLO_FRAMES {
-            let start = t * APOLLO_HOP;
-            for j in 0..APOLLO_NFFT {
-                self.stft_buf[j] = Complex::new(self.padded[start + j] * self.hann_win[j], 0.0);
-            }
-            self.stft_fwd
-                .process_with_scratch(&mut self.stft_buf, &mut self.stft_scratch);
-            for k in 0..APOLLO_BINS {
-                let c = self.stft_buf[k];
-                let idx = k * APOLLO_FRAMES + t;
-                self.spec_re[idx] = c.re as f32;
-                self.spec_im[idx] = c.im as f32;
-            }
-        }
-
-        let Ok(t_re) =
-            TensorRef::from_array_view(([1usize, APOLLO_BINS, APOLLO_FRAMES], self.spec_re.as_slice()))
-        else {
-            for i in 0..n_in {
-                ola[i] += orig_in[i] * win[i];
-            }
-            return;
-        };
-        let Ok(t_im) =
-            TensorRef::from_array_view(([1usize, APOLLO_BINS, APOLLO_FRAMES], self.spec_im.as_slice()))
-        else {
-            for i in 0..n_in {
-                ola[i] += orig_in[i] * win[i];
-            }
-            return;
-        };
-
-        let Ok(outputs) = self
-            .session
-            .run(ort::inputs!["spec_re" => t_re, "spec_im" => t_im])
-        else {
-            for i in 0..n_in {
-                ola[i] += orig_in[i] * win[i];
-            }
-            return;
-        };
-
-        let (Ok((_, est_re)), Ok((_, est_im))) = (
-            outputs["est_re"].try_extract_tensor::<f32>(),
-            outputs["est_im"].try_extract_tensor::<f32>(),
-        ) else {
-            for i in 0..n_in {
-                ola[i] += orig_in[i] * win[i];
-            }
-            return;
-        };
-
-        let tensor_len = APOLLO_BINS * APOLLO_FRAMES;
-        if est_re.len() < tensor_len || est_im.len() < tensor_len {
-            for i in 0..n_in {
-                ola[i] += orig_in[i] * win[i];
-            }
-            return;
-        }
-
-        self.ola_44k.fill(0.0);
-        let inv_nfft = 1.0 / APOLLO_NFFT as f64;
-        for t in 0..APOLLO_FRAMES {
-            for k in 0..APOLLO_BINS {
-                let idx = k * APOLLO_FRAMES + t;
-                let c = Complex::new(est_re[idx] as f64, est_im[idx] as f64);
-                self.stft_buf[k] = c;
-                if k > 0 && k < APOLLO_BINS - 1 {
-                    self.stft_buf[APOLLO_NFFT - k] = c.conj();
+            for ch in 0..2 {
+                let off = ch * ch_len;
+                let Ok(t_re) = TensorRef::from_array_view((
+                    [1usize, APOLLO_BINS, APOLLO_FRAMES],
+                    &self.spec_re[off..off + ch_len],
+                )) else {
+                    return false;
+                };
+                let Ok(t_im) = TensorRef::from_array_view((
+                    [1usize, APOLLO_BINS, APOLLO_FRAMES],
+                    &self.spec_im[off..off + ch_len],
+                )) else {
+                    return false;
+                };
+                let Ok(outputs) = self
+                    .session
+                    .run(ort::inputs!["spec_re" => t_re, "spec_im" => t_im])
+                else {
+                    return false;
+                };
+                let (Ok((_, er)), Ok((_, ei))) = (
+                    outputs["est_re"].try_extract_tensor::<f32>(),
+                    outputs["est_im"].try_extract_tensor::<f32>(),
+                ) else {
+                    return false;
+                };
+                if er.len() < ch_len || ei.len() < ch_len {
+                    return false;
                 }
+                self.est_re[off..off + ch_len].copy_from_slice(&er[..ch_len]);
+                self.est_im[off..off + ch_len].copy_from_slice(&ei[..ch_len]);
             }
-            self.stft_buf[0].im = 0.0;
-            self.stft_buf[APOLLO_BINS - 1].im = 0.0;
-
-            self.stft_inv
-                .process_with_scratch(&mut self.stft_buf, &mut self.stft_scratch);
-            let start = t * APOLLO_HOP;
-            for j in 0..APOLLO_NFFT {
-                let s = self.stft_buf[j].re * inv_nfft * self.hann_win[j];
-                if s.is_finite() {
-                    self.ola_44k[start + j] += s;
-                }
-            }
-        }
-
-        for i in 0..APOLLO_SEG_44K {
-            let p_idx = pad + i;
-            let denom = self.win_sq_norm[p_idx].max(1e-12);
-            self.out_44k[i] = self.ola_44k[p_idx] / denom;
-        }
-
-        if let Some(us_back) = self.us_to_in_rate.as_deref() {
-            apply_resample_f64_to_f64(us_back, &self.out_44k, &mut self.restored_in);
-            for i in 0..n_in {
-                ola[i] += self.restored_in[i] * win[i];
-            }
-        } else {
-            for i in 0..n_in {
-                ola[i] += self.out_44k[i] * win[i];
-            }
+            true
         }
     }
 
@@ -1175,8 +1430,96 @@ impl ApolloEngine {
         ola_l: &mut [f64],
         ola_r: &mut [f64],
     ) {
-        self.process_channel(orig_l, win, ola_l);
-        self.process_channel(orig_r, win, ola_r);
+        let n_in = orig_l.len().min(orig_r.len());
+        if let Some(ds) = self.ds_to_44k.as_ref() {
+            apply_resample_f64_to_f64(ds, orig_l, &mut self.in_44k_l);
+            apply_resample_f64_to_f64(ds, orig_r, &mut self.in_44k_r);
+        } else {
+            self.in_44k_l.copy_from_slice(orig_l);
+            self.in_44k_r.copy_from_slice(orig_r);
+        }
+
+        let pad = APOLLO_NFFT / 2;
+        let ch_len = APOLLO_BINS * APOLLO_FRAMES;
+        reflect_pad_1d(&self.in_44k_l, pad, &mut self.padded_l);
+        reflect_pad_1d(&self.in_44k_r, pad, &mut self.padded_r);
+        for t in 0..APOLLO_FRAMES {
+            let start = t * APOLLO_HOP;
+            fft_stereo_real_pair(
+                &self.stft_fwd,
+                &mut self.stft_buf,
+                &mut self.stft_scratch,
+                &self.padded_l[start..start + APOLLO_NFFT],
+                &self.padded_r[start..start + APOLLO_NFFT],
+                &self.hann_win,
+                &mut self.spec_l,
+                &mut self.spec_r,
+            );
+            for k in 0..APOLLO_BINS {
+                let idx = k * APOLLO_FRAMES + t;
+                let cl = self.spec_l[k];
+                let cr = self.spec_r[k];
+                self.spec_re[idx] = cl.re as f32;
+                self.spec_im[idx] = cl.im as f32;
+                self.spec_re[ch_len + idx] = cr.re as f32;
+                self.spec_im[ch_len + idx] = cr.im as f32;
+            }
+        }
+
+        if !self.run_inference() {
+            for i in 0..n_in {
+                ola_l[i] += orig_l[i] * win[i];
+                ola_r[i] += orig_r[i] * win[i];
+            }
+            return;
+        }
+
+        self.ola_44k_l.fill(0.0);
+        self.ola_44k_r.fill(0.0);
+        let inv_nfft = 1.0 / APOLLO_NFFT as f64;
+        for t in 0..APOLLO_FRAMES {
+            for k in 0..APOLLO_BINS {
+                let idx = k * APOLLO_FRAMES + t;
+                self.spec_l[k] = Complex::new(self.est_re[idx] as f64, self.est_im[idx] as f64);
+                self.spec_r[k] = Complex::new(
+                    self.est_re[ch_len + idx] as f64,
+                    self.est_im[ch_len + idx] as f64,
+                );
+            }
+            self.spec_l[0].im = 0.0;
+            self.spec_l[APOLLO_BINS - 1].im = 0.0;
+            self.spec_r[0].im = 0.0;
+            self.spec_r[APOLLO_BINS - 1].im = 0.0;
+
+            let start = t * APOLLO_HOP;
+            ifft_stereo_real_pair(
+                &self.stft_inv,
+                &mut self.stft_buf,
+                &mut self.stft_scratch,
+                &self.spec_l,
+                &self.spec_r,
+                inv_nfft,
+                Some(&self.hann_win),
+                &mut self.ola_44k_l[start..start + APOLLO_NFFT],
+                &mut self.ola_44k_r[start..start + APOLLO_NFFT],
+            );
+        }
+
+        finalize_stereo_ola(
+            &self.ola_44k_l,
+            &self.ola_44k_r,
+            pad,
+            APOLLO_SEG_44K,
+            &self.inv_win_sq_norm,
+            &mut self.out_44k_l,
+            &mut self.out_44k_r,
+            self.us_to_in_rate.as_ref(),
+            &mut self.restored_l,
+            &mut self.restored_r,
+            win,
+            ola_l,
+            ola_r,
+        );
     }
 }
 
@@ -1185,20 +1528,27 @@ impl ApolloEngine {
 struct UniverSrEngine {
     cond_session: Session,
     step_session: Session,
+    stereo_batch: bool,
     steps: u8,
     stft_fwd: Arc<dyn Fft<f64>>,
     stft_inv: Arc<dyn Fft<f64>>,
     hann_win: Vec<f64>,
-    win_sq_norm: Vec<f64>,
-    ds_to_24k_in_48k: Vec<ResampleTapRow>,
-    ds_to_48k_full: Option<Vec<ResampleTapRow>>,
-    us_to_in_rate: Option<Vec<ResampleTapRow>>,
-    nb_48k: Vec<f64>,
-    orig_48k: Vec<f64>,
-    wb_48k: Vec<f64>,
-    padded: Vec<f64>,
+    inv_win_sq_norm: Vec<f64>,
+    ds_to_24k_in_48k: FlatResampleTable,
+    ds_to_48k_full: Option<FlatResampleTable>,
+    us_to_in_rate: Option<FlatResampleTable>,
+    nb_48k_l: Vec<f64>,
+    nb_48k_r: Vec<f64>,
+    orig_48k_l: Vec<f64>,
+    orig_48k_r: Vec<f64>,
+    wb_48k_l: Vec<f64>,
+    wb_48k_r: Vec<f64>,
+    padded_l: Vec<f64>,
+    padded_r: Vec<f64>,
     stft_buf: Vec<Complex<f64>>,
     stft_scratch: Vec<Complex<f64>>,
+    spec_l: Vec<Complex<f64>>,
+    spec_r: Vec<Complex<f64>>,
     y_lr: Vec<f32>,
     y_cond: Vec<f32>,
     x_cur: Vec<f32>,
@@ -1206,8 +1556,10 @@ struct UniverSrEngine {
     v_buf: Vec<f32>,
     orig_re: Vec<f64>,
     orig_im: Vec<f64>,
-    ola_48k: Vec<f64>,
-    restored_in: Vec<f64>,
+    ola_48k_l: Vec<f64>,
+    ola_48k_r: Vec<f64>,
+    restored_l: Vec<f64>,
+    restored_r: Vec<f64>,
     noise_seed: u64,
 }
 
@@ -1237,6 +1589,43 @@ impl UniverSrEngine {
         *seed = s;
     }
 
+    fn probe_cond(sess: &mut Session, batch: usize) -> bool {
+        let y_len = batch * 2 * UNIVERSR_LR_BINS * UNIVERSR_FRAMES;
+        let d_y = vec![0.01f32; y_len];
+        let Ok(ty) = TensorRef::from_array_view((
+            [batch, 2, UNIVERSR_LR_BINS, UNIVERSR_FRAMES],
+            d_y.as_slice(),
+        )) else {
+            return false;
+        };
+        sess.run(ort::inputs!["y_lr" => ty]).is_ok()
+    }
+
+    fn probe_step(sess: &mut Session, batch: usize) -> bool {
+        let x_len = batch * 2 * UNIVERSR_HR_BINS * UNIVERSR_FRAMES;
+        let cond_len = batch * UNIVERSR_COND_DIM * UNIVERSR_FRAMES;
+        let d_x = vec![0.0f32; x_len];
+        let d_t = vec![0.25f32; batch];
+        let d_c = vec![0.0f32; cond_len];
+        let Ok(tx) = TensorRef::from_array_view((
+            [batch, 2, UNIVERSR_HR_BINS, UNIVERSR_FRAMES],
+            d_x.as_slice(),
+        )) else {
+            return false;
+        };
+        let Ok(tt) = TensorRef::from_array_view(([batch], d_t.as_slice())) else {
+            return false;
+        };
+        let Ok(tc) = TensorRef::from_array_view((
+            [batch, UNIVERSR_COND_DIM, 1, UNIVERSR_FRAMES],
+            d_c.as_slice(),
+        )) else {
+            return false;
+        };
+        sess.run(ort::inputs!["x_t" => tx, "t" => tt, "y_cond" => tc])
+            .is_ok()
+    }
+
     fn new(input_rate: u32, n_in: usize, steps: u8) -> Option<(Self, &'static str)> {
         let cond_path = find_external_model("universr_cond.onnx")?;
         let step_path = find_external_model("universr_step.onnx")?;
@@ -1244,44 +1633,17 @@ impl UniverSrEngine {
         let cond_len = UNIVERSR_COND_DIM * UNIVERSR_FRAMES;
         let x_len = 2 * UNIVERSR_HR_BINS * UNIVERSR_FRAMES;
 
-        let (cond_session, cond_backend) = create_onnx_session(
+        let (cond_session, cond_backend, cond_b2) = create_stereo_onnx_session(
             ModelSource::File(&cond_path),
-            &[],
-            |sess| {
-                let d_y = vec![0.01f32; y_len];
-                let Ok(ty) = TensorRef::from_array_view(
-                    ([1usize, 2, UNIVERSR_LR_BINS, UNIVERSR_FRAMES], d_y.as_slice()),
-                ) else {
-                    return false;
-                };
-                sess.run(ort::inputs!["y_lr" => ty]).is_ok()
-            },
+            |sess| Self::probe_cond(sess, 2),
+            |sess| Self::probe_cond(sess, 1),
         )
         .ok()?;
 
-        let (step_session, step_backend) = create_onnx_session(
+        let (step_session, step_backend, step_b2) = create_stereo_onnx_session(
             ModelSource::File(&step_path),
-            &[],
-            |sess| {
-                let d_x = vec![0.0f32; x_len];
-                let d_t = [0.25f32];
-                let d_c = vec![0.0f32; cond_len];
-                let Ok(tx) = TensorRef::from_array_view(
-                    ([1usize, 2, UNIVERSR_HR_BINS, UNIVERSR_FRAMES], d_x.as_slice()),
-                ) else {
-                    return false;
-                };
-                let Ok(tt) = TensorRef::from_array_view(([1usize], d_t.as_slice())) else {
-                    return false;
-                };
-                let Ok(tc) = TensorRef::from_array_view(
-                    ([1usize, UNIVERSR_COND_DIM, 1, UNIVERSR_FRAMES], d_c.as_slice()),
-                ) else {
-                    return false;
-                };
-                sess.run(ort::inputs!["x_t" => tx, "t" => tt, "y_cond" => tc])
-                    .is_ok()
-            },
+            |sess| Self::probe_step(sess, 2),
+            |sess| Self::probe_step(sess, 1),
         )
         .ok()?;
 
@@ -1301,13 +1663,14 @@ impl UniverSrEngine {
         let hann_win = build_symmetric_hann(UNIVERSR_NFFT);
         let pad = UNIVERSR_NFFT / 2;
         let padded_len = UNIVERSR_SEG_48K + 2 * pad;
-        let mut win_sq_norm = vec![0.0; padded_len];
-        for t in 0..UNIVERSR_FRAMES {
-            let start = t * UNIVERSR_HOP;
-            for j in 0..UNIVERSR_NFFT {
-                win_sq_norm[start + j] += hann_win[j] * hann_win[j];
-            }
-        }
+        let inv_win_sq_norm = build_inv_win_sq_norm(
+            UNIVERSR_FRAMES,
+            UNIVERSR_HOP,
+            UNIVERSR_NFFT,
+            &hann_win,
+            UNIVERSR_SEG_48K,
+            pad,
+        );
 
         let fc_24k = (11_600.0 / input_rate as f64).min(0.475);
         let ds_to_24k_in_48k = build_resample_table(n_in, UNIVERSR_SEG_48K, fc_24k);
@@ -1327,179 +1690,291 @@ impl UniverSrEngine {
             Self {
                 cond_session,
                 step_session,
+                stereo_batch: cond_b2 && step_b2,
                 steps: normalize_universr_steps(steps),
                 stft_fwd,
                 stft_inv,
                 hann_win,
-                win_sq_norm,
+                inv_win_sq_norm,
                 ds_to_24k_in_48k,
                 ds_to_48k_full,
                 us_to_in_rate,
-                nb_48k: vec![0.0; UNIVERSR_SEG_48K],
-                orig_48k: vec![0.0; UNIVERSR_SEG_48K],
-                wb_48k: vec![0.0; UNIVERSR_SEG_48K],
-                padded: vec![0.0; padded_len],
+                nb_48k_l: vec![0.0; UNIVERSR_SEG_48K],
+                nb_48k_r: vec![0.0; UNIVERSR_SEG_48K],
+                orig_48k_l: vec![0.0; UNIVERSR_SEG_48K],
+                orig_48k_r: vec![0.0; UNIVERSR_SEG_48K],
+                wb_48k_l: vec![0.0; UNIVERSR_SEG_48K],
+                wb_48k_r: vec![0.0; UNIVERSR_SEG_48K],
+                padded_l: vec![0.0; padded_len],
+                padded_r: vec![0.0; padded_len],
                 stft_buf: vec![Complex::new(0.0, 0.0); UNIVERSR_NFFT],
                 stft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
-                y_lr: vec![0.0; y_len],
-                y_cond: vec![0.0; cond_len],
-                x_cur: vec![0.0; x_len],
-                x_mid: vec![0.0; x_len],
-                v_buf: vec![0.0; x_len],
-                orig_re: vec![0.0; UNIVERSR_BINS * UNIVERSR_FRAMES],
-                orig_im: vec![0.0; UNIVERSR_BINS * UNIVERSR_FRAMES],
-                ola_48k: vec![0.0; padded_len],
-                restored_in: vec![0.0; n_in],
+                spec_l: vec![Complex::new(0.0, 0.0); UNIVERSR_BINS],
+                spec_r: vec![Complex::new(0.0, 0.0); UNIVERSR_BINS],
+                y_lr: vec![0.0; 2 * y_len],
+                y_cond: vec![0.0; 2 * cond_len],
+                x_cur: vec![0.0; 2 * x_len],
+                x_mid: vec![0.0; 2 * x_len],
+                v_buf: vec![0.0; 2 * x_len],
+                orig_re: vec![0.0; 2 * UNIVERSR_BINS * UNIVERSR_FRAMES],
+                orig_im: vec![0.0; 2 * UNIVERSR_BINS * UNIVERSR_FRAMES],
+                ola_48k_l: vec![0.0; padded_len],
+                ola_48k_r: vec![0.0; padded_len],
+                restored_l: vec![0.0; n_in],
+                restored_r: vec![0.0; n_in],
                 noise_seed: 0x51a7_29c3_8b04_f12d,
             },
             backend,
         ))
     }
 
+    fn run_cond_encoder(&mut self) -> bool {
+        let y_ch = 2 * UNIVERSR_LR_BINS * UNIVERSR_FRAMES;
+        let c_ch = UNIVERSR_COND_DIM * UNIVERSR_FRAMES;
+        if self.stereo_batch {
+            let Ok(t_y) = TensorRef::from_array_view((
+                [2usize, 2, UNIVERSR_LR_BINS, UNIVERSR_FRAMES],
+                self.y_lr.as_slice(),
+            )) else {
+                return false;
+            };
+            let Ok(cond_out) = self.cond_session.run(ort::inputs!["y_lr" => t_y]) else {
+                return false;
+            };
+            let Ok((_, yc)) = cond_out["y_cond"].try_extract_tensor::<f32>() else {
+                return false;
+            };
+            if yc.len() < 2 * c_ch {
+                return false;
+            }
+            self.y_cond.copy_from_slice(&yc[..2 * c_ch]);
+            true
+        } else {
+            for ch in 0..2 {
+                let y_off = ch * y_ch;
+                let c_off = ch * c_ch;
+                let Ok(t_y) = TensorRef::from_array_view((
+                    [1usize, 2, UNIVERSR_LR_BINS, UNIVERSR_FRAMES],
+                    &self.y_lr[y_off..y_off + y_ch],
+                )) else {
+                    return false;
+                };
+                let Ok(cond_out) = self.cond_session.run(ort::inputs!["y_lr" => t_y]) else {
+                    return false;
+                };
+                let Ok((_, yc)) = cond_out["y_cond"].try_extract_tensor::<f32>() else {
+                    return false;
+                };
+                if yc.len() < c_ch {
+                    return false;
+                }
+                self.y_cond[c_off..c_off + c_ch].copy_from_slice(&yc[..c_ch]);
+            }
+            true
+        }
+    }
+
     fn run_step_velocity(&mut self, use_mid: bool, t_scalar: f32) -> bool {
-        let t_arr = [t_scalar];
-        let x_slice = if use_mid {
+        let x_ch = 2 * UNIVERSR_HR_BINS * UNIVERSR_FRAMES;
+        let c_ch = UNIVERSR_COND_DIM * UNIVERSR_FRAMES;
+        let x_all = if use_mid {
             self.x_mid.as_slice()
         } else {
             self.x_cur.as_slice()
         };
-        let Ok(tx) = TensorRef::from_array_view((
-            [1usize, 2, UNIVERSR_HR_BINS, UNIVERSR_FRAMES],
-            x_slice,
-        )) else {
-            return false;
-        };
-        let Ok(tt) = TensorRef::from_array_view(([1usize], t_arr.as_slice())) else {
-            return false;
-        };
-        let Ok(tc) = TensorRef::from_array_view((
-            [1usize, UNIVERSR_COND_DIM, 1, UNIVERSR_FRAMES],
-            self.y_cond.as_slice(),
-        )) else {
-            return false;
-        };
-        let Ok(step_out) = self
-            .step_session
-            .run(ort::inputs!["x_t" => tx, "t" => tt, "y_cond" => tc])
-        else {
-            return false;
-        };
-        let Ok((_, vel)) = step_out["v"].try_extract_tensor::<f32>() else {
-            return false;
-        };
-        let v_len = self.v_buf.len();
-        if vel.len() < v_len {
-            return false;
+
+        if self.stereo_batch {
+            let t_arr = [t_scalar, t_scalar];
+            let Ok(tx) = TensorRef::from_array_view((
+                [2usize, 2, UNIVERSR_HR_BINS, UNIVERSR_FRAMES],
+                x_all,
+            )) else {
+                return false;
+            };
+            let Ok(tt) = TensorRef::from_array_view(([2usize], t_arr.as_slice())) else {
+                return false;
+            };
+            let Ok(tc) = TensorRef::from_array_view((
+                [2usize, UNIVERSR_COND_DIM, 1, UNIVERSR_FRAMES],
+                self.y_cond.as_slice(),
+            )) else {
+                return false;
+            };
+            let Ok(step_out) = self
+                .step_session
+                .run(ort::inputs!["x_t" => tx, "t" => tt, "y_cond" => tc])
+            else {
+                return false;
+            };
+            let Ok((_, vel)) = step_out["v"].try_extract_tensor::<f32>() else {
+                return false;
+            };
+            let v_len = 2 * x_ch;
+            if vel.len() < v_len {
+                return false;
+            }
+            self.v_buf.copy_from_slice(&vel[..v_len]);
+            true
+        } else {
+            let t_arr = [t_scalar];
+            for ch in 0..2 {
+                let x_off = ch * x_ch;
+                let c_off = ch * c_ch;
+                let Ok(tx) = TensorRef::from_array_view((
+                    [1usize, 2, UNIVERSR_HR_BINS, UNIVERSR_FRAMES],
+                    &x_all[x_off..x_off + x_ch],
+                )) else {
+                    return false;
+                };
+                let Ok(tt) = TensorRef::from_array_view(([1usize], t_arr.as_slice())) else {
+                    return false;
+                };
+                let Ok(tc) = TensorRef::from_array_view((
+                    [1usize, UNIVERSR_COND_DIM, 1, UNIVERSR_FRAMES],
+                    &self.y_cond[c_off..c_off + c_ch],
+                )) else {
+                    return false;
+                };
+                let Ok(step_out) = self
+                    .step_session
+                    .run(ort::inputs!["x_t" => tx, "t" => tt, "y_cond" => tc])
+                else {
+                    return false;
+                };
+                let Ok((_, vel)) = step_out["v"].try_extract_tensor::<f32>() else {
+                    return false;
+                };
+                if vel.len() < x_ch {
+                    return false;
+                }
+                self.v_buf[x_off..x_off + x_ch].copy_from_slice(&vel[..x_ch]);
+            }
+            true
         }
-        self.v_buf.copy_from_slice(&vel[..v_len]);
-        true
     }
 
-    fn process_channel(&mut self, orig_in: &[f64], win: &[f64], ola: &mut [f64]) {
-        let n_in = orig_in.len();
-        apply_resample_f64_to_f64(&self.ds_to_24k_in_48k, orig_in, &mut self.nb_48k);
-        if let Some(ds_full) = self.ds_to_48k_full.as_deref() {
-            apply_resample_f64_to_f64(ds_full, orig_in, &mut self.orig_48k);
+    fn process_hop(
+        &mut self,
+        win: &[f64],
+        orig_l: &[f64],
+        orig_r: &[f64],
+        ola_l: &mut [f64],
+        ola_r: &mut [f64],
+    ) {
+        let n_in = orig_l.len().min(orig_r.len());
+        apply_resample_f64_to_f64(&self.ds_to_24k_in_48k, orig_l, &mut self.nb_48k_l);
+        apply_resample_f64_to_f64(&self.ds_to_24k_in_48k, orig_r, &mut self.nb_48k_r);
+        if let Some(ds_full) = self.ds_to_48k_full.as_ref() {
+            apply_resample_f64_to_f64(ds_full, orig_l, &mut self.orig_48k_l);
+            apply_resample_f64_to_f64(ds_full, orig_r, &mut self.orig_48k_r);
         } else {
-            self.orig_48k.copy_from_slice(orig_in);
+            self.orig_48k_l.copy_from_slice(orig_l);
+            self.orig_48k_r.copy_from_slice(orig_r);
         }
 
         let pad = UNIVERSR_NFFT / 2;
-        let plane = UNIVERSR_LR_BINS * UNIVERSR_FRAMES;
-        reflect_pad_1d(&self.nb_48k, pad, &mut self.padded);
+        let lr_plane = UNIVERSR_LR_BINS * UNIVERSR_FRAMES;
+        let y_ch_len = 2 * lr_plane;
+        let orig_ch_len = UNIVERSR_BINS * UNIVERSR_FRAMES;
+
+        let compress_lr = |c: Complex<f64>| -> (f32, f32) {
+            let xr = c.re + UNIVERSR_COMP_EPS;
+            let xi = c.im;
+            let mag = (xr * xr + xi * xi).sqrt();
+            if mag > 1e-12 {
+                let s = mag.powf(UNIVERSR_ALPHA - 1.0);
+                ((xr * s) as f32, (xi * s) as f32)
+            } else {
+                (0.0, 0.0)
+            }
+        };
+
+        reflect_pad_1d(&self.nb_48k_l, pad, &mut self.padded_l);
+        reflect_pad_1d(&self.nb_48k_r, pad, &mut self.padded_r);
         for t in 0..UNIVERSR_FRAMES {
             let start = t * UNIVERSR_HOP;
-            for j in 0..UNIVERSR_NFFT {
-                self.stft_buf[j] = Complex::new(self.padded[start + j] * self.hann_win[j], 0.0);
-            }
-            self.stft_fwd
-                .process_with_scratch(&mut self.stft_buf, &mut self.stft_scratch);
+            fft_stereo_real_pair(
+                &self.stft_fwd,
+                &mut self.stft_buf,
+                &mut self.stft_scratch,
+                &self.padded_l[start..start + UNIVERSR_NFFT],
+                &self.padded_r[start..start + UNIVERSR_NFFT],
+                &self.hann_win,
+                &mut self.spec_l,
+                &mut self.spec_r,
+            );
             for k in 0..UNIVERSR_LR_BINS {
-                let c = self.stft_buf[k];
-                let xr = c.re + UNIVERSR_COMP_EPS;
-                let xi = c.im;
-                let mag = (xr * xr + xi * xi).sqrt();
-                let (cr, ci) = if mag > 1e-12 {
-                    let s = mag.powf(UNIVERSR_ALPHA - 1.0);
-                    (xr * s, xi * s)
-                } else {
-                    (0.0, 0.0)
-                };
                 let idx = k * UNIVERSR_FRAMES + t;
-                self.y_lr[idx] = cr as f32;
-                self.y_lr[plane + idx] = ci as f32;
+                let (rl, il) = compress_lr(self.spec_l[k]);
+                let (rr, ir) = compress_lr(self.spec_r[k]);
+                self.y_lr[idx] = rl;
+                self.y_lr[lr_plane + idx] = il;
+                self.y_lr[y_ch_len + idx] = rr;
+                self.y_lr[y_ch_len + lr_plane + idx] = ir;
             }
         }
 
-        reflect_pad_1d(&self.orig_48k, pad, &mut self.padded);
-        let mut ref_orig_p = 0.0;
-        let mut hi_orig_p = 0.0;
-        let bin_ref_start = 128usize; // ~6.0 kHz
-        let bin_low = 250usize; // ~11.7 kHz
-        let bin_high = 266usize; // ~12.5 kHz
-        let bin_max = 426usize; // ~20.0 kHz
+        reflect_pad_1d(&self.orig_48k_l, pad, &mut self.padded_l);
+        reflect_pad_1d(&self.orig_48k_r, pad, &mut self.padded_r);
+        let mut ref_orig_p_l = 0.0;
+        let mut hi_orig_p_l = 0.0;
+        let mut ref_orig_p_r = 0.0;
+        let mut hi_orig_p_r = 0.0;
+        let bin_ref_start = 128usize;
+        let bin_low = 250usize;
+        let bin_high = 266usize;
+        let bin_max = 426usize;
         for t in 0..UNIVERSR_FRAMES {
             let start = t * UNIVERSR_HOP;
-            for j in 0..UNIVERSR_NFFT {
-                self.stft_buf[j] = Complex::new(self.padded[start + j] * self.hann_win[j], 0.0);
-            }
-            self.stft_fwd
-                .process_with_scratch(&mut self.stft_buf, &mut self.stft_scratch);
+            fft_stereo_real_pair(
+                &self.stft_fwd,
+                &mut self.stft_buf,
+                &mut self.stft_scratch,
+                &self.padded_l[start..start + UNIVERSR_NFFT],
+                &self.padded_r[start..start + UNIVERSR_NFFT],
+                &self.hann_win,
+                &mut self.spec_l,
+                &mut self.spec_r,
+            );
             for k in 0..UNIVERSR_BINS {
-                let c = self.stft_buf[k];
                 let idx = k * UNIVERSR_FRAMES + t;
-                self.orig_re[idx] = c.re;
-                self.orig_im[idx] = c.im;
+                let cl = self.spec_l[k];
+                let cr = self.spec_r[k];
+                self.orig_re[idx] = cl.re;
+                self.orig_im[idx] = cl.im;
+                self.orig_re[orig_ch_len + idx] = cr.re;
+                self.orig_im[orig_ch_len + idx] = cr.im;
                 if (bin_ref_start..bin_low).contains(&k) {
-                    ref_orig_p += c.norm_sqr();
+                    ref_orig_p_l += cl.norm_sqr();
+                    ref_orig_p_r += cr.norm_sqr();
                 } else if (bin_high..=bin_max).contains(&k) {
-                    hi_orig_p += c.norm_sqr();
+                    hi_orig_p_l += cl.norm_sqr();
+                    hi_orig_p_r += cr.norm_sqr();
                 }
             }
         }
 
-        let ref_orig_rms =
-            (ref_orig_p / ((bin_low - bin_ref_start) * UNIVERSR_FRAMES) as f64).sqrt();
-        let hi_orig_rms =
-            (hi_orig_p / ((bin_max - bin_high + 1) * UNIVERSR_FRAMES) as f64).sqrt();
-        let deficit = if ref_orig_rms < 1e-6 {
-            0.0
-        } else {
-            let orig_ratio = hi_orig_rms / (ref_orig_rms + 1e-12);
-            ((0.45 - orig_ratio) / 0.40).clamp(0.15, 0.95)
+        let calc_deficit = |ref_p: f64, hi_p: f64| -> f64 {
+            let ref_rms = (ref_p / ((bin_low - bin_ref_start) * UNIVERSR_FRAMES) as f64).sqrt();
+            let hi_rms = (hi_p / ((bin_max - bin_high + 1) * UNIVERSR_FRAMES) as f64).sqrt();
+            if ref_rms < 1e-6 {
+                0.0
+            } else {
+                let orig_ratio = hi_rms / (ref_rms + 1e-12);
+                ((0.45 - orig_ratio) / 0.40).clamp(0.15, 0.95)
+            }
         };
+        let deficit_l = calc_deficit(ref_orig_p_l, hi_orig_p_l);
+        let deficit_r = calc_deficit(ref_orig_p_r, hi_orig_p_r);
 
         Self::fill_gaussian_noise(&mut self.x_cur, &mut self.noise_seed);
 
-        let Ok(t_y) = TensorRef::from_array_view(
-            ([1usize, 2, UNIVERSR_LR_BINS, UNIVERSR_FRAMES], self.y_lr.as_slice()),
-        ) else {
+        if !self.run_cond_encoder() {
             for i in 0..n_in {
-                ola[i] += orig_in[i] * win[i];
+                ola_l[i] += orig_l[i] * win[i];
+                ola_r[i] += orig_r[i] * win[i];
             }
             return;
-        };
-        {
-            let Ok(cond_out) = self.cond_session.run(ort::inputs!["y_lr" => t_y]) else {
-                for i in 0..n_in {
-                    ola[i] += orig_in[i] * win[i];
-                }
-                return;
-            };
-            let Ok((_, yc)) = cond_out["y_cond"].try_extract_tensor::<f32>() else {
-                for i in 0..n_in {
-                    ola[i] += orig_in[i] * win[i];
-                }
-                return;
-            };
-            let cond_len = self.y_cond.len();
-            if yc.len() < cond_len {
-                for i in 0..n_in {
-                    ola[i] += orig_in[i] * win[i];
-                }
-                return;
-            }
-            self.y_cond.copy_from_slice(&yc[..cond_len]);
         }
 
         let dt = 1.0_f32 / (self.steps as f32);
@@ -1508,7 +1983,8 @@ impl UniverSrEngine {
             let t0 = step_idx as f32 * dt;
             if !self.run_step_velocity(false, t0) {
                 for i in 0..n_in {
-                    ola[i] += orig_in[i] * win[i];
+                    ola_l[i] += orig_l[i] * win[i];
+                    ola_r[i] += orig_r[i] * win[i];
                 }
                 return;
             }
@@ -1522,7 +1998,8 @@ impl UniverSrEngine {
             }
             if !self.run_step_velocity(true, t0 + half_dt) {
                 for i in 0..n_in {
-                    ola[i] += orig_in[i] * win[i];
+                    ola_l[i] += orig_l[i] * win[i];
+                    ola_r[i] += orig_r[i] * win[i];
                 }
                 return;
             }
@@ -1532,98 +2009,91 @@ impl UniverSrEngine {
         }
 
         let hr_plane = UNIVERSR_HR_BINS * UNIVERSR_FRAMES;
-
-        self.ola_48k.fill(0.0);
+        let x_ch_len = 2 * hr_plane;
+        self.ola_48k_l.fill(0.0);
+        self.ola_48k_r.fill(0.0);
         let trans_span = (bin_high - bin_low) as f64;
         let inv_nfft = 1.0 / UNIVERSR_NFFT as f64;
+
+        let synth_bin = |orig_off: usize, x_off: usize, idx: usize, k: usize, t: usize, deficit: f64| -> Complex<f64> {
+            let ore = self.orig_re[orig_off + idx];
+            let oim = self.orig_im[orig_off + idx];
+            if k < bin_low || k == UNIVERSR_BINS - 1 {
+                return Complex::new(ore, oim);
+            }
+            let r = k - UNIVERSR_HF_START;
+            let r_idx = r * UNIVERSR_FRAMES + t;
+            let xr = self.x_cur[x_off + r_idx] as f64;
+            let xi = self.x_cur[x_off + hr_plane + r_idx] as f64;
+            let m = (xr * xr + xi * xi).sqrt();
+            let inv_scale = if m > 1e-6 {
+                let m2 = m * m;
+                (m2 * m2).min(1e4)
+            } else {
+                0.0
+            };
+            let pre = xr * inv_scale;
+            let pim = xi * inv_scale;
+
+            let alpha = if k < bin_high {
+                let u = (k - bin_low) as f64 / trans_span;
+                deficit * 0.5 * (1.0 - (PI * u).cos())
+            } else {
+                deficit
+            };
+            let orig_norm_sq = ore * ore + oim * oim;
+            let pred_norm_sq = pre * pre + pim * pim;
+            let eff_alpha = if orig_norm_sq > 0.25 * pred_norm_sq {
+                alpha * 0.35
+            } else {
+                alpha
+            };
+            Complex::new(
+                ore * (1.0 - eff_alpha) + pre * eff_alpha,
+                oim * (1.0 - eff_alpha) + pim * eff_alpha,
+            )
+        };
 
         for t in 0..UNIVERSR_FRAMES {
             for k in 0..UNIVERSR_BINS {
                 let idx = k * UNIVERSR_FRAMES + t;
-                let ore = self.orig_re[idx];
-                let oim = self.orig_im[idx];
-                let c = if k < bin_low || k == UNIVERSR_BINS - 1 {
-                    Complex::new(ore, oim)
-                } else {
-                    let r = k - UNIVERSR_HF_START;
-                    let r_idx = r * UNIVERSR_FRAMES + t;
-                    let xr = self.x_cur[r_idx] as f64;
-                    let xi = self.x_cur[hr_plane + r_idx] as f64;
-                    let m = (xr * xr + xi * xi).sqrt();
-                    let inv_scale = if m > 1e-6 {
-                        let m2 = m * m;
-                        (m2 * m2).min(1e4)
-                    } else {
-                        0.0
-                    };
-                    let pre = xr * inv_scale;
-                    let pim = xi * inv_scale;
-
-                    let alpha = if k < bin_high {
-                        let u = (k - bin_low) as f64 / trans_span;
-                        deficit * 0.5 * (1.0 - (PI * u).cos())
-                    } else {
-                        deficit
-                    };
-                    let orig_norm_sq = ore * ore + oim * oim;
-                    let pred_norm_sq = pre * pre + pim * pim;
-                    let eff_alpha = if orig_norm_sq > 0.25 * pred_norm_sq {
-                        alpha * 0.35
-                    } else {
-                        alpha
-                    };
-                    Complex::new(
-                        ore * (1.0 - eff_alpha) + pre * eff_alpha,
-                        oim * (1.0 - eff_alpha) + pim * eff_alpha,
-                    )
-                };
-                self.stft_buf[k] = c;
-                if k > 0 && k < UNIVERSR_BINS - 1 {
-                    self.stft_buf[UNIVERSR_NFFT - k] = c.conj();
-                }
+                self.spec_l[k] = synth_bin(0, 0, idx, k, t, deficit_l);
+                self.spec_r[k] = synth_bin(orig_ch_len, x_ch_len, idx, k, t, deficit_r);
             }
-            self.stft_buf[0].im = 0.0;
-            self.stft_buf[UNIVERSR_BINS - 1].im = 0.0;
+            self.spec_l[0].im = 0.0;
+            self.spec_l[UNIVERSR_BINS - 1].im = 0.0;
+            self.spec_r[0].im = 0.0;
+            self.spec_r[UNIVERSR_BINS - 1].im = 0.0;
 
-            self.stft_inv
-                .process_with_scratch(&mut self.stft_buf, &mut self.stft_scratch);
             let start = t * UNIVERSR_HOP;
-            for j in 0..UNIVERSR_NFFT {
-                let s = self.stft_buf[j].re * inv_nfft * self.hann_win[j];
-                if s.is_finite() {
-                    self.ola_48k[start + j] += s;
-                }
-            }
+            ifft_stereo_real_pair(
+                &self.stft_inv,
+                &mut self.stft_buf,
+                &mut self.stft_scratch,
+                &self.spec_l,
+                &self.spec_r,
+                inv_nfft,
+                Some(&self.hann_win),
+                &mut self.ola_48k_l[start..start + UNIVERSR_NFFT],
+                &mut self.ola_48k_r[start..start + UNIVERSR_NFFT],
+            );
         }
 
-        for i in 0..UNIVERSR_SEG_48K {
-            let p_idx = pad + i;
-            let denom = self.win_sq_norm[p_idx].max(1e-12);
-            self.wb_48k[i] = self.ola_48k[p_idx] / denom;
-        }
-
-        if let Some(us_back) = self.us_to_in_rate.as_deref() {
-            apply_resample_f64_to_f64(us_back, &self.wb_48k, &mut self.restored_in);
-            for i in 0..n_in {
-                ola[i] += self.restored_in[i] * win[i];
-            }
-        } else {
-            for i in 0..n_in {
-                ola[i] += self.wb_48k[i] * win[i];
-            }
-        }
-    }
-
-    fn process_hop(
-        &mut self,
-        win: &[f64],
-        orig_l: &[f64],
-        orig_r: &[f64],
-        ola_l: &mut [f64],
-        ola_r: &mut [f64],
-    ) {
-        self.process_channel(orig_l, win, ola_l);
-        self.process_channel(orig_r, win, ola_r);
+        finalize_stereo_ola(
+            &self.ola_48k_l,
+            &self.ola_48k_r,
+            pad,
+            UNIVERSR_SEG_48K,
+            &self.inv_win_sq_norm,
+            &mut self.wb_48k_l,
+            &mut self.wb_48k_r,
+            self.us_to_in_rate.as_ref(),
+            &mut self.restored_l,
+            &mut self.restored_r,
+            win,
+            ola_l,
+            ola_r,
+        );
     }
 }
 
@@ -1873,6 +2343,8 @@ impl AiAudioRestorer {
                 nn_in: vec![0.0; CHUNK_16K],
                 out_48k: Vec::with_capacity(OUT_48K),
                 fft_orig: vec![Complex::new(0.0, 0.0); fft_n],
+                spec_l: vec![Complex::new(0.0, 0.0); half_bins + 1],
+                spec_r: vec![Complex::new(0.0, 0.0); half_bins + 1],
                 fft_ai: vec![Complex::new(0.0, 0.0); fft_n],
                 fft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
                 bin_ref_start,
@@ -2392,5 +2864,63 @@ mod tests {
         assert_eq!(normalize_universr_steps(99), 2);
         let dir = default_external_models_dir();
         assert!(dir.ends_with("models"));
+    }
+
+    #[test]
+    fn test_stereo_packed_fft_matches_individual_ffts() {
+        let n_fft = 1024usize;
+        let bins = n_fft / 2 + 1;
+        let mut planner = FftPlanner::<f64>::new();
+        let fwd = planner.plan_fft_forward(n_fft);
+        let inv = planner.plan_fft_inverse(n_fft);
+        let scratch_len = fwd
+            .get_inplace_scratch_len()
+            .max(inv.get_inplace_scratch_len());
+
+        let win = build_symmetric_hann(n_fft);
+        let xl: Vec<f64> = (0..n_fft)
+            .map(|i| 0.4 * (0.13 * i as f64).sin() - 0.2 * (0.41 * i as f64).cos())
+            .collect();
+        let xr: Vec<f64> = (0..n_fft)
+            .map(|i| -0.3 * (0.27 * i as f64).cos() + 0.15 * (0.71 * i as f64).sin())
+            .collect();
+
+        let mut buf = vec![Complex::new(0.0, 0.0); n_fft];
+        let mut scratch = vec![Complex::new(0.0, 0.0); scratch_len];
+        let mut spec_l = vec![Complex::new(0.0, 0.0); bins];
+        let mut spec_r = vec![Complex::new(0.0, 0.0); bins];
+
+        fft_stereo_real_pair(&fwd, &mut buf, &mut scratch, &xl, &xr, &win, &mut spec_l, &mut spec_r);
+
+        let mut ref_l: Vec<Complex<f64>> = (0..n_fft).map(|i| Complex::new(xl[i] * win[i], 0.0)).collect();
+        let mut ref_r: Vec<Complex<f64>> = (0..n_fft).map(|i| Complex::new(xr[i] * win[i], 0.0)).collect();
+        fwd.process_with_scratch(&mut ref_l, &mut scratch);
+        fwd.process_with_scratch(&mut ref_r, &mut scratch);
+
+        let max_fwd_err = (0..bins)
+            .map(|k| (spec_l[k] - ref_l[k]).norm().max((spec_r[k] - ref_r[k]).norm()))
+            .fold(0.0f64, f64::max);
+        assert!(max_fwd_err < 1e-13, "stereo packed fwd FFT error: {}", max_fwd_err);
+
+        let mut ola_l = vec![0.0; n_fft];
+        let mut ola_r = vec![0.0; n_fft];
+        ifft_stereo_real_pair(
+            &inv,
+            &mut buf,
+            &mut scratch,
+            &spec_l,
+            &spec_r,
+            1.0 / n_fft as f64,
+            Some(&win),
+            &mut ola_l,
+            &mut ola_r,
+        );
+        let max_inv_err = (0..n_fft)
+            .map(|i| {
+                let w2 = win[i] * win[i];
+                (ola_l[i] - xl[i] * w2).abs().max((ola_r[i] - xr[i] * w2).abs())
+            })
+            .fold(0.0f64, f64::max);
+        assert!(max_inv_err < 1e-13, "stereo packed inv FFT error: {}", max_inv_err);
     }
 }

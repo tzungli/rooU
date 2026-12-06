@@ -19,6 +19,50 @@ MODELS_DIR = ROOT_DIR / "models"
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def convert_to_fp16_mixed(fp32_path: Path, out_path: Path, use_safe_blocklist: bool = True) -> Path:
+    import onnx
+    from onnxconverter_common import float16
+
+    if use_safe_blocklist:
+        block_list = list(dict.fromkeys([
+            *float16.DEFAULT_OP_BLOCK_LIST,
+            "LayerNormalization",
+            "InstanceNormalization",
+            "GroupNormalization",
+            "BatchNormalization",
+            "Softmax",
+            "Log",
+            "Sqrt",
+            "Pow",
+            "ReduceMean",
+            "ReduceSum",
+            "Div",
+            "Sin",
+            "Cos",
+            "Erf",
+            "Exp",
+        ]))
+    else:
+        block_list = list(float16.DEFAULT_OP_BLOCK_LIST)
+    model = onnx.load(str(fp32_path))
+    try:
+        model_fp16 = float16.convert_float_to_float16(
+            model,
+            keep_io_types=True,
+            op_block_list=block_list,
+            disable_shape_infer=False,
+        )
+    except Exception:
+        model_fp16 = float16.convert_float_to_float16(
+            model,
+            keep_io_types=True,
+            op_block_list=block_list,
+            disable_shape_infer=True,
+        )
+    onnx.save(model_fp16, str(out_path))
+    return out_path
+
+
 # ---------------------------------------------------------------------------
 # 1. AP-BWE (24 kHz -> 48 kHz, True Stereo via independent [1, 513, 129] runs)
 # ---------------------------------------------------------------------------
@@ -111,12 +155,13 @@ def export_ap_bwe() -> Path:
     model = ApBweCore(n_fft=1024, channels=512, layers=8).eval()
     model.load_state_dict(cleaned_sd, strict=True)
 
-    dummy_mag = torch.randn(1, 513, 129, dtype=torch.float32)
-    dummy_pha = torch.randn(1, 513, 129, dtype=torch.float32)
+    dummy_mag = torch.randn(2, 513, 129, dtype=torch.float32) * 0.2 - 3.0
+    dummy_pha = torch.randn(2, 513, 129, dtype=torch.float32)
     with torch.no_grad():
         ref_mag, ref_pr, ref_pi = model(dummy_mag, dummy_pha)
 
     out_path = MODELS_DIR / "ap_bwe_24k_48k.onnx"
+    # Static Batch=2 FP32 preserves full numerical precision and enables DirectML metacommand fusion.
     torch.onnx.export(
         model,
         (dummy_mag, dummy_pha),
@@ -136,12 +181,33 @@ def export_ap_bwe() -> Path:
         {"mag_nb": dummy_mag.numpy(), "pha_nb": dummy_pha.numpy()},
     )
     err = max(
-        np.max(np.abs(ort_out[0] - ref_mag.numpy())),
-        np.max(np.abs(ort_out[1] - ref_pr.numpy())),
-        np.max(np.abs(ort_out[2] - ref_pi.numpy())),
+        float(np.max(np.abs(ort_out[0] - ref_mag.numpy()))),
+        float(np.max(np.abs(ort_out[1] - ref_pr.numpy()))),
+        float(np.max(np.abs(ort_out[2] - ref_pi.numpy()))),
     )
-    print(f"[AP-BWE] Exported {out_path} ({out_path.stat().st_size / 1e6:.2f} MB), max_err={err:.3e}")
-    assert err < 1e-4, f"AP-BWE ONNX validation error too high: {err}"
+    print(f"[AP-BWE] Exported FP32 static B=2 {out_path} ({out_path.stat().st_size / 1e6:.2f} MB), cpu_max_err={err:.3e}")
+    assert err < 1e-4, f"AP-BWE ONNX CPU validation error too high: {err}"
+
+    if "DmlExecutionProvider" in ort.get_available_providers():
+        import time
+
+        so = ort.SessionOptions()
+        so.enable_mem_pattern = False
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        dml_sess = ort.InferenceSession(str(out_path), sess_options=so, providers=["DmlExecutionProvider"])
+        dml_out = dml_sess.run(None, {"mag_nb": dummy_mag.numpy(), "pha_nb": dummy_pha.numpy()})
+        dml_max = max(
+            float(np.max(np.abs(dml_out[0] - ref_mag.numpy()))),
+            float(np.max(np.abs(dml_out[1] - ref_pr.numpy()))),
+            float(np.max(np.abs(dml_out[2] - ref_pi.numpy()))),
+        )
+        for _ in range(3):
+            dml_sess.run(None, {"mag_nb": dummy_mag.numpy(), "pha_nb": dummy_pha.numpy()})
+        t0 = time.perf_counter()
+        dml_sess.run(None, {"mag_nb": dummy_mag.numpy(), "pha_nb": dummy_pha.numpy()})
+        ms = (time.perf_counter() - t0) * 1000.0
+        print(f"[AP-BWE] DirectML FP32 static B=2 max_err={dml_max:.3e} | stereo={ms:.2f} ms")
+        assert dml_max < 1e-3, f"AP-BWE DirectML validation error too high: {dml_max}"
     return out_path
 
 
@@ -367,22 +433,25 @@ def export_apollo() -> Path:
     print(f"[Apollo] Loaded state dict (real_missing={real_missing}, unexpected={unexpected})")
     assert not real_missing, f"Missing Apollo weights: {real_missing}"
 
-    dummy_re = torch.randn(1, 442, 101, dtype=torch.float32) * 0.1
-    dummy_im = torch.randn(1, 442, 101, dtype=torch.float32) * 0.1
+    dummy_re = torch.randn(2, 442, 101, dtype=torch.float32) * 0.1
+    dummy_im = torch.randn(2, 442, 101, dtype=torch.float32) * 0.1
     with torch.no_grad():
         ref_re, ref_im = model(dummy_re, dummy_im)
 
+    fp32_path = MODELS_DIR / "apollo_fp32_tmp.onnx"
     out_path = MODELS_DIR / "apollo.onnx"
     torch.onnx.export(
         model,
         (dummy_re, dummy_im),
-        str(out_path),
+        str(fp32_path),
         input_names=["spec_re", "spec_im"],
         output_names=["est_re", "est_im"],
         opset_version=17,
         do_constant_folding=True,
         dynamo=False,
     )
+    convert_to_fp16_mixed(fp32_path, out_path, use_safe_blocklist=True)
+    fp32_path.unlink(missing_ok=True)
 
     import onnxruntime as ort
 
@@ -391,25 +460,45 @@ def export_apollo() -> Path:
         None,
         {"spec_re": dummy_re.numpy(), "spec_im": dummy_im.numpy()},
     )
+    assert all(np.all(np.isfinite(o)) for o in ort_out), "Apollo CPU FP16 produced non-finite output"
     err = max(
-        np.max(np.abs(ort_out[0] - ref_re.numpy())),
-        np.max(np.abs(ort_out[1] - ref_im.numpy())),
+        float(np.max(np.abs(ort_out[0] - ref_re.numpy()))),
+        float(np.max(np.abs(ort_out[1] - ref_im.numpy()))),
     )
-    print(f"[Apollo] Exported {out_path} ({out_path.stat().st_size / 1e6:.2f} MB), cpu_max_err={err:.3e}")
-    assert err < 1e-4, f"Apollo ONNX CPU validation error too high: {err}"
+    mean_err = max(
+        float(np.mean(np.abs(ort_out[0] - ref_re.numpy()))),
+        float(np.mean(np.abs(ort_out[1] - ref_im.numpy()))),
+    )
+    print(f"[Apollo] Exported FP16 B=2 {out_path} ({out_path.stat().st_size / 1e6:.2f} MB), cpu_mean_err={mean_err:.3e}, cpu_max_err={err:.3e}")
+    assert mean_err < 5e-3, f"Apollo ONNX CPU validation error too high: {mean_err}"
 
     if "DmlExecutionProvider" in ort.get_available_providers():
-        dml_sess = ort.InferenceSession(str(out_path), providers=["DmlExecutionProvider"])
+        import time
+
+        so = ort.SessionOptions()
+        so.enable_mem_pattern = False
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        dml_sess = ort.InferenceSession(str(out_path), sess_options=so, providers=["DmlExecutionProvider"])
         dml_out = dml_sess.run(
             None,
             {"spec_re": dummy_re.numpy(), "spec_im": dummy_im.numpy()},
         )
-        dml_err = max(
-            np.max(np.abs(dml_out[0] - ort_out[0])),
-            np.max(np.abs(dml_out[1] - ort_out[1])),
+        assert all(np.all(np.isfinite(o)) for o in dml_out), "Apollo DirectML FP16 produced non-finite output"
+        dml_mean = max(
+            float(np.mean(np.abs(dml_out[0] - ref_re.numpy()))),
+            float(np.mean(np.abs(dml_out[1] - ref_im.numpy()))),
         )
-        print(f"[Apollo] DirectML vs CPU max_err={dml_err:.3e}")
-        assert dml_err < 1e-3, f"Apollo DirectML validation error too high: {dml_err}"
+        dml_err = max(
+            float(np.max(np.abs(dml_out[0] - ref_re.numpy()))),
+            float(np.max(np.abs(dml_out[1] - ref_im.numpy()))),
+        )
+        for _ in range(3):
+            dml_sess.run(None, {"spec_re": dummy_re.numpy(), "spec_im": dummy_im.numpy()})
+        t0 = time.perf_counter()
+        dml_sess.run(None, {"spec_re": dummy_re.numpy(), "spec_im": dummy_im.numpy()})
+        ms = (time.perf_counter() - t0) * 1000.0
+        print(f"[Apollo] DirectML FP16 B=2 mean_err={dml_mean:.3e}, max_err={dml_err:.3e} | stereo={ms:.2f} ms")
+        assert dml_mean < 5e-3, f"Apollo DirectML validation error too high: {dml_mean}"
 
     return out_path
 
@@ -666,6 +755,7 @@ class UniverSRStepWrapper(nn.Module):
         self.hf_start = core.total_freq_bins - core.hr_freq_bins
 
     def forward(self, x_t: torch.Tensor, t: torch.Tensor, y_cond: torch.Tensor) -> torch.Tensor:
+        b = y_cond.shape[0]
         pe_high = self.core.freq_pos_enc()[self.hf_start :, :]
         sr_emb = self.core.sr_embedder.weight[self.sr_idx : self.sr_idx + 1]
         sr_proj = self.core.sr_projector(sr_emb)
@@ -676,7 +766,7 @@ class UniverSRStepWrapper(nn.Module):
         bh = bh.transpose(0, 1).unsqueeze(0).unsqueeze(-1)
 
         y_uncond = self.core.uncond_emb.reshape(1, self.core.cond_dim, 1, 1).expand(
-            1, self.core.cond_dim, 1, y_cond.shape[-1]
+            b, self.core.cond_dim, 1, y_cond.shape[-1]
         )
         y_pair = torch.cat([y_cond, y_uncond], dim=0)
         x_pair = torch.cat([x_t, x_t], dim=0)
@@ -694,8 +784,7 @@ class UniverSRStepWrapper(nn.Module):
         for dec in self.core.decoders:
             h = dec(h + skips.pop(), t_embed)
         v_pair = self.core.final_conv(h + skips.pop())
-        v_cond = v_pair[0:1]
-        v_uncond = v_pair[1:2]
+        v_cond, v_uncond = torch.chunk(v_pair, 2, dim=0)
         return (1.0 - self.guidance_scale) * v_uncond + self.guidance_scale * v_cond
 
 
@@ -714,15 +803,16 @@ def export_universr() -> tuple[Path, Path]:
     cond_mod = UniverSRCondWrapper(core).eval()
     step_mod = UniverSRStepWrapper(core, guidance_scale=1.5).eval()
 
-    dummy_y = torch.randn(1, 2, 256, 64, dtype=torch.float32) * 0.2
-    dummy_x = torch.randn(1, 2, 432, 64, dtype=torch.float32)
-    dummy_t = torch.tensor([0.25], dtype=torch.float32)
+    dummy_y = torch.randn(2, 2, 256, 64, dtype=torch.float32) * 0.2
+    dummy_x = torch.randn(2, 2, 432, 64, dtype=torch.float32)
+    dummy_t = torch.tensor([0.25, 0.25], dtype=torch.float32)
     with torch.no_grad():
         ref_cond = cond_mod(dummy_y)
         ref_v = step_mod(dummy_x, dummy_t, ref_cond)
 
     cond_path = MODELS_DIR / "universr_cond.onnx"
     step_path = MODELS_DIR / "universr_step.onnx"
+    # Static Batch=2 FP32 avoids DirectML FP16 NaN on quiet/sparse inputs while cutting stereo latency.
     torch.onnx.export(
         cond_mod,
         (dummy_y,),
@@ -748,14 +838,18 @@ def export_universr() -> tuple[Path, Path]:
 
     c_cpu = ort.InferenceSession(str(cond_path), providers=["CPUExecutionProvider"])
     c_out = c_cpu.run(None, {"y_lr": dummy_y.numpy()})[0]
+    assert np.all(np.isfinite(c_out)), "UniverSR cond CPU FP32 produced non-finite output"
+    c_mean_err = float(np.mean(np.abs(c_out - ref_cond.numpy())))
     c_err = float(np.max(np.abs(c_out - ref_cond.numpy())))
 
     s_cpu = ort.InferenceSession(str(step_path), providers=["CPUExecutionProvider"])
-    s_out = s_cpu.run(None, {"x_t": dummy_x.numpy(), "t": dummy_t.numpy(), "y_cond": c_out})[0]
+    s_out = s_cpu.run(None, {"x_t": dummy_x.numpy(), "t": dummy_t.numpy(), "y_cond": ref_cond.numpy()})[0]
+    assert np.all(np.isfinite(s_out)), "UniverSR step CPU FP32 produced non-finite output"
+    s_mean_err = float(np.mean(np.abs(s_out - ref_v.numpy())))
     s_err = float(np.max(np.abs(s_out - ref_v.numpy())))
     print(
-        f"[UniverSR] Exported {cond_path.name} ({cond_path.stat().st_size / 1e6:.2f} MB, cpu_err={c_err:.3e}) "
-        f"+ {step_path.name} ({step_path.stat().st_size / 1e6:.2f} MB, cpu_err={s_err:.3e})"
+        f"[UniverSR] Exported static B=2 {cond_path.name} FP32 ({cond_path.stat().st_size / 1e6:.2f} MB, mean={c_mean_err:.3e}, max={c_err:.3e}) "
+        f"+ {step_path.name} FP32 ({step_path.stat().st_size / 1e6:.2f} MB, mean={s_mean_err:.3e}, max={s_err:.3e})"
     )
     assert c_err < 1e-4 and s_err < 1e-4, f"CPU validation failed: {c_err}, {s_err}"
 
@@ -768,25 +862,29 @@ def export_universr() -> tuple[Path, Path]:
         c_dml = ort.InferenceSession(str(cond_path), sess_options=so, providers=["DmlExecutionProvider"])
         s_dml = ort.InferenceSession(str(step_path), sess_options=so, providers=["DmlExecutionProvider"])
         cd_out = c_dml.run(None, {"y_lr": dummy_y.numpy()})[0]
-        sd_out = s_dml.run(None, {"x_t": dummy_x.numpy(), "t": dummy_t.numpy(), "y_cond": cd_out})[0]
-        cd_err = float(np.max(np.abs(cd_out - c_out)))
-        sd_err = float(np.max(np.abs(sd_out - s_out)))
+        sd_out = s_dml.run(None, {"x_t": dummy_x.numpy(), "t": dummy_t.numpy(), "y_cond": ref_cond.numpy()})[0]
+        assert np.all(np.isfinite(cd_out)) and np.all(np.isfinite(sd_out)), "UniverSR DirectML produced non-finite output"
+        quiet_y = np.full((2, 2, 256, 64), 0.01, dtype=np.float32)
+        cd_quiet = c_dml.run(None, {"y_lr": quiet_y})[0]
+        assert np.all(np.isfinite(cd_quiet)), "UniverSR cond DirectML produced non-finite output on quiet_0.01"
+        cd_err = float(np.max(np.abs(cd_out - ref_cond.numpy())))
+        sd_err = float(np.max(np.abs(sd_out - ref_v.numpy())))
 
-        # Warmup + measure 1x cond + 4x step
+        # Warmup + measure 1x cond + 4x step (2-step Midpoint True Stereo static B=2)
         for _ in range(2):
             cd_out = c_dml.run(None, {"y_lr": dummy_y.numpy()})[0]
             for st in range(4):
-                t_arr = np.array([st * 0.25], dtype=np.float32)
+                t_arr = np.array([st * 0.25, st * 0.25], dtype=np.float32)
                 s_dml.run(None, {"x_t": dummy_x.numpy(), "t": t_arr, "y_cond": cd_out})
         t0 = time.perf_counter()
         cd_out = c_dml.run(None, {"y_lr": dummy_y.numpy()})[0]
         for st in range(4):
-            t_arr = np.array([st * 0.25], dtype=np.float32)
+            t_arr = np.array([st * 0.25, st * 0.25], dtype=np.float32)
             s_dml.run(None, {"x_t": dummy_x.numpy(), "t": t_arr, "y_cond": cd_out})
         ms = (time.perf_counter() - t0) * 1000.0
         print(
-            f"[UniverSR] DirectML vs CPU cond_err={cd_err:.3e}, step_err={sd_err:.3e} | "
-            f"4-step 1ch={ms:.2f} ms (True Stereo ~{ms * 2:.2f} ms)"
+            f"[UniverSR] DirectML static B=2 cond_max={cd_err:.3e}, "
+            f"step_max={sd_err:.3e} | quiet_0.01=finite | 2-step Midpoint True Stereo={ms:.2f} ms"
         )
         assert cd_err < 1e-3 and sd_err < 1e-3, f"DirectML error too high: {cd_err}, {sd_err}"
 
