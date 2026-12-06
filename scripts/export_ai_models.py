@@ -339,8 +339,12 @@ class ApolloCore(nn.Module):
 
 
 def export_apollo() -> Path:
-    print("[Apollo] Downloading pytorch_model.bin ...")
-    ckpt_path = hf_hub_download(repo_id="JusperLee/Apollo", filename="pytorch_model.bin")
+    print("[Apollo] Downloading Lew Universal weights (patriotyk/Apollo weights/apollo_model_uni.ckpt) ...")
+    ckpt_path = hf_hub_download(
+        repo_id="patriotyk/Apollo",
+        repo_type="space",
+        filename="weights/apollo_model_uni.ckpt",
+    )
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if isinstance(ckpt, dict) and "state_dict" in ckpt:
         raw_sd = ckpt["state_dict"]
@@ -357,7 +361,7 @@ def export_apollo() -> Path:
             continue
         cleaned_sd[nk] = v
 
-    model = ApolloCore(sr=44100, win_ms=20, feature_dim=256, layer=6).eval()
+    model = ApolloCore(sr=44100, win_ms=20, feature_dim=384, layer=6).eval()
     missing, unexpected = model.load_state_dict(cleaned_sd, strict=False)
     real_missing = [k for k in missing if not (k.endswith(".cos_freq") or k.endswith(".sin_freq") or k.endswith(".reverse_sign"))]
     print(f"[Apollo] Loaded state dict (real_missing={real_missing}, unexpected={unexpected})")
@@ -652,11 +656,12 @@ class UniverSRCondWrapper(nn.Module):
 
 
 class UniverSRStepWrapper(nn.Module):
-    """Single ODE velocity step: (x_t [1,2,432,64], t [1], y_cond [1,384,1,64]) -> v [1,2,432,64]."""
+    """Single ODE velocity step with CFG (guidance_scale=1.5): (x_t, t, y_cond) -> v."""
 
-    def __init__(self, core: UniverSRConvNeXtUNetCond):
+    def __init__(self, core: UniverSRConvNeXtUNetCond, guidance_scale: float = 1.5):
         super().__init__()
         self.core = core
+        self.guidance_scale = guidance_scale
         self.sr_idx = core.sr_to_idx[24]
         self.hf_start = core.total_freq_bins - core.hr_freq_bins
 
@@ -669,10 +674,17 @@ class UniverSRStepWrapper(nn.Module):
         gh, bh = fp_hi[:, : self.core.cond_dim], fp_hi[:, self.core.cond_dim :]
         gh = gh.transpose(0, 1).unsqueeze(0).unsqueeze(-1)
         bh = bh.transpose(0, 1).unsqueeze(0).unsqueeze(-1)
-        spatial_cond = y_cond * gh + bh
 
-        t_embed = self.core.time_embedder(t) + sr_proj
-        h = torch.cat([x_t, spatial_cond], dim=1)
+        y_uncond = self.core.uncond_emb.reshape(1, self.core.cond_dim, 1, 1).expand(
+            1, self.core.cond_dim, 1, y_cond.shape[-1]
+        )
+        y_pair = torch.cat([y_cond, y_uncond], dim=0)
+        x_pair = torch.cat([x_t, x_t], dim=0)
+        t_pair = torch.cat([t, t], dim=0)
+
+        spatial_cond = y_pair * gh + bh
+        t_embed = self.core.time_embedder(t_pair) + sr_proj
+        h = torch.cat([x_pair, spatial_cond], dim=1)
         h = self.core.init_conv(h)
         skips = [h]
         for enc in self.core.encoders:
@@ -681,7 +693,10 @@ class UniverSRStepWrapper(nn.Module):
         h = self.core.midcoder(h, t_embed)
         for dec in self.core.decoders:
             h = dec(h + skips.pop(), t_embed)
-        return self.core.final_conv(h + skips.pop())
+        v_pair = self.core.final_conv(h + skips.pop())
+        v_cond = v_pair[0:1]
+        v_uncond = v_pair[1:2]
+        return (1.0 - self.guidance_scale) * v_uncond + self.guidance_scale * v_cond
 
 
 def export_universr() -> tuple[Path, Path]:
@@ -697,7 +712,7 @@ def export_universr() -> tuple[Path, Path]:
     print(f"[UniverSR] Loaded state dict (missing={missing}, unexpected={unexpected})")
 
     cond_mod = UniverSRCondWrapper(core).eval()
-    step_mod = UniverSRStepWrapper(core).eval()
+    step_mod = UniverSRStepWrapper(core, guidance_scale=1.5).eval()
 
     dummy_y = torch.randn(1, 2, 256, 64, dtype=torch.float32) * 0.2
     dummy_x = torch.randn(1, 2, 432, 64, dtype=torch.float32)

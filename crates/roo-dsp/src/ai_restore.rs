@@ -43,7 +43,7 @@ const UNIVERSR_HF_START: usize = 80;
 const UNIVERSR_COND_DIM: usize = 384;
 const UNIVERSR_ALPHA: f64 = 0.2;
 const UNIVERSR_COMP_EPS: f64 = 1e-4;
-pub const DEFAULT_UNIVERSR_STEPS: u8 = 4;
+pub const DEFAULT_UNIVERSR_STEPS: u8 = 2;
 
 const MODEL_FILES_EMPTY: &[(&str, &str)] = &[];
 const MODEL_FILES_APBWE: &[(&str, &str)] = &[(
@@ -80,7 +80,7 @@ const MODEL_FILES_HYBRID: &[(&str, &str)] = &[
 ];
 
 pub fn normalize_universr_steps(steps: u8) -> u8 {
-    if matches!(steps, 2 | 4 | 8) {
+    if matches!(steps, 2 | 4) {
         steps
     } else {
         DEFAULT_UNIVERSR_STEPS
@@ -1202,6 +1202,8 @@ struct UniverSrEngine {
     y_lr: Vec<f32>,
     y_cond: Vec<f32>,
     x_cur: Vec<f32>,
+    x_mid: Vec<f32>,
+    v_buf: Vec<f32>,
     orig_re: Vec<f64>,
     orig_im: Vec<f64>,
     ola_48k: Vec<f64>,
@@ -1342,6 +1344,8 @@ impl UniverSrEngine {
                 y_lr: vec![0.0; y_len],
                 y_cond: vec![0.0; cond_len],
                 x_cur: vec![0.0; x_len],
+                x_mid: vec![0.0; x_len],
+                v_buf: vec![0.0; x_len],
                 orig_re: vec![0.0; UNIVERSR_BINS * UNIVERSR_FRAMES],
                 orig_im: vec![0.0; UNIVERSR_BINS * UNIVERSR_FRAMES],
                 ola_48k: vec![0.0; padded_len],
@@ -1350,6 +1354,45 @@ impl UniverSrEngine {
             },
             backend,
         ))
+    }
+
+    fn run_step_velocity(&mut self, use_mid: bool, t_scalar: f32) -> bool {
+        let t_arr = [t_scalar];
+        let x_slice = if use_mid {
+            self.x_mid.as_slice()
+        } else {
+            self.x_cur.as_slice()
+        };
+        let Ok(tx) = TensorRef::from_array_view((
+            [1usize, 2, UNIVERSR_HR_BINS, UNIVERSR_FRAMES],
+            x_slice,
+        )) else {
+            return false;
+        };
+        let Ok(tt) = TensorRef::from_array_view(([1usize], t_arr.as_slice())) else {
+            return false;
+        };
+        let Ok(tc) = TensorRef::from_array_view((
+            [1usize, UNIVERSR_COND_DIM, 1, UNIVERSR_FRAMES],
+            self.y_cond.as_slice(),
+        )) else {
+            return false;
+        };
+        let Ok(step_out) = self
+            .step_session
+            .run(ort::inputs!["x_t" => tx, "t" => tt, "y_cond" => tc])
+        else {
+            return false;
+        };
+        let Ok((_, vel)) = step_out["v"].try_extract_tensor::<f32>() else {
+            return false;
+        };
+        let v_len = self.v_buf.len();
+        if vel.len() < v_len {
+            return false;
+        }
+        self.v_buf.copy_from_slice(&vel[..v_len]);
+        true
     }
 
     fn process_channel(&mut self, orig_in: &[f64], win: &[f64], ola: &mut [f64]) {
@@ -1460,55 +1503,31 @@ impl UniverSrEngine {
         }
 
         let dt = 1.0_f32 / (self.steps as f32);
+        let half_dt = 0.5_f32 * dt;
         for step_idx in 0..self.steps {
-            let t_arr = [step_idx as f32 * dt];
-            let Ok(tx) = TensorRef::from_array_view((
-                [1usize, 2, UNIVERSR_HR_BINS, UNIVERSR_FRAMES],
-                self.x_cur.as_slice(),
-            )) else {
-                for i in 0..n_in {
-                    ola[i] += orig_in[i] * win[i];
-                }
-                return;
-            };
-            let Ok(tt) = TensorRef::from_array_view(([1usize], t_arr.as_slice())) else {
-                for i in 0..n_in {
-                    ola[i] += orig_in[i] * win[i];
-                }
-                return;
-            };
-            let Ok(tc) = TensorRef::from_array_view((
-                [1usize, UNIVERSR_COND_DIM, 1, UNIVERSR_FRAMES],
-                self.y_cond.as_slice(),
-            )) else {
-                for i in 0..n_in {
-                    ola[i] += orig_in[i] * win[i];
-                }
-                return;
-            };
-            let Ok(step_out) = self
-                .step_session
-                .run(ort::inputs!["x_t" => tx, "t" => tt, "y_cond" => tc])
-            else {
-                for i in 0..n_in {
-                    ola[i] += orig_in[i] * win[i];
-                }
-                return;
-            };
-            let Ok((_, vel)) = step_out["v"].try_extract_tensor::<f32>() else {
-                for i in 0..n_in {
-                    ola[i] += orig_in[i] * win[i];
-                }
-                return;
-            };
-            if vel.len() < self.x_cur.len() {
+            let t0 = step_idx as f32 * dt;
+            if !self.run_step_velocity(false, t0) {
                 for i in 0..n_in {
                     ola[i] += orig_in[i] * win[i];
                 }
                 return;
             }
-            for (x, &v) in self.x_cur.iter_mut().zip(vel.iter()) {
-                *x += dt * v;
+            for ((mid, &x), &k1) in self
+                .x_mid
+                .iter_mut()
+                .zip(self.x_cur.iter())
+                .zip(self.v_buf.iter())
+            {
+                *mid = x + half_dt * k1;
+            }
+            if !self.run_step_velocity(true, t0 + half_dt) {
+                for i in 0..n_in {
+                    ola[i] += orig_in[i] * win[i];
+                }
+                return;
+            }
+            for (x, &k2) in self.x_cur.iter_mut().zip(self.v_buf.iter()) {
+                *x += dt * k2;
             }
         }
 
@@ -2111,16 +2130,24 @@ mod tests {
 
         // Warmup + timed 1.0s segment (2 * 44100 - overlap samples yields 2 hops)
         let n = 44_100 + 33_075;
+        // Broadband multi-tone music-like test signal (110 Hz .. 8 kHz)
+        let freqs = [110.0, 220.0, 440.0, 660.0, 1000.0, 1500.0, 2200.0, 3300.0, 5000.0, 8000.0];
         let in_l: Vec<f64> = (0..n)
             .map(|i| {
                 let t = i as f64 / 44_100.0;
-                0.30 * (2.0 * PI * 1000.0 * t).sin() + 0.20 * (2.0 * PI * 4200.0 * t).sin()
+                freqs
+                    .iter()
+                    .map(|&f| 0.08 * (2.0 * PI * f * t + f * 0.01).sin())
+                    .sum::<f64>()
             })
             .collect();
         let in_r: Vec<f64> = (0..n)
             .map(|i| {
                 let t = i as f64 / 44_100.0;
-                0.24 * (2.0 * PI * 1000.0 * t).sin() + 0.15 * (2.0 * PI * 5800.0 * t).sin()
+                freqs
+                    .iter()
+                    .map(|&f| 0.06 * (2.0 * PI * f * t + f * 0.01).sin())
+                    .sum::<f64>()
             })
             .collect();
 
@@ -2141,7 +2168,7 @@ mod tests {
             let mut c_sum = 0.0;
             let mut s_sum = 0.0;
             for (idx, &v) in sig.iter().enumerate() {
-                let ph = 2.0 * PI * 1000.0 * (start_idx + idx) as f64 / 44_100.0;
+                let ph = 2.0 * PI * 1000.0 * (start_idx + idx) as f64 / 44_100.0 + 10.0;
                 c_sum += v * ph.cos();
                 s_sum += v * ph.sin();
             }
@@ -2161,16 +2188,20 @@ mod tests {
             rms_l
         );
         assert!(
-            (amp_l - 0.30).abs() < 0.05,
-            "Apollo L 1kHz corrupted (got {:.4}, expected ~0.30)",
+            (amp_l - 0.08).abs() < 0.02,
+            "Apollo L 1kHz corrupted (got {:.4}, expected ~0.08)",
             amp_l
         );
         assert!(
-            (amp_r - 0.24).abs() < 0.05,
-            "Apollo R 1kHz corrupted (got {:.4}, expected ~0.24)",
+            (amp_r - 0.06).abs() < 0.02,
+            "Apollo R 1kHz corrupted (got {:.4}, expected ~0.06)",
             amp_r
         );
-        assert!(rms_l > 0.18, "Apollo output volume collapsed: RMS={:.4}", rms_l);
+        assert!(
+            (rms_l - 0.179).abs() < 0.03,
+            "Apollo output RMS mismatch: {:.4}",
+            rms_l
+        );
     }
 
     #[test]
@@ -2180,7 +2211,7 @@ mod tests {
             "universr_cond.onnx + universr_step.onnx missing"
         );
         let mut restorer =
-            AiAudioRestorer::new_with_model_and_steps(44_100, AiRestoreModel::UniverSr, 4)
+            AiAudioRestorer::new_with_model_and_steps(44_100, AiRestoreModel::UniverSr, 2)
                 .expect("UniverSR ONNX should load");
         assert_eq!(restorer.model(), AiRestoreModel::UniverSr);
 
@@ -2254,23 +2285,30 @@ mod tests {
         let mut restorer = AiAudioRestorer::new_with_model_and_steps(
             44_100,
             AiRestoreModel::HybridApolloUniversr,
-            4,
+            2,
         )
         .expect("Hybrid Apollo+UniverSR should load");
         assert_eq!(restorer.model(), AiRestoreModel::HybridApolloUniversr);
 
         // 2.5s @ 44.1 kHz ensures both Apollo (stage1) and UniverSR (stage2) emit steady-state hops
         let n = 110_250usize;
+        let freqs = [110.0, 220.0, 440.0, 660.0, 1000.0, 1500.0, 2200.0, 3300.0, 5000.0, 8000.0];
         let in_l: Vec<f64> = (0..n)
             .map(|i| {
                 let t = i as f64 / 44_100.0;
-                0.30 * (2.0 * PI * 1000.0 * t).sin() + 0.18 * (2.0 * PI * 4800.0 * t).sin()
+                freqs
+                    .iter()
+                    .map(|&f| 0.08 * (2.0 * PI * f * t + f * 0.01).sin())
+                    .sum::<f64>()
             })
             .collect();
         let in_r: Vec<f64> = (0..n)
             .map(|i| {
                 let t = i as f64 / 44_100.0;
-                0.24 * (2.0 * PI * 1000.0 * t).sin() + 0.15 * (2.0 * PI * 5600.0 * t).sin()
+                freqs
+                    .iter()
+                    .map(|&f| 0.06 * (2.0 * PI * f * t + f * 0.01).sin())
+                    .sum::<f64>()
             })
             .collect();
 
@@ -2296,7 +2334,7 @@ mod tests {
             let mut c_sum = 0.0;
             let mut s_sum = 0.0;
             for (idx, &v) in sig.iter().enumerate() {
-                let ph = 2.0 * PI * 1000.0 * (start_idx + idx) as f64 / 44_100.0;
+                let ph = 2.0 * PI * 1000.0 * (start_idx + idx) as f64 / 44_100.0 + 10.0;
                 c_sum += v * ph.cos();
                 s_sum += v * ph.sin();
             }
@@ -2312,12 +2350,12 @@ mod tests {
             amp_r
         );
         assert!(
-            (amp_l - 0.30).abs() < 0.05,
+            (amp_l - 0.08).abs() < 0.02,
             "Hybrid L 1kHz mismatch: {}",
             amp_l
         );
         assert!(
-            (amp_r - 0.24).abs() < 0.05,
+            (amp_r - 0.06).abs() < 0.02,
             "Hybrid R 1kHz mismatch: {}",
             amp_r
         );
@@ -2350,8 +2388,8 @@ mod tests {
         );
         assert_eq!(normalize_universr_steps(2), 2);
         assert_eq!(normalize_universr_steps(4), 4);
-        assert_eq!(normalize_universr_steps(8), 8);
-        assert_eq!(normalize_universr_steps(99), 4);
+        assert_eq!(normalize_universr_steps(8), 2);
+        assert_eq!(normalize_universr_steps(99), 2);
         let dir = default_external_models_dir();
         assert!(dir.ends_with("models"));
     }

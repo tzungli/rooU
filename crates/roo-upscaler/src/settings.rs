@@ -133,7 +133,7 @@ mod tests {
             dsp_enabled: true,
             ai_restore_enabled: true,
             ai_restore_model: AiRestoreModel::Apollo,
-            universr_steps: 8,
+            universr_steps: 4,
             target_format: TargetFormat::Dsd128Native,
             selected_filter_id: "gauss-long".to_string(),
             headroom_db: -6.0,

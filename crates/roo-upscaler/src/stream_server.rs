@@ -25,6 +25,15 @@ const HEAD_CACHE_CAP: usize = 64 * STREAM_ALIGN_LCM;
 const STREAM_CHUNK_BYTES: usize = 2 * STREAM_ALIGN_LCM;
 const DEFAULT_COVER_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamKind {
     Wav24 { rate: u32 },
@@ -311,6 +320,13 @@ impl StreamServer {
         *self.state.active_cover.write().unwrap() = next;
     }
 
+    pub fn cover_path_for(&self, token: &str) -> String {
+        let guard = self.state.active_cover.read().unwrap();
+        let hash = fnv1a_64(&guard.0);
+        let ext = if guard.1 == "image/jpeg" { "jpg" } else { "png" };
+        format!("/cover/{}-{:016x}.{}", token, hash, ext)
+    }
+
     pub fn create_stream(&self, kind: StreamKind, max_ring_bytes: usize) -> Arc<LiveHttpStream> {
         let id = self.seq.fetch_add(1, Ordering::Relaxed);
         let token = format!("s-{}", id);
@@ -457,6 +473,9 @@ async fn handle_cover_request(method: Method, State(state): State<ServerState>) 
         resp_headers.insert(header::CONTENT_LENGTH, len_val);
     }
     resp_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(etag_val) = HeaderValue::from_str(&format!("\"{:016x}\"", fnv1a_64(&bytes))) {
+        resp_headers.insert(header::ETAG, etag_val);
+    }
     resp_headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
@@ -738,12 +757,16 @@ mod tests {
     fn test_http_server_serves_default_and_custom_cover_art() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let server = StreamServer::start(&rt, 0).unwrap();
-        let url = format!("http://127.0.0.1:{}/cover/s-1", server.port());
+        let default_path = server.cover_path_for("s-1");
+        assert!(default_path.starts_with("/cover/s-1-"));
+        assert!(default_path.ends_with(".png"));
+        let url = format!("http://127.0.0.1:{}{}", server.port(), default_path);
 
         rt.block_on(async {
             let client = reqwest::Client::new();
             let resp = client.get(&url).send().await.unwrap();
             assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            assert!(resp.headers().get("etag").is_some());
             assert_eq!(
                 resp.headers()
                     .get("content-type")
@@ -755,8 +778,14 @@ mod tests {
 
             let custom_jpg = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x11, 0x22];
             server.set_cover_art(Some((custom_jpg.clone(), "image/jpeg")));
-            let resp2 = client.get(&url).send().await.unwrap();
+            let jpg_path = server.cover_path_for("s-1");
+            assert_ne!(jpg_path, default_path);
+            assert!(jpg_path.ends_with(".jpg"));
+            let jpg_url = format!("http://127.0.0.1:{}{}", server.port(), jpg_path);
+
+            let resp2 = client.get(&jpg_url).send().await.unwrap();
             assert_eq!(resp2.status(), reqwest::StatusCode::OK);
+            assert!(resp2.headers().get("etag").is_some());
             assert_eq!(
                 resp2
                     .headers()
@@ -768,7 +797,10 @@ mod tests {
             assert_eq!(got.as_ref(), custom_jpg.as_slice());
 
             server.set_cover_art(None);
-            let resp3 = client.get(&url).send().await.unwrap();
+            let reset_path = server.cover_path_for("s-1");
+            assert_eq!(reset_path, default_path);
+            let reset_url = format!("http://127.0.0.1:{}{}", server.port(), reset_path);
+            let resp3 = client.get(&reset_url).send().await.unwrap();
             assert_eq!(
                 resp3
                     .headers()

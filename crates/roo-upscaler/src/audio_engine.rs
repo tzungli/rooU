@@ -258,6 +258,7 @@ pub enum TargetFormat {
     Native,
     Pcm96k,
     Pcm192k,
+    Pcm384k,
     Dsd64Dop,
     Dsd64Native,
     Dsd128Native,
@@ -266,10 +267,11 @@ pub enum TargetFormat {
 }
 
 impl TargetFormat {
-    pub const ALL: [TargetFormat; 8] = [
+    pub const ALL: [TargetFormat; 9] = [
         TargetFormat::Native,
         TargetFormat::Pcm96k,
         TargetFormat::Pcm192k,
+        TargetFormat::Pcm384k,
         TargetFormat::Dsd64Dop,
         TargetFormat::Dsd64Native,
         TargetFormat::Dsd128Native,
@@ -282,6 +284,7 @@ impl TargetFormat {
             Self::Native => "原音直出 (1x)",
             Self::Pcm96k => "PCM 2x (88.2 / 96 kHz)",
             Self::Pcm192k => "PCM 4x (176.4 / 192 kHz)",
+            Self::Pcm384k => "PCM 8x (352.8 / 384 kHz)",
             Self::Dsd64Dop => "DSD64 (DoP)",
             Self::Dsd64Native => "DSD64",
             Self::Dsd128Native => "DSD128",
@@ -331,6 +334,7 @@ impl TargetFormat {
                 Self::Native => (false, 44_100, String::new()),
                 Self::Pcm96k => (true, 96_000, String::new()),
                 Self::Pcm192k => (true, 192_000, String::new()),
+                Self::Pcm384k => (true, 384_000, String::new()),
                 Self::Dsd64Dop | Self::Dsd64Native => (true, 352_800, "dsd64".to_string()),
                 Self::Dsd128Native => (true, 352_800, "dsd128".to_string()),
                 Self::Dsd256Native => (true, 352_800, "dsd256".to_string()),
@@ -1596,10 +1600,10 @@ impl<'a> UpscalePump<'a> {
                         .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
                         .unwrap_or_else(|| {
                             format!(
-                                "http://{}:{}/cover/{}",
+                                "http://{}:{}{}",
                                 lan_ip,
                                 self.stream_server.port(),
-                                live.token
+                                self.stream_server.cover_path_for(&live.token)
                             )
                         });
 
@@ -2493,15 +2497,26 @@ mod tests {
         assert_eq!(cfg_native_ai.ai_restore_model, AiRestoreModel::Apollo);
         assert_eq!(cfg_native_ai.dither_type, DitherType::Tpdf);
 
-        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, true, AiRestoreModel::ApBwe, 8, "gauss-long", -1.5, 5, false, DitherType::NoiseShaped);
+        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, true, AiRestoreModel::ApBwe, 4, "gauss-long", -1.5, 5, false, DitherType::NoiseShaped);
         assert!(cfg_pcm.enabled);
         assert!(cfg_pcm.ai_restore_enabled);
         assert_eq!(cfg_pcm.ai_restore_model, AiRestoreModel::ApBwe);
-        assert_eq!(cfg_pcm.universr_steps, 8);
+        assert_eq!(cfg_pcm.universr_steps, 4);
         assert_eq!(cfg_pcm.target_rate, 192_000);
         assert_eq!(cfg_pcm.dsd_mode, "");
         assert_eq!(cfg_pcm.filter_name, "gauss-long");
         assert_eq!(cfg_pcm.dither_type, DitherType::NoiseShaped);
+
+        assert_eq!(TargetFormat::Pcm384k.label(), "PCM 8x (352.8 / 384 kHz)");
+        assert!(!TargetFormat::Pcm384k.is_dsd());
+        assert!(!TargetFormat::Pcm384k.is_native_dsd());
+        assert!(!TargetFormat::Pcm384k.is_dop());
+        let cfg_pcm8x = TargetFormat::Pcm384k.to_dsp_config(true, false, AiRestoreModel::FlashSr, 2, "precise-linear", -3.0, 5, false, DitherType::Gauss);
+        assert!(cfg_pcm8x.enabled);
+        assert_eq!(cfg_pcm8x.target_rate, 384_000);
+        assert_eq!(cfg_pcm8x.dsd_mode, "");
+        assert_eq!(RealtimeDspPipeline::compute_rates(44_100, &cfg_pcm8x), (352_800, 0, 8, false));
+        assert_eq!(RealtimeDspPipeline::compute_rates(48_000, &cfg_pcm8x), (384_000, 0, 8, false));
 
         let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, "poly-ext2", -3.0, 5, false, DitherType::Gauss);
         assert!(cfg_dsd_dop.enabled);
@@ -2531,7 +2546,7 @@ mod tests {
 
         let cfg_dsd512 = TargetFormat::Dsd512Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 99, "poly-ext2", -3.0, 75, true, DitherType::None);
         assert_eq!(cfg_dsd512.dsd_mode, "dsd512");
-        assert_eq!(cfg_dsd512.universr_steps, 4);
+        assert_eq!(cfg_dsd512.universr_steps, 2);
         assert_eq!(cfg_dsd512.dsd_order, 75);
         assert!(cfg_dsd512.dsd_48k);
         assert_eq!(cfg_dsd512.dither_type, DitherType::None);

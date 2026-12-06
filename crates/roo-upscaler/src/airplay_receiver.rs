@@ -29,6 +29,7 @@ use symphonia::core::codecs::{CodecParameters, Decoder, DecoderOptions, CODEC_TY
 use symphonia::core::formats::Packet;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::watch;
 
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 
@@ -578,6 +579,60 @@ impl AirPlayReceiverController {
     }
 }
 
+async fn wait_for_stop(stop_rx: &mut watch::Receiver<bool>) {
+    if *stop_rx.borrow() {
+        return;
+    }
+    loop {
+        if stop_rx.changed().await.is_err() || *stop_rx.borrow() {
+            break;
+        }
+    }
+}
+
+fn configure_rtsp_tcp_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    let _ = sock.set_keepalive(true);
+    let _ = sock.set_tcp_keepalive(&keepalive);
+}
+
+pub fn parse_transport_ports(transport: &str) -> (Option<u16>, Option<u16>) {
+    let mut control_port = None;
+    let mut timing_port = None;
+    for part in transport.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("control_port") {
+                control_port = v.trim().parse::<u16>().ok();
+            } else if key.eq_ignore_ascii_case("timing_port") {
+                timing_port = v.trim().parse::<u16>().ok();
+            }
+        }
+    }
+    (control_port, timing_port)
+}
+
+fn write_ntp_timestamp(dst: &mut [u8], now: Duration) {
+    let ntp_sec = (now.as_secs() + 2_208_988_800) as u32;
+    let ntp_frac = ((now.subsec_nanos() as u64) << 32) / 1_000_000_000;
+    dst[0..4].copy_from_slice(&ntp_sec.to_be_bytes());
+    dst[4..8].copy_from_slice(&(ntp_frac as u32).to_be_bytes());
+}
+
+pub fn build_ntp_timing_request_packet(now: Duration) -> [u8; 32] {
+    let mut pkt = [0u8; 32];
+    pkt[0] = 0x80;
+    pkt[1] = 0xD2;
+    pkt[2] = 0x00;
+    pkt[3] = 0x07;
+    write_ntp_timestamp(&mut pkt[24..32], now);
+    pkt
+}
+
 async fn bind_rtsp_listener() -> Result<TcpListener> {
     for port in [5000u16, 5050, 0] {
         let addr = format!("0.0.0.0:{}", port);
@@ -610,16 +665,19 @@ async fn run_rtsp_server(
     };
     let mdns_stop = Arc::new(AtomicBool::new(false));
     let mdns_handle = spawn_raop_mdns_responder(mdns_cfg, Arc::clone(&mdns_stop));
+    let (stop_tx, stop_rx) = watch::channel(false);
 
     while !stop.load(Ordering::Relaxed) {
         match tokio::time::timeout(Duration::from_millis(500), listener.accept()).await {
             Ok(Ok((stream, peer))) => {
+                configure_rtsp_tcp_socket(&stream);
                 let c = ctrl.clone();
                 let s = Arc::clone(&stop);
+                let rx = stop_rx.clone();
                 let k = rsa_key.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_rtsp_client(c, stream, peer, s, k).await {
-                        tracing::debug!("AirPlay RTSP client {} closed: {}", peer, e);
+                    if let Err(e) = handle_rtsp_client(c, stream, peer, s, rx, k).await {
+                        tracing::info!("AirPlay RTSP client {} closed: {}", peer, e);
                     }
                 });
             }
@@ -631,6 +689,7 @@ async fn run_rtsp_server(
         }
     }
 
+    let _ = stop_tx.send(true);
     mdns_stop.store(true, Ordering::SeqCst);
     let _ = tokio::task::spawn_blocking(move || {
         let _ = mdns_handle.join();
@@ -641,26 +700,27 @@ async fn run_rtsp_server(
 
 async fn read_rtsp_request(
     reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
-    stop: &Arc<AtomicBool>,
+    stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<Option<(String, HashMap<String, String>, Vec<u8>)>> {
     let mut request_line = String::new();
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if *stop_rx.borrow() {
             return Ok(None);
         }
         request_line.clear();
-        let read_res =
-            tokio::time::timeout(Duration::from_millis(300), reader.read_line(&mut request_line))
-                .await;
+        let read_res = tokio::select! {
+            biased;
+            _ = wait_for_stop(stop_rx) => return Ok(None),
+            r = reader.read_line(&mut request_line) => r,
+        };
         match read_res {
-            Ok(Ok(0)) => return Ok(None),
-            Ok(Ok(_)) => {
+            Ok(0) => return Ok(None),
+            Ok(_) => {
                 if !request_line.trim().is_empty() {
                     break;
                 }
             }
-            Ok(Err(e)) => return Err(e.into()),
-            Err(_) => continue,
+            Err(e) => return Err(e.into()),
         }
     }
 
@@ -670,11 +730,19 @@ async fn read_rtsp_request(
         .unwrap_or("")
         .to_ascii_uppercase();
 
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut headers = HashMap::new();
     let mut line = String::new();
     loop {
         line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let n = tokio::select! {
+            biased;
+            _ = wait_for_stop(stop_rx) => return Ok(None),
+            r = tokio::time::timeout_at(deadline, reader.read_line(&mut line)) => match r {
+                Ok(inner) => inner?,
+                Err(_) => return Err(anyhow!("RTSP header read timed out")),
+            },
+        };
         if n == 0 {
             break;
         }
@@ -695,7 +763,16 @@ async fn read_rtsp_request(
 
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
-        reader.read_exact(&mut body).await?;
+        tokio::select! {
+            biased;
+            _ = wait_for_stop(stop_rx) => return Ok(None),
+            r = tokio::time::timeout_at(deadline, reader.read_exact(&mut body)) => match r {
+                Ok(inner) => {
+                    inner?;
+                }
+                Err(_) => return Err(anyhow!("RTSP body read timed out")),
+            },
+        }
     }
 
     Ok(Some((method, headers, body)))
@@ -706,6 +783,7 @@ async fn handle_rtsp_client(
     stream: TcpStream,
     peer: SocketAddr,
     stop: Arc<AtomicBool>,
+    mut stop_rx: watch::Receiver<bool>,
     rsa_key: Option<Arc<RsaPrivateKey>>,
 ) -> Result<()> {
     let local_ip = match stream.local_addr()?.ip() {
@@ -725,7 +803,8 @@ async fn handle_rtsp_client(
     let mut active_session_id: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
-        let Some((method, headers, body)) = read_rtsp_request(&mut reader, &stop).await? else {
+        let Some((method, headers, body)) = read_rtsp_request(&mut reader, &mut stop_rx).await?
+        else {
             break;
         };
 
@@ -826,9 +905,17 @@ async fn handle_rtsp_client(
                 let init_epoch = ctrl.flush_epoch.fetch_add(1, Ordering::SeqCst) + 1;
                 ctrl.pcm_queue.start_session(sid, init_epoch);
 
+                let (_client_ctrl_port, client_timing_port) = headers
+                    .get("transport")
+                    .map(|t| parse_transport_ports(t))
+                    .unwrap_or((None, None));
+                let client_timing_addr = client_timing_port
+                    .filter(|&p| p > 0)
+                    .map(|p| SocketAddr::new(peer.ip(), p));
+
                 let audio_sock = bind_udp_socket_with_recv_buf(2 * 1024 * 1024)?;
-                let ctrl_sock = UdpSocket::bind("0.0.0.0:0").await?;
-                let time_sock = UdpSocket::bind("0.0.0.0:0").await?;
+                let ctrl_sock = bind_udp_socket_with_recv_buf(256 * 1024)?;
+                let time_sock = bind_udp_socket_with_recv_buf(256 * 1024)?;
 
                 let audio_port = audio_sock.local_addr()?.port();
                 let control_port = ctrl_sock.local_addr()?.port();
@@ -846,7 +933,11 @@ async fn handle_rtsp_client(
                     my_gen,
                     sid,
                 ));
-                tokio::spawn(run_timing_loop(time_sock, Arc::clone(&stop_tok)));
+                tokio::spawn(run_timing_loop(
+                    time_sock,
+                    client_timing_addr,
+                    Arc::clone(&stop_tok),
+                ));
                 tokio::spawn(run_control_loop(ctrl_sock, stop_tok));
 
                 extra_headers.push_str(&format!(
@@ -874,22 +965,33 @@ async fn handle_rtsp_client(
                     "LPCM".to_string()
                 };
 
-                {
+                let already_streaming = {
                     let mut st = ctrl.status.write().unwrap_or_else(|e| e.into_inner());
+                    let was_same = st.streaming && st.session_id == active_session_id;
                     st.streaming = true;
                     st.session_id = active_session_id;
                     st.client_name = cname.clone();
                     st.codec = codec.clone();
-                    st.title.clear();
-                    st.artist.clear();
-                    st.album.clear();
-                }
+                    if !was_same {
+                        st.title.clear();
+                        st.artist.clear();
+                        st.album.clear();
+                    }
+                    was_same
+                };
 
-                ctrl.emit(AirPlayRxCommand::StartStream {
-                    session_id: active_session_id,
-                    client_name: cname,
-                    codec,
-                });
+                if already_streaming {
+                    ctrl.emit(AirPlayRxCommand::Flush {
+                        session_id: active_session_id,
+                        flush_epoch: epoch,
+                    });
+                } else {
+                    ctrl.emit(AirPlayRxCommand::StartStream {
+                        session_id: active_session_id,
+                        client_name: cname,
+                        codec,
+                    });
+                }
                 extra_headers.push_str("Audio-Latency: 11025\r\n");
             }
             "SET_PARAMETER" => {
@@ -945,9 +1047,12 @@ async fn handle_rtsp_client(
                 }
             }
             "GET_PARAMETER" => {
-                let cur_db = ctrl.status.read().map(|s| s.volume_db).unwrap_or(0.0);
-                resp_body = format!("volume: {:.6}\r\n", cur_db).into_bytes();
-                extra_headers.push_str("Content-Type: text/parameters\r\n");
+                let req_text = String::from_utf8_lossy(&body).to_ascii_lowercase();
+                if !body.is_empty() && req_text.contains("volume") {
+                    let cur_db = ctrl.status.read().map(|s| s.volume_db).unwrap_or(0.0);
+                    resp_body = format!("volume: {:.6}\r\n", cur_db).into_bytes();
+                    extra_headers.push_str("Content-Type: text/parameters\r\n");
+                }
             }
             "FLUSH" => {
                 let epoch = ctrl.flush_epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -985,6 +1090,10 @@ async fn handle_rtsp_client(
                 break;
             }
             _ => {}
+        }
+
+        if active_session_id > 0 && method != "SETUP" && !extra_headers.contains("Session:") {
+            extra_headers.push_str("Session: 1\r\n");
         }
 
         let mut resp = format!(
@@ -1027,28 +1136,60 @@ async fn handle_rtsp_client(
     Ok(())
 }
 
-async fn run_timing_loop(sock: UdpSocket, stop: Arc<AtomicBool>) {
+async fn run_timing_loop(
+    sock: UdpSocket,
+    client_timing_addr: Option<SocketAddr>,
+    stop: Arc<AtomicBool>,
+) {
     let mut buf = [0u8; 64];
+
+    if let Some(dest) = client_timing_addr {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let req = build_ntp_timing_request_packet(now);
+        let _ = sock.send_to(&req, dest).await;
+    }
+
+    let mut req_interval = tokio::time::interval(Duration::from_secs(3));
+    req_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    req_interval.tick().await;
+    let mut stop_check = tokio::time::interval(Duration::from_millis(250));
+    stop_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     while !stop.load(Ordering::Relaxed) {
-        if let Ok(Ok((len, src))) =
-            tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf)).await
-        {
-            if len >= 32 && (buf[1] & 0x7F) == 0x52 {
-                let mut reply = [0u8; 32];
-                reply[0] = 0x80;
-                reply[1] = 0xD3;
-                reply[2..4].copy_from_slice(&buf[2..4]);
-                reply[8..16].copy_from_slice(&buf[24..32]);
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let ntp_sec = (now.as_secs() + 2_208_988_800) as u32;
-                let ntp_frac = ((now.subsec_nanos() as u64) << 32) / 1_000_000_000;
-                reply[16..20].copy_from_slice(&ntp_sec.to_be_bytes());
-                reply[20..24].copy_from_slice(&(ntp_frac as u32).to_be_bytes());
-                reply[24..28].copy_from_slice(&ntp_sec.to_be_bytes());
-                reply[28..32].copy_from_slice(&(ntp_frac as u32).to_be_bytes());
-                let _ = sock.send_to(&reply, src).await;
+        tokio::select! {
+            _ = stop_check.tick() => {}
+            _ = req_interval.tick() => {
+                if let Some(dest) = client_timing_addr {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let req = build_ntp_timing_request_packet(now);
+                    let _ = sock.send_to(&req, dest).await;
+                }
+            }
+            recv_res = sock.recv_from(&mut buf) => {
+                match recv_res {
+                    Ok((len, src)) => {
+                        if len >= 32 && (buf[1] & 0x7F) == 0x52 {
+                            let mut reply = [0u8; 32];
+                            reply[0] = 0x80;
+                            reply[1] = 0xD3;
+                            reply[2..4].copy_from_slice(&buf[2..4]);
+                            reply[8..16].copy_from_slice(&buf[24..32]);
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default();
+                            write_ntp_timestamp(&mut reply[16..24], now);
+                            write_ntp_timestamp(&mut reply[24..32], now);
+                            let _ = sock.send_to(&reply, src).await;
+                        }
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
             }
         }
     }
@@ -1057,7 +1198,11 @@ async fn run_timing_loop(sock: UdpSocket, stop: Arc<AtomicBool>) {
 async fn run_control_loop(sock: UdpSocket, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; 512];
     while !stop.load(Ordering::Relaxed) {
-        let _ = tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf)).await;
+        if let Ok(Err(_)) =
+            tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf)).await
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 }
 
@@ -1078,6 +1223,7 @@ fn bind_udp_socket_with_recv_buf(recv_buf_bytes: usize) -> Result<UdpSocket> {
     let addr: SocketAddr = "0.0.0.0:0".parse().unwrap();
     sock.bind(&addr.into())?;
     let std_sock: std::net::UdpSocket = sock.into();
+    crate::airplay_mdns::disable_udp_connreset(&std_sock);
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
@@ -1593,5 +1739,58 @@ mod tests {
         let mut out = Vec::new();
         jb.pop_ready_batch_at(8, t0, &mut out);
         assert_eq!(out, vec![vec![1], vec![2], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn transport_header_port_parsing() {
+        let header = "RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=6001;timing_port=6002";
+        assert_eq!(parse_transport_ports(header), (Some(6001), Some(6002)));
+        assert_eq!(parse_transport_ports("RTP/AVP/UDP;unicast"), (None, None));
+    }
+
+    #[test]
+    fn ntp_timing_request_packet_format() {
+        let pkt = build_ntp_timing_request_packet(Duration::from_secs(1_700_000_000));
+        assert_eq!(pkt.len(), 32);
+        assert_eq!(&pkt[0..4], &[0x80, 0xD2, 0x00, 0x07]);
+        assert!(pkt[24..32].iter().any(|&b| b != 0));
+    }
+
+    #[tokio::test]
+    async fn rtsp_request_split_across_slow_writes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let client_task = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            let payload = b"volume: -10.500000\r\n";
+            let part1 = format!(
+                "SET_PARAMETER rtsp://127.0.0.1/1 RTSP/1.0\r\nCSeq: 7\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            let bytes = part1.as_bytes();
+            // Split right inside the request line and pause >350ms to guard against cancellation bugs.
+            stream.write_all(&bytes[..8]).await.expect("write part1a");
+            stream.flush().await.expect("flush");
+            tokio::time::sleep(Duration::from_millis(380)).await;
+            stream.write_all(&bytes[8..]).await.expect("write part1b");
+            stream.write_all(payload).await.expect("write payload");
+            stream.flush().await.expect("flush");
+        });
+
+        let (server_stream, _) = listener.accept().await.expect("accept");
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        let mut reader = BufReader::new(server_stream.into_split().0);
+
+        let parsed = read_rtsp_request(&mut reader, &mut stop_rx)
+            .await
+            .expect("read_rtsp_request ok")
+            .expect("should return parsed request");
+
+        assert_eq!(parsed.0, "SET_PARAMETER");
+        assert_eq!(parsed.1.get("cseq").map(String::as_str), Some("7"));
+        assert_eq!(parsed.2, b"volume: -10.500000\r\n");
+
+        client_task.await.expect("client task");
     }
 }

@@ -2144,7 +2144,7 @@ impl Render for RooUpscalerApp {
                                                                     .text_color(rgb(0x475569))
                                                                     .child("UniverSR 步數:"),
                                                             )
-                                                            .children([2u8, 4, 8].into_iter().map(|st| {
+                                                            .children([2u8, 4].into_iter().map(|st| {
                                                                 let enabled = self.dsp_enabled
                                                                     && self.ai_restore_model.uses_universr();
                                                                 Self::render_pill_button(

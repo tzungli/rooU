@@ -189,6 +189,16 @@ pub fn build_raop_mdns_response(
 
     let mut answers = Vec::with_capacity(6);
 
+    // PTR: _services._dns-sd._udp.local. -> _raop._tcp.local.
+    // PTR: _raop._tcp.local. -> <hw>@<friendly>._raop._tcp.local.
+    // SRV / TXT keep RFC 6762 long service TTL (4500s) while A uses host TTL,
+    // unless ttl == 0 (RFC 6762 Goodbye packet).
+    let (service_ttl, host_ttl) = if ttl == 0 {
+        (0, 0)
+    } else {
+        (ttl.max(4500), ttl)
+    };
+
     if include_meta_ptr {
         let mut meta_rdata = Vec::new();
         push_dns_name(&mut meta_rdata, service_type);
@@ -196,7 +206,7 @@ pub fn build_raop_mdns_response(
             "_services._dns-sd._udp.local.".to_string(),
             12u16,
             false,
-            ttl,
+            service_ttl,
             meta_rdata,
         ));
     }
@@ -204,7 +214,7 @@ pub fn build_raop_mdns_response(
     // PTR: _raop._tcp.local. -> <hw>@<friendly>._raop._tcp.local.
     let mut ptr_rdata = Vec::new();
     push_dns_name(&mut ptr_rdata, &instance_fqdn);
-    answers.push((service_type.to_string(), 12u16, false, ttl, ptr_rdata));
+    answers.push((service_type.to_string(), 12u16, false, service_ttl, ptr_rdata));
 
     // SRV: <instance> -> host:port
     let mut srv_rdata = Vec::new();
@@ -212,7 +222,7 @@ pub fn build_raop_mdns_response(
     srv_rdata.extend_from_slice(&0u16.to_be_bytes()); // weight
     srv_rdata.extend_from_slice(&cfg.rtsp_port.to_be_bytes());
     push_dns_name(&mut srv_rdata, &host_fqdn);
-    answers.push((instance_fqdn.clone(), 33u16, true, ttl, srv_rdata));
+    answers.push((instance_fqdn.clone(), 33u16, true, service_ttl, srv_rdata));
 
     // TXT: <instance> -> key=val strings
     let mut txt_rdata = Vec::new();
@@ -222,10 +232,10 @@ pub fn build_raop_mdns_response(
         txt_rdata.push(len as u8);
         txt_rdata.extend_from_slice(&b[..len]);
     }
-    answers.push((instance_fqdn, 16u16, true, ttl, txt_rdata));
+    answers.push((instance_fqdn, 16u16, true, service_ttl, txt_rdata));
 
     // A: <host>.local. -> IPv4
-    answers.push((host_fqdn, 1u16, true, ttl, ip.octets().to_vec()));
+    answers.push((host_fqdn, 1u16, true, host_ttl, ip.octets().to_vec()));
 
     let mut pkt = Vec::with_capacity(512);
     pkt.extend_from_slice(&0u16.to_be_bytes()); // Transaction ID = 0
@@ -271,6 +281,51 @@ pub fn should_answer_questions(
     (matched, include_meta, unicast)
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn disable_udp_connreset(sock: &std::net::UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dwIoControlCode: u32,
+            lpvInBuffer: *const u8,
+            cbInBuffer: u32,
+            lpvOutBuffer: *mut u8,
+            cbOutBuffer: u32,
+            lpcbBytesReturned: *mut u32,
+            lpOverlapped: *mut u8,
+            lpCompletionRoutine: *mut u8,
+        ) -> i32;
+    }
+
+    let raw = sock.as_raw_socket() as usize;
+    let enable: i32 = 0;
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let rc = WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            &enable as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if rc != 0 {
+            tracing::debug!("WSAIoctl(SIO_UDP_CONNRESET) failed: rc={}", rc);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn disable_udp_connreset(_sock: &std::net::UdpSocket) {}
+
 fn bind_mdns_socket() -> Result<std::net::UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
@@ -295,7 +350,9 @@ fn bind_mdns_socket() -> Result<std::net::UdpSocket> {
         }
     }
 
-    Ok(sock.into())
+    let std_sock: std::net::UdpSocket = sock.into();
+    disable_udp_connreset(&std_sock);
+    Ok(std_sock)
 }
 
 fn send_multicast_all_ifaces(
@@ -313,7 +370,9 @@ fn send_multicast_all_ifaces(
     }
 
     for iface in ifaces {
-        let _ = SockRef::from(sock).set_multicast_if_v4(&iface);
+        if SockRef::from(sock).set_multicast_if_v4(&iface).is_err() {
+            continue;
+        }
         let pkt = build_raop_mdns_response(cfg, iface, ttl, include_meta_ptr);
         let _ = sock.send_to(&pkt, mcast_dest);
     }
@@ -380,7 +439,7 @@ pub fn spawn_raop_mdns_responder(
                     }
                 }
 
-                if last_announce.elapsed() >= Duration::from_secs(45) {
+                if last_announce.elapsed() >= Duration::from_secs(30) {
                     last_announce = Instant::now();
                     send_multicast_all_ifaces(&sock, &cfg, 120, false);
                 }
@@ -430,6 +489,31 @@ mod tests {
         assert!(pkt.windows(10).any(|w| w == b"rooUpscale"));
         assert!(pkt.windows(6).any(|w| w == b"et=0,1"));
         assert!(pkt.ends_with(&[192, 168, 1, 50]));
+
+        fn extract_rr_types_and_ttls(pkt: &[u8]) -> Vec<(u16, u32)> {
+            let mut out = Vec::new();
+            let ancount = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
+            let mut pos = 12usize;
+            for _ in 0..ancount {
+                while pos < pkt.len() && pkt[pos] != 0 {
+                    pos += 1 + pkt[pos] as usize;
+                }
+                pos += 1; // skip trailing 0
+                let rtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
+                let ttl = u32::from_be_bytes([pkt[pos + 4], pkt[pos + 5], pkt[pos + 6], pkt[pos + 7]]);
+                let rdlen = u16::from_be_bytes([pkt[pos + 8], pkt[pos + 9]]) as usize;
+                pos += 10 + rdlen;
+                out.push((rtype, ttl));
+            }
+            out
+        }
+
+        let rrs = extract_rr_types_and_ttls(&pkt);
+        assert_eq!(rrs, vec![(12, 4500), (12, 4500), (33, 4500), (16, 4500), (1, 120)]);
+
+        let goodbye_pkt = build_raop_mdns_response(&cfg, Ipv4Addr::new(192, 168, 1, 50), 0, true);
+        let goodbye_rrs = extract_rr_types_and_ttls(&goodbye_pkt);
+        assert_eq!(goodbye_rrs, vec![(12, 0), (12, 0), (33, 0), (16, 0), (1, 0)]);
     }
 
     #[test]
