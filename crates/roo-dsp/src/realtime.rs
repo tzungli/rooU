@@ -43,6 +43,14 @@ pub struct RealtimeDspConfig {
     pub dither_type: DitherType,
     #[serde(default)]
     pub ai_restore_enabled: bool,
+    #[serde(default)]
+    pub ai_restore_model: crate::ai_restore::AiRestoreModel,
+    #[serde(default = "default_universr_steps")]
+    pub universr_steps: u8,
+}
+
+fn default_universr_steps() -> u8 {
+    crate::ai_restore::DEFAULT_UNIVERSR_STEPS
 }
 
 impl Default for RealtimeDspConfig {
@@ -57,6 +65,8 @@ impl Default for RealtimeDspConfig {
             dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
         }
     }
 }
@@ -909,7 +919,11 @@ impl RealtimeDspPipeline {
         };
 
         let ai_restorer = if cfg.ai_restore_enabled {
-            crate::ai_restore::AiAudioRestorer::new(base_in)
+            crate::ai_restore::AiAudioRestorer::new_with_model_and_steps(
+                base_in,
+                cfg.ai_restore_model,
+                cfg.universr_steps,
+            )
         } else {
             None
         };
@@ -1036,6 +1050,16 @@ impl RealtimeDspPipeline {
 
     pub fn dsd_rate(&self) -> u32 {
         self.dsd_rate
+    }
+
+    pub fn ai_restore_active(&self) -> bool {
+        self.ai_restorer.is_some()
+    }
+
+    pub fn ai_restore_using_gpu(&self) -> bool {
+        self.ai_restorer
+            .as_ref()
+            .is_some_and(|ai| ai.backend_name() == "DirectML")
     }
 
     pub fn headroom_gain(&self) -> f64 {
@@ -1411,6 +1435,8 @@ mod tests {
             dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert_eq!(dsp.input_rate(), 44_100);
@@ -1436,6 +1462,8 @@ mod tests {
             dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
         };
         let mut dsp = RealtimeDspPipeline::new(48_000, &cfg);
         assert_eq!(dsp.input_rate(), 48_000);
@@ -1458,6 +1486,8 @@ mod tests {
             dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
         };
         let mut dsp = RealtimeDspPipeline::new(48_000, &cfg);
         assert_eq!(dsp.output_rate(), 352_800);
@@ -1486,6 +1516,8 @@ mod tests {
             dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert_eq!(dsp.dsd_rate(), 11_289_600);
@@ -1529,6 +1561,8 @@ mod tests {
             dsd_48k: false,
             dither_type: DitherType::None,
             ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert!(dsp.max_taps() >= 128);
@@ -1556,6 +1590,8 @@ mod tests {
             dsd_48k: false,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
         };
         let in_sig: Vec<f64> = (0..4410)
             .map(|i| 0.3 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 44_100.0).sin())
@@ -1585,10 +1621,15 @@ mod tests {
             dsd_order: 5,
             dsd_48k: false,
             dither_type: DitherType::Gauss,
-            ai_restore_enabled:true,
+            ai_restore_enabled: true,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert_eq!(dsp.output_rate(), 176_400);
+        assert!(dsp.ai_restore_active());
+        assert!(!RealtimeDspPipeline::new(96_000, &cfg).ai_restore_active());
+        assert!(!RealtimeDspPipeline::new(96_000, &cfg).ai_restore_using_gpu());
         let in_l: Vec<f64> = (0..16_000)
             .map(|i| {
                 let t = i as f64 / 44_100.0;
@@ -1614,6 +1655,8 @@ mod tests {
             dsd_48k: false,
             dither_type: DitherType::None,
             ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
         };
         let mut fft_dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert!(fft_dsp.fft_bank.is_some());
@@ -1736,6 +1779,8 @@ mod tests {
             dsd_48k: false,
                 dither_type: dt,
                 ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             };
             let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
             let out = dsp.process_to_pcm24(&in_l, &in_l, 1.0);
@@ -1870,6 +1915,8 @@ mod tests {
             dsd_48k: false,
                 dither_type: DitherType::Gauss,
                 ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             };
             let (out_rate, dsd_rate, factor, need_resamp) =
                 RealtimeDspPipeline::compute_rates(in_rate, &cfg);
@@ -1975,6 +2022,8 @@ mod tests {
                     dsd_48k: true,
                     dither_type: DitherType::Gauss,
                     ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
                 };
                 let (out_rate, dsd_rate, factor, need_resamp) =
                     RealtimeDspPipeline::compute_rates(in_rate, &cfg);
@@ -1996,6 +2045,8 @@ mod tests {
             dsd_48k: true,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
         };
         let (out_44k, dsd_44k, factor_44k, resamp_44k) =
             RealtimeDspPipeline::compute_rates(44_100, &cfg_44k);
@@ -2015,6 +2066,8 @@ mod tests {
             dsd_48k: true,
             dither_type: DitherType::Gauss,
             ai_restore_enabled: false,
+            ai_restore_model: crate::ai_restore::AiRestoreModel::FlashSr,
+            universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
         };
         let mut dsp = RealtimeDspPipeline::new(48_000, &cfg_run);
         assert_eq!(dsp.output_rate(), 384_000);

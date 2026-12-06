@@ -13,11 +13,13 @@ use roo_dsp::live_bridge::{
     parse_query_rate, register_live_reader_factory, LiveAudioRingFeed,
 };
 use roo_dsp::{
-    DitherType, FilterDescriptor, RealtimeDspConfig, RealtimeDspPipeline, REGISTRY,
+    normalize_universr_steps, AiRestoreModel, DitherType, FilterDescriptor, RealtimeDspConfig,
+    RealtimeDspPipeline, REGISTRY,
 };
 use roo_output::{
-    list_capture_devices, list_render_devices, probe_exclusive_device, stream_wasapi_capture_f64,
-    CaptureAudioDevice, ExclusiveController, ExclusiveStartOptions, ProbeResult, RenderAudioDevice,
+    list_asio_drivers, list_capture_devices, list_render_devices, probe_exclusive_device,
+    stream_wasapi_capture_f64, AsioController, AsioDriverInfo, AsioStartOptions, CaptureAudioDevice,
+    ExclusiveController, ExclusiveStartOptions, ProbeResult, RenderAudioDevice,
     SharedOutputController, SharedStartOptions,
 };
 use serde::{Deserialize, Serialize};
@@ -102,6 +104,7 @@ const LIVE_PATH_KEY: &str = "/upscaler/live.wav";
 pub enum OutputMode {
     WasapiExclusive,
     WasapiShared,
+    Asio,
     DlnaRenderer,
 }
 
@@ -110,6 +113,7 @@ impl OutputMode {
         match self {
             Self::WasapiExclusive => "WASAPI 獨占",
             Self::WasapiShared => "WASAPI 共用",
+            Self::Asio => "ASIO",
             Self::DlnaRenderer => "DLNA 音響",
         }
     }
@@ -119,6 +123,7 @@ impl OutputMode {
 pub enum OutputTarget {
     WasapiExclusive { device_id: String },
     WasapiShared { device_id: String },
+    Asio { device_id: String },
     Dlna(DlnaDevice),
 }
 
@@ -221,6 +226,8 @@ pub struct RoutingConfig {
     pub target_format: TargetFormat,
     pub dsp_enabled: bool,
     pub ai_restore_enabled: bool,
+    pub ai_restore_model: AiRestoreModel,
+    pub universr_steps: u8,
     pub filter_id: String,
     pub headroom_db: f64,
     pub dsd_order: u8,
@@ -235,6 +242,8 @@ impl RoutingConfig {
         self.target_format.to_dsp_config(
             self.dsp_enabled,
             self.ai_restore_enabled,
+            self.ai_restore_model,
+            self.universr_steps,
             &self.filter_id,
             self.headroom_db,
             self.dsd_order,
@@ -307,6 +316,8 @@ impl TargetFormat {
         &self,
         dsp_enabled: bool,
         ai_restore_enabled: bool,
+        ai_restore_model: AiRestoreModel,
+        universr_steps: u8,
         filter_id: &str,
         headroom_db: f64,
         dsd_order: u8,
@@ -337,6 +348,8 @@ impl TargetFormat {
             dsd_48k,
             dither_type,
             ai_restore_enabled: dsp_enabled && ai_restore_enabled,
+            ai_restore_model,
+            universr_steps: normalize_universr_steps(universr_steps),
         }
     }
 }
@@ -374,6 +387,8 @@ pub struct EngineSnapshot {
     pub output_rate: u32,
     pub dsd_rate: u32,
     pub stream_rate: u32,
+    pub ai_active: bool,
+    pub gpu_active: bool,
     pub position_sec: f64,
     pub underruns: u64,
     pub buffered_ms: u32,
@@ -396,6 +411,8 @@ impl Default for EngineSnapshot {
             output_rate: 0,
             dsd_rate: 0,
             stream_rate: 0,
+            ai_active: false,
+            gpu_active: false,
             position_sec: 0.0,
             underruns: 0,
             buffered_ms: 0,
@@ -427,6 +444,7 @@ pub struct AudioEngine {
     upnp: UpnpClient,
     exclusive: Arc<ExclusiveController>,
     shared: Arc<SharedOutputController>,
+    asio: Arc<AsioController>,
     feed: Arc<LiveAudioRingFeed>,
     active_dlna: Arc<Mutex<Option<DlnaDevice>>>,
     snapshot: Arc<Mutex<EngineSnapshot>>,
@@ -472,6 +490,8 @@ impl AudioEngine {
             target_format: TargetFormat::Pcm192k,
             dsp_enabled: true,
             ai_restore_enabled: false,
+            ai_restore_model: AiRestoreModel::FlashSr,
+            universr_steps: 4,
             filter_id: "precise-linear".to_string(),
             headroom_db: -3.0,
             dsd_order: 5,
@@ -500,6 +520,7 @@ impl AudioEngine {
             upnp: UpnpClient::new(),
             exclusive: Arc::new(ExclusiveController::new()),
             shared: Arc::new(SharedOutputController::new()),
+            asio: Arc::new(AsioController::new()),
             feed,
             active_dlna: Arc::new(Mutex::new(None)),
             snapshot: Arc::new(Mutex::new(EngineSnapshot::default())),
@@ -571,6 +592,10 @@ impl AudioEngine {
         list_render_devices()
     }
 
+    pub fn list_asio_devices() -> Vec<AsioDriverInfo> {
+        list_asio_drivers()
+    }
+
     pub fn list_capture_devices() -> Vec<CaptureAudioDevice> {
         list_capture_devices()
             .into_iter()
@@ -635,6 +660,7 @@ impl AudioEngine {
         self.stream_server.close_active();
         self.exclusive.stop();
         self.shared.stop();
+        self.asio.stop();
         if let Some(handle) = self.worker.lock().unwrap().take() {
             let _ = handle.join();
         }
@@ -648,6 +674,8 @@ impl AudioEngine {
         }
         snap.position_sec = 0.0;
         snap.buffered_ms = 0;
+        snap.ai_active = false;
+        snap.gpu_active = false;
         snap.stream_url.clear();
         snap.capture_device_id.clear();
         self.dlna_rx.update_playback_progress("STOPPED", 0.0, None);
@@ -679,6 +707,19 @@ impl AudioEngine {
                     false
                 } else {
                     self.shared.pause();
+                    true
+                }
+            }
+            OutputMode::Asio => {
+                let st = self.asio.state();
+                if !st.busy {
+                    return;
+                }
+                if st.paused {
+                    self.asio.resume();
+                    false
+                } else {
+                    self.asio.pause();
                     true
                 }
             }
@@ -762,6 +803,7 @@ impl AudioEngine {
         let (output_mode, dlna_name) = match &routing.output_target {
             OutputTarget::WasapiExclusive { .. } => (OutputMode::WasapiExclusive, String::new()),
             OutputTarget::WasapiShared { .. } => (OutputMode::WasapiShared, String::new()),
+            OutputTarget::Asio { .. } => (OutputMode::Asio, String::new()),
             OutputTarget::Dlna(dev) => (OutputMode::DlnaRenderer, dev.name.clone()),
         };
 
@@ -778,13 +820,13 @@ impl AudioEngine {
                 snap.output_mode = output_mode;
                 snap.dlna_target_name = dlna_name;
                 snap.status = PlaybackStatus::Error(
-                    "DSF 原生直通不支援 WASAPI 共用模式；請改選 DLNA 音響或 WASAPI 獨占模式"
+                    "DSF 原生直通不支援 WASAPI 共用模式；請改選 ASIO、DLNA 音響或 WASAPI 獨占模式"
                         .to_string(),
                 );
                 return;
             }
         } else {
-            if output_mode != OutputMode::DlnaRenderer
+            if matches!(output_mode, OutputMode::WasapiExclusive | OutputMode::WasapiShared)
                 && dsp_cfg.enabled
                 && routing.target_format.is_native_dsd()
             {
@@ -795,7 +837,7 @@ impl AudioEngine {
                 snap.output_mode = output_mode;
                 snap.dlna_target_name = dlna_name;
                 snap.status = PlaybackStatus::Error(
-                    "Native DSD (DSF 位元流) 僅支援輸出至 DLNA 音響設備；本機 WASAPI 請改選 DSD64 (DoP) 或 PCM 升頻"
+                    "Native DSD 位元流僅支援 ASIO 或 DLNA 音響；本機 WASAPI 請改選 DSD64 (DoP) 或 PCM 升頻"
                         .to_string(),
                 );
                 return;
@@ -843,6 +885,8 @@ impl AudioEngine {
             snap.output_rate = 0;
             snap.dsd_rate = 0;
             snap.stream_rate = 0;
+            snap.ai_active = false;
+            snap.gpu_active = false;
             snap.position_sec = start_sec.max(0.0);
             snap.underruns = 0;
             snap.buffered_ms = 0;
@@ -869,6 +913,7 @@ impl AudioEngine {
         let upnp = self.upnp.clone();
         let exclusive = Arc::clone(&self.exclusive);
         let shared = Arc::clone(&self.shared);
+        let asio = Arc::clone(&self.asio);
         let feed = Arc::clone(&self.feed);
         let active_dlna = Arc::clone(&self.active_dlna);
         let snapshot = Arc::clone(&self.snapshot);
@@ -905,6 +950,7 @@ impl AudioEngine {
                         &upnp,
                         &exclusive,
                         &shared,
+                        &asio,
                         &feed,
                         &active_dlna,
                         &snapshot,
@@ -1197,6 +1243,7 @@ struct UpscalePump<'a> {
     upnp: &'a UpnpClient,
     exclusive: &'a Arc<ExclusiveController>,
     shared: &'a Arc<SharedOutputController>,
+    asio: &'a Arc<AsioController>,
     feed: &'a Arc<LiveAudioRingFeed>,
     active_dlna: &'a Arc<Mutex<Option<DlnaDevice>>>,
     snapshot: &'a Arc<Mutex<EngineSnapshot>>,
@@ -1212,7 +1259,7 @@ struct UpscalePump<'a> {
     dop_frame_idx: usize,
     skipped_frames: u64,
     is_dlna: bool,
-    dlna_native_dsd: bool,
+    native_dsd_stream: bool,
 }
 
 impl<'a> UpscalePump<'a> {
@@ -1231,6 +1278,7 @@ impl<'a> UpscalePump<'a> {
         upnp: &'a UpnpClient,
         exclusive: &'a Arc<ExclusiveController>,
         shared: &'a Arc<SharedOutputController>,
+        asio: &'a Arc<AsioController>,
         feed: &'a Arc<LiveAudioRingFeed>,
         active_dlna: &'a Arc<Mutex<Option<DlnaDevice>>>,
         snapshot: &'a Arc<Mutex<EngineSnapshot>>,
@@ -1238,7 +1286,8 @@ impl<'a> UpscalePump<'a> {
         stop_flag: &'a Arc<AtomicBool>,
     ) -> Self {
         let is_dlna = matches!(target, OutputTarget::Dlna(_));
-        let dlna_native_dsd = is_dlna && dsp_cfg.enabled && target_format.is_native_dsd();
+        let is_asio = matches!(target, OutputTarget::Asio { .. });
+        let native_dsd_stream = (is_dlna || is_asio) && dsp_cfg.enabled && target_format.is_native_dsd();
         Self {
             start_sec,
             track_title,
@@ -1252,6 +1301,7 @@ impl<'a> UpscalePump<'a> {
             upnp,
             exclusive,
             shared,
+            asio,
             feed,
             active_dlna,
             snapshot,
@@ -1267,7 +1317,7 @@ impl<'a> UpscalePump<'a> {
             dop_frame_idx: 0,
             skipped_frames: 0,
             is_dlna,
-            dlna_native_dsd,
+            native_dsd_stream,
         }
     }
 
@@ -1377,7 +1427,8 @@ impl<'a> UpscalePump<'a> {
 
         if self.pipeline.is_none() {
             let p = RealtimeDspPipeline::new(in_rate, &self.dsp_cfg);
-            let sr = if self.dlna_native_dsd && p.dsd_rate() > 0 {
+            let is_native_dsd = self.native_dsd_stream && p.dsd_rate() > 0;
+            let sr = if is_native_dsd {
                 p.dsd_rate()
             } else {
                 calc_stream_rate(&p)
@@ -1389,13 +1440,25 @@ impl<'a> UpscalePump<'a> {
                 snap.output_rate = p.output_rate();
                 snap.dsd_rate = p.dsd_rate();
                 snap.stream_rate = sr;
+                snap.ai_active = p.ai_restore_active();
+                snap.gpu_active = p.ai_restore_using_gpu();
             }
 
             match self.target {
                 OutputTarget::WasapiExclusive { device_id }
-                | OutputTarget::WasapiShared { device_id } => {
-                    self.stream_bps = (sr as u64).saturating_mul(6).max(1);
-                    let ring_cap = (self.stream_bps as usize).saturating_mul(6).max(1024 * 1024);
+                | OutputTarget::WasapiShared { device_id }
+                | OutputTarget::Asio { device_id } => {
+                    self.stream_bps = if is_native_dsd {
+                        (p.dsd_rate() as u64 / 4).max(1)
+                    } else {
+                        (sr as u64).saturating_mul(6).max(1)
+                    };
+                    let ring_cap = if is_native_dsd {
+                        let raw = (self.stream_bps as usize).saturating_mul(6).max(1024 * 1024);
+                        raw.div_ceil(8192) * 8192
+                    } else {
+                        (self.stream_bps as usize).saturating_mul(6).max(1024 * 1024)
+                    };
                     self.high_water_bytes =
                         (self.stream_bps as usize).saturating_mul(3).max(512 * 1024);
                     let gen = self.feed.reset_stream(sr, ring_cap);
@@ -1439,15 +1502,19 @@ impl<'a> UpscalePump<'a> {
                             }
                             "eof" => {
                                 snap.status = PlaybackStatus::Stopped;
+                                snap.ai_active = false;
+                                snap.gpu_active = false;
                                 dlna_rx_ev.update_playback_progress("STOPPED", 0.0, None);
                             }
                             "fail" => {
                                 let msg = ev
                                     .get("msg")
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or("WASAPI output failed")
+                                    .unwrap_or("音訊輸出失敗")
                                     .to_string();
                                 snap.status = PlaybackStatus::Error(msg);
+                                snap.ai_active = false;
+                                snap.gpu_active = false;
                                 stop_ev.store(true, Ordering::SeqCst);
                                 dlna_rx_ev.update_playback_progress("STOPPED", 0.0, None);
                             }
@@ -1474,17 +1541,29 @@ impl<'a> UpscalePump<'a> {
                             },
                             emit_event,
                         ),
+                        OutputTarget::Asio { .. } => self.asio.start(
+                            AsioStartOptions {
+                                url,
+                                rate: sr,
+                                is_native_dsd,
+                                device_id: device_id.clone(),
+                            },
+                            emit_event,
+                        ),
                         OutputTarget::Dlna(_) => unreachable!(),
                     };
 
                     if let Err(err_msg) = start_res {
-                        self.snapshot.lock().unwrap().status = PlaybackStatus::Error(err_msg);
+                        let mut snap = self.snapshot.lock().unwrap();
+                        snap.status = PlaybackStatus::Error(err_msg);
+                        snap.ai_active = false;
+                        snap.gpu_active = false;
                         self.stop_flag.store(true, Ordering::SeqCst);
                         return false;
                     }
                 }
                 OutputTarget::Dlna(dev) => {
-                    let stream_kind = if self.dlna_native_dsd && p.dsd_rate() > 0 {
+                    let stream_kind = if self.native_dsd_stream && p.dsd_rate() > 0 {
                         self.stream_bps = (p.dsd_rate() as u64 / 4).max(1);
                         StreamKind::Dsf {
                             dsd_rate: p.dsd_rate(),
@@ -1585,9 +1664,9 @@ impl<'a> UpscalePump<'a> {
 
         if let Some(p) = self.pipeline.as_mut() {
             p.process_to_output_into(left, right, gain, &mut self.dsp_buf);
-            let dlna_native = self.dlna_native_dsd;
+            let native_dsd = self.native_dsd_stream;
             let dsd_active = p.dsd_rate() > 0;
-            if dsd_active && !dlna_native {
+            if dsd_active && !native_dsd {
                 pack_dsf_blocks_to_dop(&self.dsp_buf, &mut self.dop_frame_idx, &mut self.dop_buf);
                 if let Some(live) = &self.http_stream {
                     live.push_bytes(&self.dop_buf);
@@ -1616,6 +1695,7 @@ impl<'a> UpscalePump<'a> {
             self.stream_server.close_active();
             self.exclusive.stop();
             self.shared.stop();
+            self.asio.stop();
             self.dlna_rx.update_playback_progress("STOPPED", 0.0, None);
             return false;
         }
@@ -1643,7 +1723,10 @@ impl<'a> UpscalePump<'a> {
                     if let Ok(st) = state_res {
                         let upper = st.to_ascii_uppercase();
                         if upper == "STOPPED" && buffered == 0 {
-                            self.snapshot.lock().unwrap().status = PlaybackStatus::Stopped;
+                            let mut snap = self.snapshot.lock().unwrap();
+                            snap.status = PlaybackStatus::Stopped;
+                            snap.ai_active = false;
+                            snap.gpu_active = false;
                             self.dlna_rx.update_playback_progress("STOPPED", 0.0, None);
                             break;
                         } else if upper == "PAUSED_PLAYBACK" {
@@ -1668,6 +1751,7 @@ impl<'a> UpscalePump<'a> {
                 let busy = match self.target {
                     OutputTarget::WasapiExclusive { .. } => self.exclusive.is_busy(),
                     OutputTarget::WasapiShared { .. } => self.shared.is_busy(),
+                    OutputTarget::Asio { .. } => self.asio.is_busy(),
                     OutputTarget::Dlna(_) => false,
                 };
                 if !busy {
@@ -1688,6 +1772,7 @@ impl<'a> UpscalePump<'a> {
                 let busy = match self.target {
                     OutputTarget::WasapiExclusive { .. } => self.exclusive.is_busy(),
                     OutputTarget::WasapiShared { .. } => self.shared.is_busy(),
+                    OutputTarget::Asio { .. } => self.asio.is_busy(),
                     OutputTarget::Dlna(_) => false,
                 };
                 if !busy {
@@ -1795,6 +1880,7 @@ fn run_dsf_passthrough_worker(
     dlna_rx: &Arc<DlnaReceiverController>,
     upnp: &UpnpClient,
     exclusive: &Arc<ExclusiveController>,
+    asio: &Arc<AsioController>,
     feed: &Arc<LiveAudioRingFeed>,
     active_dlna: &Arc<Mutex<Option<DlnaDevice>>>,
     snapshot: &Arc<Mutex<EngineSnapshot>>,
@@ -1975,12 +2061,28 @@ fn run_dsf_passthrough_worker(
             }
             *active_dlna.lock().unwrap() = None;
         }
-        OutputTarget::WasapiExclusive { device_id } => {
-            let carrier_rate = (info.dsd_rate / 16).max(176_400);
-            let stream_bps = (carrier_rate as u64).saturating_mul(6).max(1);
+        OutputTarget::WasapiExclusive { device_id } | OutputTarget::Asio { device_id } => {
+            let is_asio_native = matches!(target, OutputTarget::Asio { .. });
+            let carrier_rate = if is_asio_native {
+                info.dsd_rate
+            } else {
+                (info.dsd_rate / 16).max(176_400)
+            };
+            let stream_bps = if is_asio_native {
+                (info.dsd_rate as u64 / 4).max(1)
+            } else {
+                (carrier_rate as u64).saturating_mul(6).max(1)
+            };
             snapshot.lock().unwrap().stream_rate = carrier_rate;
 
-            let ring_cap = (stream_bps as usize).saturating_mul(6).max(1024 * 1024);
+            let ring_cap = {
+                let raw = (stream_bps as usize).saturating_mul(6).max(1024 * 1024);
+                if is_asio_native {
+                    raw.div_ceil(8192) * 8192
+                } else {
+                    raw
+                }
+            };
             let high_water_bytes = (stream_bps as usize).saturating_mul(3).max(512 * 1024);
             let gen = feed.reset_stream(carrier_rate, ring_cap);
 
@@ -2023,7 +2125,7 @@ fn run_dsf_passthrough_worker(
                         let msg = ev
                             .get("msg")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("WASAPI output failed")
+                            .unwrap_or("音訊輸出失敗")
                             .to_string();
                         snap.status = PlaybackStatus::Error(msg);
                         stop_ev.store(true, Ordering::SeqCst);
@@ -2033,15 +2135,28 @@ fn run_dsf_passthrough_worker(
                 }
             };
 
-            if let Err(err_msg) = exclusive.start(
-                ExclusiveStartOptions {
-                    url,
-                    rate: carrier_rate,
-                    start_byte: 0,
-                    device_id: device_id.clone(),
-                },
-                emit_event,
-            ) {
+            let start_res = if is_asio_native {
+                asio.start(
+                    AsioStartOptions {
+                        url,
+                        rate: carrier_rate,
+                        is_native_dsd: true,
+                        device_id: device_id.clone(),
+                    },
+                    emit_event,
+                )
+            } else {
+                exclusive.start(
+                    ExclusiveStartOptions {
+                        url,
+                        rate: carrier_rate,
+                        start_byte: 0,
+                        device_id: device_id.clone(),
+                    },
+                    emit_event,
+                )
+            };
+            if let Err(err_msg) = start_res {
                 snapshot.lock().unwrap().status = PlaybackStatus::Error(err_msg);
                 stop_flag.store(true, Ordering::SeqCst);
                 return false;
@@ -2075,24 +2190,34 @@ fn run_dsf_passthrough_worker(
                         PlaybackStatus::Error(format!("讀取 DSF 資料失敗: {}", e));
                     feed.close_stream();
                     exclusive.stop();
+                    asio.stop();
                     stop_flag.store(true, Ordering::SeqCst);
                     return false;
                 }
                 remaining_bytes -= to_read as u64;
 
-                dop_buf.clear();
-                for block in raw_buf[..to_read].chunks_exact(8192) {
-                    let written = pack_dsd_pair_to_dop_frames(
-                        &block[..4096],
-                        &block[4096..8192],
-                        lsb_first,
-                        dop_frame_idx,
-                        2048,
-                        &mut dop_buf,
-                    );
-                    dop_frame_idx += written;
+                if is_asio_native {
+                    if !lsb_first {
+                        for b in &mut raw_buf[..to_read] {
+                            *b = b.reverse_bits();
+                        }
+                    }
+                    feed.push_bytes(gen, &raw_buf[..to_read]);
+                } else {
+                    dop_buf.clear();
+                    for block in raw_buf[..to_read].chunks_exact(8192) {
+                        let written = pack_dsd_pair_to_dop_frames(
+                            &block[..4096],
+                            &block[4096..8192],
+                            lsb_first,
+                            dop_frame_idx,
+                            2048,
+                            &mut dop_buf,
+                        );
+                        dop_frame_idx += written;
+                    }
+                    feed.push_bytes(gen, &dop_buf);
                 }
-                feed.push_bytes(gen, &dop_buf);
                 let buffered = feed.buffered_bytes();
                 snapshot.lock().unwrap().buffered_ms =
                     ((buffered as u64 * 1000) / stream_bps) as u32;
@@ -2100,7 +2225,7 @@ fn run_dsf_passthrough_worker(
 
             while !stop_flag.load(Ordering::SeqCst)
                 && feed.buffered_bytes() > 0
-                && exclusive.is_busy()
+                && if is_asio_native { asio.is_busy() } else { exclusive.is_busy() }
             {
                 let buffered = feed.buffered_bytes();
                 snapshot.lock().unwrap().buffered_ms =
@@ -2111,14 +2236,16 @@ fn run_dsf_passthrough_worker(
                 thread::sleep(Duration::from_millis(120));
             }
             feed.close_stream();
-            while !stop_flag.load(Ordering::SeqCst) && exclusive.is_busy() {
+            while !stop_flag.load(Ordering::SeqCst)
+                && if is_asio_native { asio.is_busy() } else { exclusive.is_busy() }
+            {
                 thread::sleep(Duration::from_millis(30));
             }
             dlna_rx.update_playback_progress("STOPPED", 0.0, None);
         }
         OutputTarget::WasapiShared { .. } => {
             snapshot.lock().unwrap().status = PlaybackStatus::Error(
-                "DSF 原生直通不支援 WASAPI 共用模式；請改選 DLNA 音響或 WASAPI 獨占模式"
+                "DSF 原生直通不支援 WASAPI 共用模式；請改選 ASIO、DLNA 音響或 WASAPI 獨占模式"
                     .to_string(),
             );
             return false;
@@ -2146,6 +2273,7 @@ fn run_upscale_worker(
     upnp: &UpnpClient,
     exclusive: &Arc<ExclusiveController>,
     shared: &Arc<SharedOutputController>,
+    asio: &Arc<AsioController>,
     feed: &Arc<LiveAudioRingFeed>,
     active_dlna: &Arc<Mutex<Option<DlnaDevice>>>,
     snapshot: &Arc<Mutex<EngineSnapshot>>,
@@ -2185,6 +2313,7 @@ fn run_upscale_worker(
                 dlna_rx,
                 upnp,
                 exclusive,
+                asio,
                 feed,
                 active_dlna,
                 snapshot,
@@ -2207,6 +2336,7 @@ fn run_upscale_worker(
         upnp,
         exclusive,
         shared,
+        asio,
         feed,
         active_dlna,
         snapshot,
@@ -2353,47 +2483,55 @@ mod tests {
 
     #[test]
     fn test_target_format_to_dsp_config() {
-        let cfg_native = TargetFormat::Native.to_dsp_config(true, false, "precise-linear", -3.0, 5, false, DitherType::Gauss);
+        let cfg_native = TargetFormat::Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, "precise-linear", -3.0, 5, false, DitherType::Gauss);
         assert!(!cfg_native.enabled);
         assert!(!cfg_native.ai_restore_enabled);
 
-        let cfg_native_ai = TargetFormat::Native.to_dsp_config(true, true, "precise-linear", -3.0, 5, false, DitherType::Tpdf);
+        let cfg_native_ai = TargetFormat::Native.to_dsp_config(true, true, AiRestoreModel::Apollo, 4, "precise-linear", -3.0, 5, false, DitherType::Tpdf);
         assert!(!cfg_native_ai.enabled);
         assert!(cfg_native_ai.ai_restore_enabled);
+        assert_eq!(cfg_native_ai.ai_restore_model, AiRestoreModel::Apollo);
         assert_eq!(cfg_native_ai.dither_type, DitherType::Tpdf);
 
-        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, true, "gauss-long", -1.5, 5, false, DitherType::NoiseShaped);
+        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, true, AiRestoreModel::ApBwe, 8, "gauss-long", -1.5, 5, false, DitherType::NoiseShaped);
         assert!(cfg_pcm.enabled);
         assert!(cfg_pcm.ai_restore_enabled);
+        assert_eq!(cfg_pcm.ai_restore_model, AiRestoreModel::ApBwe);
+        assert_eq!(cfg_pcm.universr_steps, 8);
         assert_eq!(cfg_pcm.target_rate, 192_000);
         assert_eq!(cfg_pcm.dsd_mode, "");
         assert_eq!(cfg_pcm.filter_name, "gauss-long");
         assert_eq!(cfg_pcm.dither_type, DitherType::NoiseShaped);
 
-        let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, false, "poly-ext2", -3.0, 5, false, DitherType::Gauss);
+        let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, "poly-ext2", -3.0, 5, false, DitherType::Gauss);
         assert!(cfg_dsd_dop.enabled);
         assert_eq!(cfg_dsd_dop.dsd_mode, "dsd64");
         assert!(!cfg_dsd_dop.dsd_48k);
         assert!(TargetFormat::Dsd64Dop.is_dop());
         assert!(!TargetFormat::Dsd64Dop.is_native_dsd());
 
-        let cfg_dsd64_native = TargetFormat::Dsd64Native.to_dsp_config(true, false, "poly-ext2", -3.0, 5, true, DitherType::Gauss);
+        let cfg_dsd64_native = TargetFormat::Dsd64Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, "poly-ext2", -3.0, 5, true, DitherType::Gauss);
         assert_eq!(cfg_dsd64_native.dsd_mode, "dsd64");
         assert!(cfg_dsd64_native.dsd_48k);
         assert!(TargetFormat::Dsd64Native.is_native_dsd());
 
-        let cfg_dsd128 = TargetFormat::Dsd128Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7, false, DitherType::Gauss);
+        let snap_default = EngineSnapshot::default();
+        assert!(!snap_default.ai_active);
+        assert!(!snap_default.gpu_active);
+
+        let cfg_dsd128 = TargetFormat::Dsd128Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, "poly-ext2", -3.0, 7, false, DitherType::Gauss);
         assert_eq!(cfg_dsd128.dsd_mode, "dsd128");
         assert_eq!(cfg_dsd128.dsd_order, 7);
         assert!(TargetFormat::Dsd128Native.is_native_dsd());
 
-        let cfg_dsd256 = TargetFormat::Dsd256Native.to_dsp_config(true, false, "poly-ext2", -3.0, 7, false, DitherType::Gauss);
+        let cfg_dsd256 = TargetFormat::Dsd256Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, "poly-ext2", -3.0, 7, false, DitherType::Gauss);
         assert_eq!(cfg_dsd256.dsd_mode, "dsd256");
         assert!(TargetFormat::Dsd256Native.is_native_dsd());
         assert_eq!(TargetFormat::Dsd256Native.label(), "DSD256");
 
-        let cfg_dsd512 = TargetFormat::Dsd512Native.to_dsp_config(true, false, "poly-ext2", -3.0, 75, true, DitherType::None);
+        let cfg_dsd512 = TargetFormat::Dsd512Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 99, "poly-ext2", -3.0, 75, true, DitherType::None);
         assert_eq!(cfg_dsd512.dsd_mode, "dsd512");
+        assert_eq!(cfg_dsd512.universr_steps, 4);
         assert_eq!(cfg_dsd512.dsd_order, 75);
         assert!(cfg_dsd512.dsd_48k);
         assert_eq!(cfg_dsd512.dither_type, DitherType::None);
@@ -2419,6 +2557,8 @@ mod tests {
             target_format: TargetFormat::Dsd512Native,
             dsp_enabled: true,
             ai_restore_enabled: false,
+            ai_restore_model: AiRestoreModel::FlashSr,
+            universr_steps: 4,
             filter_id: "poly-ext2".to_string(),
             headroom_db: -3.0,
             dsd_order: 75,
@@ -2435,6 +2575,14 @@ mod tests {
             ..routing_dlna
         };
         assert!(routing_wasapi.dsp_config().dsd_48k);
+
+        let routing_asio = RoutingConfig {
+            output_target: OutputTarget::Asio {
+                device_id: "{11943522-D565-11D2-854F-00A0C99F5D21}".to_string(),
+            },
+            ..routing_wasapi
+        };
+        assert!(routing_asio.dsp_config().dsd_48k);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Persistent user configuration saved under `%LOCALAPPDATA%\rooU\settings.json`.
 
 use crate::audio_engine::{OutputMode, TargetFormat};
-use roo_dsp::DitherType;
+use roo_dsp::{AiRestoreModel, DitherType};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -10,10 +10,13 @@ use std::path::{Path, PathBuf};
 pub struct AppSettings {
     pub output_mode: OutputMode,
     pub selected_device_id: String,
+    pub selected_asio_id: String,
     pub selected_dlna_udn: String,
     pub selected_capture_id: String,
     pub dsp_enabled: bool,
     pub ai_restore_enabled: bool,
+    pub ai_restore_model: AiRestoreModel,
+    pub universr_steps: u8,
     pub target_format: TargetFormat,
     pub selected_filter_id: String,
     pub headroom_db: f64,
@@ -33,10 +36,13 @@ impl Default for AppSettings {
         Self {
             output_mode: OutputMode::WasapiExclusive,
             selected_device_id: String::new(),
+            selected_asio_id: String::new(),
             selected_dlna_udn: String::new(),
             selected_capture_id: String::new(),
             dsp_enabled: true,
             ai_restore_enabled: false,
+            ai_restore_model: AiRestoreModel::FlashSr,
+            universr_steps: roo_dsp::DEFAULT_UNIVERSR_STEPS,
             target_format: TargetFormat::Pcm192k,
             selected_filter_id: "precise-linear".to_string(),
             headroom_db: -3.0,
@@ -121,10 +127,13 @@ mod tests {
         let cfg = AppSettings {
             output_mode: OutputMode::DlnaRenderer,
             selected_device_id: "dev-123".to_string(),
+            selected_asio_id: "{11943522-D565-11D2-854F-00A0C99F5D21}".to_string(),
             selected_dlna_udn: "uuid:abc".to_string(),
             selected_capture_id: "cap-vb".to_string(),
             dsp_enabled: true,
             ai_restore_enabled: true,
+            ai_restore_model: AiRestoreModel::Apollo,
+            universr_steps: 8,
             target_format: TargetFormat::Dsd128Native,
             selected_filter_id: "gauss-long".to_string(),
             headroom_db: -6.0,
@@ -150,6 +159,7 @@ mod tests {
         assert_eq!(partial.target_format, TargetFormat::Pcm192k);
         assert_eq!(partial.dither_type, DitherType::Gauss);
         assert!(!partial.ai_restore_enabled);
+        assert_eq!(partial.universr_steps, roo_dsp::DEFAULT_UNIVERSR_STEPS);
         assert!(partial.airplay_rx_enabled);
         assert!((partial.window_width - 1400.0).abs() < 0.01);
         assert!((partial.window_height - 820.0).abs() < 0.01);

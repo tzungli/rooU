@@ -173,6 +173,8 @@ impl From<&AudioCaptureDspConfig> for RealtimeDspConfig {
             dsd_48k: false,
             dither_type: roo_dsp::DitherType::default(),
             ai_restore_enabled: false,
+            ai_restore_model: roo_dsp::AiRestoreModel::FlashSr,
+            universr_steps: roo_dsp::DEFAULT_UNIVERSR_STEPS,
         }
     }
 }

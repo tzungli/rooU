@@ -5,14 +5,16 @@ mod airplay_receiver;
 mod audio_engine;
 mod dlna_client;
 mod dlna_receiver;
+mod gpu_monitor;
 mod http_source;
 mod settings;
 mod stream_server;
 mod tray;
 
 use std::borrow::Cow;
+use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use audio_engine::{
@@ -24,9 +26,13 @@ use gpui::{
     App, Application, AssetSource, Bounds, Context, PathPromptOptions, SharedString, Window,
     WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, svg,
 };
+use gpu_monitor::GpuMonitor;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use roo_dsp::{DitherType, FilterDescriptor};
-use roo_output::{CaptureAudioDevice, ProbeResult, RenderAudioDevice};
+use roo_dsp::{
+    ai_model_path_display, default_external_models_dir, is_ai_model_available,
+    normalize_universr_steps, AiRestoreModel, DitherType, FilterDescriptor,
+};
+use roo_output::{AsioDriverInfo, CaptureAudioDevice, ProbeResult, RenderAudioDevice};
 use settings::{load_settings, save_settings, AppSettings};
 use tray::{activate_existing_instance, try_acquire_single_instance, TrayController};
 
@@ -114,6 +120,83 @@ impl AssetSource for EmbeddedAssets {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ModelDownloadState {
+    downloading: bool,
+    progress_pct: u8,
+    error: Option<String>,
+}
+
+const GITHUB_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/tzungli/rooU/releases/latest";
+const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/tzungli/rooU/releases";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum UpdateCheckState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available {
+        latest_tag: String,
+        release_url: String,
+    },
+    Failed,
+}
+
+fn parse_version_tuple(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed);
+    let mut parts = stripped.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = match parts.next() {
+        Some(p) => p.parse::<u32>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(latest_tag: &str, current_version: &str) -> bool {
+    match (parse_version_tuple(latest_tag), parse_version_tuple(current_version)) {
+        (Some(latest), Some(current)) => latest > current,
+        _ => false,
+    }
+}
+
+fn sanitize_release_url(url: &str) -> &str {
+    let valid_prefix = url == GITHUB_RELEASES_PAGE_URL
+        || url.starts_with("https://github.com/tzungli/rooU/releases/");
+    let safe_chars = url.chars().all(|c| {
+        c.is_ascii_graphic() && !matches!(c, '&' | '|' | '^' | '"' | '<' | '>' | '%')
+    });
+    if valid_prefix && safe_chars {
+        url
+    } else {
+        GITHUB_RELEASES_PAGE_URL
+    }
+}
+
+fn open_release_page(url: &str) {
+    let target = sanitize_release_url(url);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
 struct RooUpscalerApp {
     engine: Arc<AudioEngine>,
     tray: TrayController,
@@ -125,6 +208,8 @@ struct RooUpscalerApp {
     selected_capture_id: String,
     devices: Vec<RenderAudioDevice>,
     selected_device_id: String,
+    asio_devices: Vec<AsioDriverInfo>,
+    selected_asio_id: String,
     probe: ProbeResult,
 
     dlna_devices: Vec<DlnaDevice>,
@@ -134,6 +219,8 @@ struct RooUpscalerApp {
     output_mode: OutputMode,
     dsp_enabled: bool,
     ai_restore_enabled: bool,
+    ai_restore_model: AiRestoreModel,
+    universr_steps: u8,
     target_format: TargetFormat,
     selected_filter_id: String,
     headroom_db: f64,
@@ -149,6 +236,12 @@ struct RooUpscalerApp {
     queue_index: Option<usize>,
     show_queue_panel: bool,
     queue_auto_advance_armed: bool,
+    model_dl_state: Arc<Mutex<ModelDownloadState>>,
+    last_dl_view: ModelDownloadState,
+    update_state: Arc<Mutex<UpdateCheckState>>,
+    last_update_view: UpdateCheckState,
+    gpu_monitor: GpuMonitor,
+    last_gpu_pct: Option<u8>,
 }
 
 impl RooUpscalerApp {
@@ -209,6 +302,18 @@ impl RooUpscalerApp {
                 .unwrap_or_default()
         };
 
+        let asio_devices = AudioEngine::list_asio_devices();
+        let selected_asio_id = if !initial.selected_asio_id.is_empty()
+            && asio_devices.iter().any(|d| d.id.eq_ignore_ascii_case(&initial.selected_asio_id))
+        {
+            initial.selected_asio_id.clone()
+        } else {
+            asio_devices
+                .first()
+                .map(|d| d.id.clone())
+                .unwrap_or_default()
+        };
+
         let probe = Self::probe_selected(&selected_device_id);
         let snapshot = engine.snapshot();
         let close_to_tray = initial.close_to_tray;
@@ -239,6 +344,26 @@ impl RooUpscalerApp {
                         if view.tray.drain_restore_requested() {
                             cx.activate(true);
                         }
+                        let dl_now = view.model_dl_state.lock().unwrap().clone();
+                        let dl_changed = dl_now != view.last_dl_view;
+                        if dl_changed {
+                            if let Some(err) = dl_now.error.clone() {
+                                if !dl_now.downloading {
+                                    view.snapshot.status = PlaybackStatus::Error(err);
+                                }
+                            }
+                            view.last_dl_view = dl_now.clone();
+                        }
+                        let upd_now = view.update_state.lock().unwrap().clone();
+                        let upd_changed = upd_now != view.last_update_view;
+                        if upd_changed {
+                            view.last_update_view = upd_now.clone();
+                        }
+                        let gpu_now = view.gpu_monitor.current_utilization_pct();
+                        let gpu_changed = gpu_now != view.last_gpu_pct;
+                        if gpu_changed {
+                            view.last_gpu_pct = gpu_now;
+                        }
                         let was_active = matches!(
                             view.snapshot.status,
                             PlaybackStatus::Playing | PlaybackStatus::Decoding
@@ -248,8 +373,16 @@ impl RooUpscalerApp {
                             next.status,
                             PlaybackStatus::Playing | PlaybackStatus::Decoding
                         );
-                        next_poll_ms = if active_now { 150 } else { 750 };
-                        if next != view.snapshot {
+                        next_poll_ms = if active_now
+                            || dl_now.downloading
+                            || matches!(upd_now, UpdateCheckState::Checking)
+                        {
+                            150
+                        } else {
+                            750
+                        };
+                        let snap_changed = next != view.snapshot;
+                        if snap_changed {
                             let finished_naturally =
                                 was_active && matches!(next.status, PlaybackStatus::Stopped);
                             view.snapshot = next;
@@ -264,6 +397,8 @@ impl RooUpscalerApp {
                                     view.queue_auto_advance_armed = false;
                                 }
                             }
+                        }
+                        if snap_changed || dl_changed || upd_changed || gpu_changed {
                             cx.notify();
                         }
                     })
@@ -286,6 +421,8 @@ impl RooUpscalerApp {
             selected_capture_id,
             devices,
             selected_device_id,
+            asio_devices,
+            selected_asio_id,
             probe,
             dlna_devices: Vec::new(),
             selected_dlna_udn: initial.selected_dlna_udn,
@@ -293,6 +430,8 @@ impl RooUpscalerApp {
             output_mode: initial.output_mode,
             dsp_enabled: initial.dsp_enabled,
             ai_restore_enabled: false,
+            ai_restore_model: initial.ai_restore_model,
+            universr_steps: normalize_universr_steps(initial.universr_steps),
             target_format: initial.target_format,
             selected_filter_id,
             headroom_db,
@@ -307,9 +446,16 @@ impl RooUpscalerApp {
             queue_index: None,
             show_queue_panel: false,
             queue_auto_advance_armed: false,
+            model_dl_state: Arc::new(Mutex::new(ModelDownloadState::default())),
+            last_dl_view: ModelDownloadState::default(),
+            update_state: Arc::new(Mutex::new(UpdateCheckState::Idle)),
+            last_update_view: UpdateCheckState::Idle,
+            gpu_monitor: GpuMonitor::start(),
+            last_gpu_pct: None,
         };
         app.sync_routing();
         app.scan_dlna(cx);
+        app.start_check_update(true, cx);
         app
     }
 
@@ -318,10 +464,13 @@ impl RooUpscalerApp {
         save_settings(&AppSettings {
             output_mode: self.output_mode,
             selected_device_id: self.selected_device_id.clone(),
+            selected_asio_id: self.selected_asio_id.clone(),
             selected_dlna_udn: self.selected_dlna_udn.clone(),
             selected_capture_id: self.selected_capture_id.clone(),
             dsp_enabled: self.dsp_enabled,
             ai_restore_enabled: false,
+            ai_restore_model: self.ai_restore_model,
+            universr_steps: self.universr_steps,
             target_format: self.target_format,
             selected_filter_id: self.selected_filter_id.clone(),
             headroom_db: self.headroom_db,
@@ -360,6 +509,15 @@ impl RooUpscalerApp {
             OutputMode::WasapiShared => Some(OutputTarget::WasapiShared {
                 device_id: self.selected_device_id.clone(),
             }),
+            OutputMode::Asio => {
+                if self.selected_asio_id.is_empty() && self.asio_devices.is_empty() {
+                    None
+                } else {
+                    Some(OutputTarget::Asio {
+                        device_id: self.selected_asio_id.clone(),
+                    })
+                }
+            }
             OutputMode::DlnaRenderer => self.selected_dlna_device().cloned().map(OutputTarget::Dlna),
         }
     }
@@ -370,6 +528,8 @@ impl RooUpscalerApp {
             target_format: self.target_format,
             dsp_enabled: self.dsp_enabled,
             ai_restore_enabled: self.ai_restore_enabled,
+            ai_restore_model: self.ai_restore_model,
+            universr_steps: self.universr_steps,
             filter_id: self.selected_filter_id.clone(),
             headroom_db: self.headroom_db,
             dsd_order: self.dsd_order,
@@ -482,6 +642,18 @@ impl RooUpscalerApp {
                 .map(|d| d.id.clone())
                 .unwrap_or_default();
         }
+        self.asio_devices = AudioEngine::list_asio_devices();
+        if !self
+            .asio_devices
+            .iter()
+            .any(|d| d.id.eq_ignore_ascii_case(&self.selected_asio_id))
+        {
+            self.selected_asio_id = self
+                .asio_devices
+                .first()
+                .map(|d| d.id.clone())
+                .unwrap_or_default();
+        }
         self.probe = Self::probe_selected(&self.selected_device_id);
         cx.notify();
     }
@@ -496,6 +668,227 @@ impl RooUpscalerApp {
             self.selected_capture_id = Self::pick_default_capture_id(&self.capture_devices);
         }
         cx.notify();
+    }
+
+    fn start_download_missing_models(&mut self, cx: &mut Context<Self>) {
+        {
+            let st = self.model_dl_state.lock().unwrap();
+            if st.downloading {
+                return;
+            }
+        }
+        let mut targets: Vec<(&'static str, &'static str)> = Vec::new();
+        let models_dir = default_external_models_dir();
+        for m in AiRestoreModel::ALL {
+            for &(fname, url) in m.required_model_files() {
+                if !targets.iter().any(|(f, _)| *f == fname)
+                    && roo_dsp::find_external_model(fname).is_none()
+                    && !models_dir.join(fname).is_file()
+                {
+                    targets.push((fname, url));
+                }
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.model_dl_state.lock().unwrap();
+            st.downloading = true;
+            st.progress_pct = 0;
+            st.error = None;
+            self.last_dl_view = st.clone();
+        }
+        cx.notify();
+
+        let state_arc = Arc::clone(&self.model_dl_state);
+        std::thread::Builder::new()
+            .name("roo-model-dl".to_string())
+            .spawn(move || {
+                let models_dir = default_external_models_dir();
+                if let Err(e) = std::fs::create_dir_all(&models_dir) {
+                    let mut st = state_arc.lock().unwrap();
+                    st.downloading = false;
+                    st.error = Some(format!("建立模型資料夾失敗: {}", e));
+                    return;
+                }
+                let client = match reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(600))
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let mut st = state_arc.lock().unwrap();
+                        st.downloading = false;
+                        st.error = Some(format!("初始化下載用戶端失敗: {}", e));
+                        return;
+                    }
+                };
+
+                let total_files = targets.len();
+                let mut buf = vec![0u8; 64 * 1024];
+                for (file_idx, (fname, url)) in targets.into_iter().enumerate() {
+                    let final_path = models_dir.join(fname);
+                    let part_path = models_dir.join(format!("{}.part", fname));
+                    let _ = std::fs::remove_file(&part_path);
+
+                    let mut resp = match client.get(url).send() {
+                        Ok(r) if r.status().is_success() => r,
+                        Ok(r) => {
+                            let mut st = state_arc.lock().unwrap();
+                            st.downloading = false;
+                            st.error = Some(format!("下載 {} 失敗: HTTP {}", fname, r.status()));
+                            return;
+                        }
+                        Err(e) => {
+                            let mut st = state_arc.lock().unwrap();
+                            st.downloading = false;
+                            st.error = Some(format!("下載 {} 連線失敗: {}", fname, e));
+                            return;
+                        }
+                    };
+
+                    let content_len = resp.content_length().unwrap_or(90_000_000).max(1);
+                    let mut file = match std::fs::File::create(&part_path) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let mut st = state_arc.lock().unwrap();
+                            st.downloading = false;
+                            st.error = Some(format!("寫入 {} 失敗: {}", part_path.display(), e));
+                            return;
+                        }
+                    };
+
+                    let mut received: u64 = 0;
+                    loop {
+                        match resp.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if let Err(e) = std::io::Write::write_all(&mut file, &buf[..n]) {
+                                    drop(file);
+                                    let _ = std::fs::remove_file(&part_path);
+                                    let mut st = state_arc.lock().unwrap();
+                                    st.downloading = false;
+                                    st.error = Some(format!("寫入 {} 失敗: {}", fname, e));
+                                    return;
+                                }
+                                received += n as u64;
+                                let file_frac = (received as f64 / content_len as f64).clamp(0.0, 1.0);
+                                let overall = ((file_idx as f64 + file_frac) / total_files as f64) * 100.0;
+                                state_arc.lock().unwrap().progress_pct = overall.round().clamp(0.0, 99.0) as u8;
+                            }
+                            Err(e) => {
+                                drop(file);
+                                let _ = std::fs::remove_file(&part_path);
+                                let mut st = state_arc.lock().unwrap();
+                                st.downloading = false;
+                                st.error = Some(format!("下載 {} 中斷: {}", fname, e));
+                                return;
+                            }
+                        }
+                    }
+                    drop(file);
+                    if let Err(e) = std::fs::rename(&part_path, &final_path) {
+                        let _ = std::fs::remove_file(&part_path);
+                        let mut st = state_arc.lock().unwrap();
+                        st.downloading = false;
+                        st.error = Some(format!("儲存 {} 失敗: {}", fname, e));
+                        return;
+                    }
+                }
+
+                let mut st = state_arc.lock().unwrap();
+                st.progress_pct = 100;
+                st.downloading = false;
+                st.error = None;
+            })
+            .ok();
+    }
+
+    fn start_check_update(&mut self, silent: bool, cx: &mut Context<Self>) {
+        {
+            let st = self.update_state.lock().unwrap();
+            if matches!(*st, UpdateCheckState::Checking) {
+                return;
+            }
+        }
+        if !silent {
+            let mut st = self.update_state.lock().unwrap();
+            *st = UpdateCheckState::Checking;
+            self.last_update_view = UpdateCheckState::Checking;
+            cx.notify();
+        }
+
+        let state_arc = Arc::clone(&self.update_state);
+        std::thread::Builder::new()
+            .name("roo-update-check".to_string())
+            .spawn(move || {
+                let current_version = env!("CARGO_PKG_VERSION");
+                let result = (|| -> Result<UpdateCheckState, ()> {
+                    let client = reqwest::blocking::Client::builder()
+                        .timeout(Duration::from_secs(10))
+                        .build()
+                        .map_err(|_| ())?;
+                    let resp = client
+                        .get(GITHUB_RELEASES_API_URL)
+                        .header(
+                            reqwest::header::USER_AGENT,
+                            format!("rooUpscaler/{}", current_version),
+                        )
+                        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                        .send()
+                        .map_err(|_| ())?;
+                    if !resp.status().is_success() {
+                        return Err(());
+                    }
+                    let body = resp.text().map_err(|_| ())?;
+                    let json: serde_json::Value = serde_json::from_str(&body).map_err(|_| ())?;
+                    let tag = json
+                        .get("tag_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let html_url = json
+                        .get("html_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(GITHUB_RELEASES_PAGE_URL);
+                    if is_newer_version(tag, current_version) {
+                        Ok(UpdateCheckState::Available {
+                            latest_tag: tag.to_string(),
+                            release_url: sanitize_release_url(html_url).to_string(),
+                        })
+                    } else {
+                        Ok(UpdateCheckState::UpToDate)
+                    }
+                })();
+
+                let next = match result {
+                    Ok(UpdateCheckState::Available {
+                        latest_tag,
+                        release_url,
+                    }) => UpdateCheckState::Available {
+                        latest_tag,
+                        release_url,
+                    },
+                    Ok(UpdateCheckState::UpToDate) => {
+                        if silent {
+                            UpdateCheckState::Idle
+                        } else {
+                            UpdateCheckState::UpToDate
+                        }
+                    }
+                    Ok(other) => other,
+                    Err(()) => {
+                        if silent {
+                            UpdateCheckState::Idle
+                        } else {
+                            UpdateCheckState::Failed
+                        }
+                    }
+                };
+                *state_arc.lock().unwrap() = next;
+            })
+            .ok();
     }
 
     fn start_capture_device(&mut self, dev: &CaptureAudioDevice, cx: &mut Context<Self>) {
@@ -745,12 +1138,33 @@ impl Render for RooUpscalerApp {
                 "直出 Bypass (1x 原音)".to_string().into()
             } else if self.target_format == TargetFormat::Native {
                 if self.ai_restore_enabled {
-                    "AI壓縮修復 | 原音 (1x)".to_string().into()
+                    if self.ai_restore_model.uses_universr() {
+                        format!(
+                            "AI: {} ({}步) | 原音 (1x)",
+                            self.ai_restore_model.label(),
+                            self.universr_steps
+                        )
+                        .into()
+                    } else {
+                        format!("AI: {} | 原音 (1x)", self.ai_restore_model.label()).into()
+                    }
                 } else {
                     "直出 Bypass (1x 原音)".to_string().into()
                 }
             } else {
-                let ai_tag = if self.ai_restore_enabled { " | AI壓縮修復" } else { "" };
+                let ai_tag = if self.ai_restore_enabled {
+                    if self.ai_restore_model.uses_universr() {
+                        format!(
+                            " | AI: {} ({}步)",
+                            self.ai_restore_model.label(),
+                            self.universr_steps
+                        )
+                    } else {
+                        format!(" | AI: {}", self.ai_restore_model.label())
+                    }
+                } else {
+                    String::new()
+                };
                 if self.target_format.is_dsd() {
                     let allow_48k = self.output_mode != OutputMode::DlnaRenderer;
                     let is_48k_dsd = allow_48k
@@ -812,6 +1226,38 @@ impl Render for RooUpscalerApp {
                     .into()
                 } else {
                     format!("DLNA 音響：{}", target_name).into()
+                }
+            }
+            OutputMode::Asio => {
+                let selected_asio_name = self
+                    .asio_devices
+                    .iter()
+                    .find(|d| d.id.eq_ignore_ascii_case(&self.selected_asio_id))
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("未選擇裝置");
+                if snap.dsd_rate > 0 && self.target_format.is_native_dsd() {
+                    format!(
+                        "ASIO ({}) @ {} (Native DSD)",
+                        selected_asio_name,
+                        Self::format_rate_khz(snap.stream_rate)
+                    )
+                    .into()
+                } else if snap.dsd_rate > 0 {
+                    format!(
+                        "ASIO ({}) @ DSD ({} DoP)",
+                        selected_asio_name,
+                        Self::format_rate_khz(snap.stream_rate)
+                    )
+                    .into()
+                } else if snap.stream_rate > 0 {
+                    format!(
+                        "ASIO ({}) @ {}",
+                        selected_asio_name,
+                        Self::format_rate_khz(snap.stream_rate)
+                    )
+                    .into()
+                } else {
+                    format!("ASIO：{}", selected_asio_name).into()
                 }
             }
             OutputMode::WasapiExclusive | OutputMode::WasapiShared => {
@@ -880,9 +1326,10 @@ impl Render for RooUpscalerApp {
         let dlna_dop_warning = self.output_mode == OutputMode::DlnaRenderer
             && self.dsp_enabled
             && self.target_format.is_dop();
-        let native_dsd_local_notice = self.output_mode != OutputMode::DlnaRenderer
-            && self.dsp_enabled
-            && self.target_format.is_native_dsd();
+        let native_dsd_local_notice =
+            matches!(self.output_mode, OutputMode::WasapiExclusive | OutputMode::WasapiShared)
+                && self.dsp_enabled
+                && self.target_format.is_native_dsd();
         let dlna_dsd_undeclared_notice = self.output_mode == OutputMode::DlnaRenderer
             && self.dsp_enabled
             && self.target_format.is_native_dsd()
@@ -959,6 +1406,50 @@ impl Render for RooUpscalerApp {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(status_fg)
                                     .child(snap.status.label()),
+                            )
+                            .when(
+                                matches!(
+                                    snap.status,
+                                    PlaybackStatus::Playing | PlaybackStatus::Decoding
+                                ) && snap.ai_active,
+                                |d| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(0xe0f2fe))
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(0x0284c7))
+                                            .child("AI"),
+                                    )
+                                },
+                            )
+                            .when(
+                                matches!(
+                                    snap.status,
+                                    PlaybackStatus::Playing | PlaybackStatus::Decoding
+                                ) && snap.gpu_active,
+                                |d| {
+                                    let gpu_label = match self.last_gpu_pct {
+                                        Some(pct) => format!("GPU {}%", pct),
+                                        None => "GPU".to_string(),
+                                    };
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(0xeef2ff))
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(0x4338ca))
+                                            .child(gpu_label),
+                                    )
+                                },
                             ),
                     )
                     .child(
@@ -968,6 +1459,40 @@ impl Render for RooUpscalerApp {
                             .items_center()
                             .gap_2()
                             .flex_shrink_0()
+                            .child({
+                                let upd = self.update_state.lock().unwrap().clone();
+                                let (lbl, active, disabled, click_url) = match upd {
+                                    UpdateCheckState::Idle => {
+                                        ("檢查更新".to_string(), false, false, None)
+                                    }
+                                    UpdateCheckState::Checking => {
+                                        ("檢查中...".to_string(), false, true, None)
+                                    }
+                                    UpdateCheckState::UpToDate => {
+                                        ("已是最新版".to_string(), false, false, None)
+                                    }
+                                    UpdateCheckState::Failed => {
+                                        ("檢查失敗".to_string(), false, false, None)
+                                    }
+                                    UpdateCheckState::Available {
+                                        latest_tag,
+                                        release_url,
+                                    } => (
+                                        format!("下載新版 {}", latest_tag),
+                                        true,
+                                        false,
+                                        Some(release_url),
+                                    ),
+                                };
+                                Self::render_pill_button("btn-check-update", lbl, active, disabled)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(ref url) = click_url {
+                                            open_release_page(url);
+                                        } else {
+                                            this.start_check_update(false, cx);
+                                        }
+                                    }))
+                            })
                             .child(
                                 Self::render_pill_button(
                                     "btn-airplay-rx",
@@ -1021,9 +1546,9 @@ impl Render for RooUpscalerApp {
                     .w_full()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .justify_between()
-                    .gap_3()
+                    .gap_5()
                     .px_4()
                     .py_3()
                     .rounded_lg()
@@ -1034,8 +1559,8 @@ impl Render for RooUpscalerApp {
                         div()
                             .flex()
                             .flex_col()
-                            .flex_1()
                             .min_w_0()
+                            .max_w(px(360.0))
                             .child(
                                 div()
                                     .text_base()
@@ -1045,7 +1570,6 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
-                                    .w_full()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
@@ -1060,7 +1584,6 @@ impl Render for RooUpscalerApp {
                         div()
                             .flex()
                             .flex_col()
-                            .flex_1()
                             .min_w_0()
                             .child(
                                 div()
@@ -1071,10 +1594,7 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
-                                    .w_full()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
@@ -1086,7 +1606,6 @@ impl Render for RooUpscalerApp {
                         div()
                             .flex()
                             .flex_col()
-                            .flex_1()
                             .min_w_0()
                             .child(
                                 div()
@@ -1097,10 +1616,7 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
-                                    .w_full()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0f172a))
@@ -1147,7 +1663,7 @@ impl Render for RooUpscalerApp {
                         .border_color(rgb(0xf59e0b))
                         .text_base()
                         .text_color(rgb(0x92400e))
-                        .child("提示：Native DSD (DSF 位元流) 僅支援輸出至「DLNA 音響」；若要使用本機 Windows WASAPI 輸出，請選擇 DSD64 (DoP) 或 PCM 升頻。"),
+                        .child("提示：Native DSD (DSF 位元流) 僅支援輸出至「ASIO」或「DLNA 音響」；若要使用本機 Windows WASAPI 輸出，請選擇 DSD64 (DoP) 或 PCM 升頻。"),
                 )
             })
             .when(dlna_dsd_undeclared_notice, |el| {
@@ -1481,6 +1997,8 @@ impl Render for RooUpscalerApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_row()
                                     .flex_wrap()
@@ -1489,6 +2007,7 @@ impl Render for RooUpscalerApp {
                                         div()
                                             .flex()
                                             .flex_row()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap_2()
                                             .child(div().text_base().text_color(rgb(0x475569)).child("Headroom:"))
@@ -1559,6 +2078,105 @@ impl Render for RooUpscalerApp {
                                                     this.restart_if_active(cx);
                                                 }))
                                             })),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(div().text_base().text_color(rgb(0x475569)).child("AI 修復模型:"))
+                                                    .children(AiRestoreModel::ALL.into_iter().enumerate().map(|(i, m)| {
+                                                        let avail = is_ai_model_available(m);
+                                                        Self::render_pill_button(
+                                                            SharedString::from(format!("aimod-{}", i)),
+                                                            m.label(),
+                                                            self.ai_restore_model == m,
+                                                            !self.dsp_enabled || !avail,
+                                                        )
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if !this.dsp_enabled || !is_ai_model_available(m) {
+                                                                return;
+                                                            }
+                                                            this.ai_restore_model = m;
+                                                            this.restart_if_active(cx);
+                                                        }))
+                                                    }))
+                                                    .child({
+                                                        let dl_st = self.model_dl_state.lock().unwrap().clone();
+                                                        let any_missing = AiRestoreModel::ALL
+                                                            .into_iter()
+                                                            .any(|m| !is_ai_model_available(m));
+                                                        let (lbl, active, disabled) = if dl_st.downloading {
+                                                            (format!("下載中 {}%", dl_st.progress_pct), true, true)
+                                                        } else if any_missing {
+                                                            ("下載模型".to_string(), false, false)
+                                                        } else {
+                                                            ("模型已下載".to_string(), false, true)
+                                                        };
+                                                        Self::render_pill_button("btn-download-models", lbl, active, disabled)
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                if !dl_st.downloading && any_missing {
+                                                                    this.start_download_missing_models(cx);
+                                                                }
+                                                            }))
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .text_base()
+                                                                    .text_color(rgb(0x475569))
+                                                                    .child("UniverSR 步數:"),
+                                                            )
+                                                            .children([2u8, 4, 8].into_iter().map(|st| {
+                                                                let enabled = self.dsp_enabled
+                                                                    && self.ai_restore_model.uses_universr();
+                                                                Self::render_pill_button(
+                                                                    SharedString::from(format!("uvstep-{}", st)),
+                                                                    format!("{} 步", st),
+                                                                    self.universr_steps == st,
+                                                                    !enabled,
+                                                                )
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    if !this.dsp_enabled
+                                                                        || !this.ai_restore_model.uses_universr()
+                                                                    {
+                                                                        return;
+                                                                    }
+                                                                    this.universr_steps = st;
+                                                                    this.restart_if_active(cx);
+                                                                }))
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_xs()
+                                                    .text_color(rgb(0x64748b))
+                                                    .child(format!(
+                                                        "模型路徑: {}",
+                                                        ai_model_path_display(self.ai_restore_model)
+                                                    )),
+                                            ),
                                     ),
                             )
                             .child(
@@ -1649,6 +2267,19 @@ impl Render for RooUpscalerApp {
                                     )
                                     .child(
                                         Self::render_pill_button(
+                                            "mode-asio",
+                                            "ASIO",
+                                            self.output_mode == OutputMode::Asio,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.output_mode = OutputMode::Asio;
+                                            this.refresh_devices(cx);
+                                            this.restart_if_active(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        Self::render_pill_button(
                                             "mode-dlna",
                                             "DLNA 音響",
                                             self.output_mode == OutputMode::DlnaRenderer,
@@ -1694,7 +2325,9 @@ impl Render for RooUpscalerApp {
                                     ),
                             )
                             // WASAPI devices pane
-                            .when(self.output_mode != OutputMode::DlnaRenderer, |col| {
+                            .when(
+                                matches!(self.output_mode, OutputMode::WasapiExclusive | OutputMode::WasapiShared),
+                                |col| {
                                 col.child(
                                     div()
                                         .flex()
@@ -1788,6 +2421,87 @@ impl Render for RooUpscalerApp {
                                                 .text_color(rgb(0x475569))
                                                 .child(supported_rates_text),
                                         ),
+                                )
+                            })
+                            // ASIO drivers pane
+                            .when(self.output_mode == OutputMode::Asio, |col| {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x334155))
+                                                .child(format!("本機 ASIO 裝置 ({})", self.asio_devices.len())),
+                                        )
+                                        .child(
+                                            Self::render_pill_button("btn-refresh-asio", "重新掃描", false, false)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.refresh_devices(cx);
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("asio-list")
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .gap_2()
+                                        .when(self.asio_devices.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .p_3()
+                                                    .rounded_md()
+                                                    .bg(rgb(0xf8fafc))
+                                                    .border_1()
+                                                    .border_color(rgb(0xe2e8f0))
+                                                    .text_base()
+                                                    .text_color(rgb(0x64748b))
+                                                    .child("尚未偵測到 Windows ASIO 驅動程式"),
+                                            )
+                                        })
+                                        .children(self.asio_devices.iter().enumerate().map(|(idx, drv)| {
+                                            let is_sel = drv.id.eq_ignore_ascii_case(&self.selected_asio_id);
+                                            let drv_id = drv.id.clone();
+                                            div()
+                                                .id(SharedString::from(format!("asio-dev-{}", idx)))
+                                                .p_2()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(if is_sel {
+                                                    rgb(0x0284c7)
+                                                } else {
+                                                    rgb(0xe2e8f0)
+                                                })
+                                                .bg(if is_sel { rgb(0xf0f9ff) } else { rgb(0xf8fafc) })
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0xe0f2fe)))
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0x0f172a))
+                                                        .child(drv.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(rgb(0x64748b))
+                                                        .child(drv.id.clone()),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.selected_asio_id = drv_id.clone();
+                                                    this.restart_if_active(cx);
+                                                }))
+                                        })),
                                 )
                             })
                             // DLNA renderers pane
@@ -2332,6 +3046,30 @@ mod tests {
         assert_eq!(format_display_version("0.1.0"), "v0.1");
         assert_eq!(format_display_version("0.2.0"), "v0.2");
         assert_eq!(format_display_version("1.0.0"), "v1.0");
+    }
+
+    #[test]
+    fn test_parse_version_tuple_and_is_newer_version() {
+        assert_eq!(parse_version_tuple("v0.4"), Some((0, 4, 0)));
+        assert_eq!(parse_version_tuple("V0.10.2"), Some((0, 10, 2)));
+        assert_eq!(parse_version_tuple("0.4.0"), Some((0, 4, 0)));
+        assert_eq!(parse_version_tuple("ai-models-v1"), None);
+
+        assert!(is_newer_version("v0.5", "0.4.0"));
+        assert!(is_newer_version("v0.10", "0.4.0"));
+        assert!(is_newer_version("v0.4.1", "0.4.0"));
+        assert!(!is_newer_version("v0.4", "0.4.0"));
+        assert!(!is_newer_version("v0.3", "0.4.0"));
+        assert!(!is_newer_version("ai-models-v1", "0.4.0"));
+
+        assert_eq!(
+            sanitize_release_url("https://github.com/tzungli/rooU/releases/tag/v0.5"),
+            "https://github.com/tzungli/rooU/releases/tag/v0.5"
+        );
+        assert_eq!(
+            sanitize_release_url("https://evil.example.com/releases"),
+            GITHUB_RELEASES_PAGE_URL
+        );
     }
 
     #[test]

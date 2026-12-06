@@ -3,6 +3,12 @@
 **/*.rs.bk
 *.pdb
 
+# AI model weights (downloaded/exported locally via scripts/export_ai_models.py)
+/models/*.onnx
+/models/*.bin
+/models/*.safetensors
+/models/*.ckpt
+
 # OS / Editor artifacts
 .DS_Store
 Thumbs.db
