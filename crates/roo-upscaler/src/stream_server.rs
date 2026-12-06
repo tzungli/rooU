@@ -19,6 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use crate::dlna_receiver::DlnaReceiverController;
+use crate::openhome_receiver::OpenHomeReceiverController;
 
 const STREAM_ALIGN_LCM: usize = 24_576;
 const HEAD_CACHE_CAP: usize = 64 * STREAM_ALIGN_LCM;
@@ -248,6 +249,7 @@ impl LiveHttpStream {
 struct ServerState {
     active_stream: Arc<Mutex<Option<Arc<LiveHttpStream>>>>,
     dlna_rx: Arc<Mutex<Option<Arc<DlnaReceiverController>>>>,
+    openhome_rx: Arc<Mutex<Option<Arc<OpenHomeReceiverController>>>>,
     active_cover: Arc<RwLock<(Vec<u8>, &'static str)>>,
 }
 
@@ -267,6 +269,7 @@ impl StreamServer {
         let state = ServerState {
             active_stream: Arc::new(Mutex::new(None)),
             dlna_rx: Arc::new(Mutex::new(None)),
+            openhome_rx: Arc::new(Mutex::new(None)),
             active_cover: Arc::new(RwLock::new((DEFAULT_COVER_PNG.to_vec(), "image/png"))),
         };
         let server = Arc::new(Self {
@@ -288,6 +291,10 @@ impl StreamServer {
             .route("/dlna-rx/scpd/{name}", get(handle_dlna_rx_scpd))
             .route("/dlna-rx/control/{svc}", post(handle_dlna_rx_control))
             .route("/dlna-rx/event/{svc}", any(handle_dlna_rx_event))
+            .route("/oh-rx/device.xml", get(handle_openhome_rx_device_xml))
+            .route("/oh-rx/scpd/{name}", get(handle_openhome_rx_scpd))
+            .route("/oh-rx/control/{svc}", post(handle_openhome_rx_control))
+            .route("/oh-rx/event/{svc}", any(handle_openhome_rx_event))
             .with_state(state);
 
         runtime.spawn(async move {
@@ -310,6 +317,10 @@ impl StreamServer {
 
     pub fn set_dlna_receiver(&self, rx: Arc<DlnaReceiverController>) {
         *self.state.dlna_rx.lock().unwrap() = Some(rx);
+    }
+
+    pub fn set_openhome_receiver(&self, rx: Arc<OpenHomeReceiverController>) {
+        *self.state.openhome_rx.lock().unwrap() = Some(rx);
     }
 
     pub fn set_cover_art(&self, data: Option<(Vec<u8>, &'static str)>) {
@@ -497,6 +508,89 @@ async fn handle_dlna_rx_event(
 ) -> Response {
     let path = format!("/dlna-rx/event/{}", svc);
     dispatch_dlna_rx(&state, &method, &path, &headers, &body)
+}
+
+fn dispatch_openhome_rx(
+    state: &ServerState,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    body: &str,
+) -> Response {
+    let rx_opt = state.openhome_rx.lock().unwrap().clone();
+    let Some(rx) = rx_opt else {
+        return (StatusCode::NOT_FOUND, "OpenHome receiver unavailable").into_response();
+    };
+    let soap_action = headers.get("soapaction").and_then(|v| v.to_str().ok());
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let callback = headers.get("callback").and_then(|v| v.to_str().ok());
+    let sid = headers.get("sid").and_then(|v| v.to_str().ok());
+    let timeout = headers.get("timeout").and_then(|v| v.to_str().ok());
+    let resp = rx.handle_http(
+        method.as_str(),
+        path,
+        soap_action,
+        host,
+        callback,
+        sid,
+        timeout,
+        body,
+    );
+
+    let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::OK);
+    let mut out_headers = HeaderMap::new();
+    if let Ok(ct) = HeaderValue::from_str(resp.content_type) {
+        out_headers.insert(header::CONTENT_TYPE, ct);
+    }
+    for (k, v) in resp.headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) {
+            out_headers.insert(name, val);
+        }
+    }
+    (status, out_headers, resp.body).into_response()
+}
+
+async fn handle_openhome_rx_device_xml(
+    method: Method,
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+) -> Response {
+    dispatch_openhome_rx(&state, &method, "/oh-rx/device.xml", &headers, "")
+}
+
+async fn handle_openhome_rx_scpd(
+    method: Method,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+) -> Response {
+    let path = format!("/oh-rx/scpd/{}", name);
+    dispatch_openhome_rx(&state, &method, &path, &headers, "")
+}
+
+async fn handle_openhome_rx_control(
+    method: Method,
+    Path(svc): Path<String>,
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+    body: String,
+) -> Response {
+    let path = format!("/oh-rx/control/{}", svc);
+    dispatch_openhome_rx(&state, &method, &path, &headers, &body)
+}
+
+async fn handle_openhome_rx_event(
+    method: Method,
+    Path(svc): Path<String>,
+    headers: HeaderMap,
+    State(state): State<ServerState>,
+    body: String,
+) -> Response {
+    let path = format!("/oh-rx/event/{}", svc);
+    dispatch_openhome_rx(&state, &method, &path, &headers, &body)
 }
 
 #[cfg(test)]
@@ -809,5 +903,62 @@ mod tests {
                 Some("image/png")
             );
         });
+    }
+
+    #[test]
+    fn test_http_server_routes_openhome_receiver_xml_soap_and_gena() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = StreamServer::start(&rt, 0).unwrap();
+        let oh_rx = OpenHomeReceiverController::new(server.port());
+        oh_rx.start(&rt);
+        server.set_openhome_receiver(Arc::clone(&oh_rx));
+
+        let base = format!("http://127.0.0.1:{}", server.port());
+        rt.block_on(async {
+            let client = reqwest::Client::new();
+            let dev_xml = client
+                .get(format!("{}/oh-rx/device.xml", base))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(dev_xml.status(), reqwest::StatusCode::OK);
+            let dev_body = dev_xml.text().await.unwrap();
+            assert!(dev_body.contains("urn:av-openhome-org:device:Source:1"));
+
+            let insert_soap = r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+  <s:Body>
+    <u:Insert xmlns:u="urn:av-openhome-org:service:Playlist:1">
+      <AfterId>0</AfterId>
+      <Uri>http://192.168.1.99/track.flac</Uri>
+      <Metadata></Metadata>
+    </u:Insert>
+  </s:Body>
+</s:Envelope>"#;
+            let ins_resp = client
+                .post(format!("{}/oh-rx/control/playlist", base))
+                .header("SOAPACTION", "\"urn:av-openhome-org:service:Playlist:1#Insert\"")
+                .body(insert_soap)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ins_resp.status(), reqwest::StatusCode::OK);
+            let ins_body = ins_resp.text().await.unwrap();
+            assert!(ins_body.contains("<NewId>1</NewId>"));
+
+            let sub_method = reqwest::Method::from_bytes(b"SUBSCRIBE").unwrap();
+            let sub_resp = client
+                .request(sub_method, format!("{}/oh-rx/event/playlist", base))
+                .header("CALLBACK", "<http://127.0.0.1:1/unused>")
+                .header("NT", "upnp:event")
+                .header("TIMEOUT", "Second-1800")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(sub_resp.status(), reqwest::StatusCode::OK);
+            assert!(sub_resp.headers().get("sid").is_some());
+        });
+
+        oh_rx.stop(&rt);
     }
 }

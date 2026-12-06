@@ -697,7 +697,11 @@ mod tests {
             let num_blocks = (dsd_rate as usize + DSD_SAMPLES_PER_BLOCK - 1) / DSD_SAMPLES_PER_BLOCK;
             let inv_ratio = 1.0 / stage2_ratio as f64;
 
-            for &(name, ord) in &[("ASDM7EC", 70u8), ("ASDM7EC-super512+fs", 75u8)] {
+            for &(name, ord) in &[
+                ("ASDM7EC", 70u8),
+                ("ASDM7EC-super512+fs", 75u8),
+                ("ASDM7EC-ul", 78u8),
+            ] {
                 let mut m = DsdModulator::new(ord, "precise-linear", DitherType::Gauss, None);
                 m.set_dsd_rate(dsd_rate);
                 let mut out = vec![0u8; num_blocks * 2 * DSD_BLOCK_SIZE];
@@ -725,7 +729,11 @@ mod tests {
         }
 
         // -3 dBFS PCM (+0.1 dB SACD) and 0 dBFS PCM (0.99 full-scale) stability stress tests at DSD512
-        for &(ord_name, ord_id) in &[("ASDM5EC-super512+fs", 55u8), ("ASDM7EC-super512+fs", 75u8)] {
+        for &(ord_name, ord_id) in &[
+            ("ASDM5EC-super512+fs", 55u8),
+            ("ASDM7EC-super512+fs", 75u8),
+            ("ASDM7EC-ul", 78u8),
+        ] {
             for &(label, amp_stress) in &[("-3dBFS", 0.707f64), ("0dBFS", 0.99f64)] {
                 let pcm_stress: Vec<f64> = (0..in_len)
                     .map(|i| amp_stress * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / src_rate).sin())

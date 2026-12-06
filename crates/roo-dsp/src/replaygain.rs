@@ -285,6 +285,227 @@ impl AlbumLoudnessAccumulator {
     }
 }
 
+/// 4x oversampled polyphase FIR True Peak detector (ITU-R BS.1770-4 Annex 2 style,
+/// 4 phases × 12 taps normalized per phase for unity DC gain).
+#[derive(Debug, Clone)]
+pub struct TruePeakDetector {
+    phases: [[f64; 12]; 4],
+    hist_l: [f64; 12],
+    hist_r: [f64; 12],
+    pos: usize,
+}
+
+impl Default for TruePeakDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TruePeakDetector {
+    pub fn new() -> Self {
+        // 48-tap Kaiser-windowed sinc (beta = 7.0, fc = 0.225 of 4x rate -> <0.02 dB droop at 0.45 fs)
+        // decomposed into 4 polyphase branches of 12 taps, each normalized to sum = 1.0.
+        const TAPS_PER_PHASE: usize = 12;
+        const PHASES: usize = 4;
+        const TOTAL: usize = TAPS_PER_PHASE * PHASES;
+        let center = 22.0f64; // places phase 0 centered near tap index 5 (delay 5 samples)
+        let fc = 0.235f64;
+        let beta = 6.8f64;
+        let inv_i0 = 1.0 / bessel_i0_tp(beta);
+
+        let mut raw = [0.0f64; TOTAL];
+        for (idx, slot) in raw.iter_mut().enumerate() {
+            let x = idx as f64 - center;
+            let norm = x / (TOTAL as f64 * 0.5);
+            let win = if norm.abs() >= 1.0 {
+                0.0
+            } else {
+                bessel_i0_tp(beta * (1.0 - norm * norm).max(0.0).sqrt()) * inv_i0
+            };
+            let sinc = if x.abs() < 1e-12 {
+                2.0 * fc
+            } else {
+                (2.0 * PI * fc * x).sin() / (PI * x)
+            };
+            *slot = sinc * win;
+        }
+
+        let mut phases = [[0.0f64; 12]; 4];
+        for p in 0..PHASES {
+            let mut sum = 0.0;
+            for t in 0..TAPS_PER_PHASE {
+                // Reverse tap index so hist_idx * phase dot-product aligns phase 0..3 cleanly
+                let v = raw[t * PHASES + (PHASES - 1 - p)];
+                phases[p][t] = v;
+                sum += v;
+            }
+            if sum.abs() > 1e-12 {
+                for t in 0..TAPS_PER_PHASE {
+                    phases[p][t] /= sum;
+                }
+            }
+        }
+
+        Self {
+            phases,
+            hist_l: [0.0; 12],
+            hist_r: [0.0; 12],
+            pos: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hist_l.fill(0.0);
+        self.hist_r.fill(0.0);
+        self.pos = 0;
+    }
+
+    /// Push one stereo sample and return the maximum absolute 4x interpolated True Peak
+    /// across both channels around the aligned tap window.
+    #[inline]
+    pub fn process_sample(&mut self, l: f64, r: f64) -> f64 {
+        self.hist_l[self.pos] = l;
+        self.hist_r[self.pos] = r;
+
+        let mut max_tp = l.abs().max(r.abs());
+        for p in 0..4 {
+            let coeffs = &self.phases[p];
+            let mut acc_l = 0.0;
+            let mut acc_r = 0.0;
+            let mut idx = self.pos;
+            for &c in coeffs {
+                acc_l += self.hist_l[idx] * c;
+                acc_r += self.hist_r[idx] * c;
+                idx = if idx == 0 { 11 } else { idx - 1 };
+            }
+            let tp = acc_l.abs().max(acc_r.abs());
+            if tp > max_tp {
+                max_tp = tp;
+            }
+        }
+
+        self.pos = if self.pos == 11 { 0 } else { self.pos + 1 };
+        max_tp
+    }
+}
+
+fn bessel_i0_tp(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 3.75 {
+        let y = (x / 3.75).powi(2);
+        1.0 + y
+            * (3.5156229
+                + y * (3.0899424
+                    + y * (1.2067492 + y * (0.2659732 + y * (0.0360768 + y * 0.0045813)))))
+    } else {
+        let y = 3.75 / ax;
+        (ax.exp() / ax.sqrt())
+            * (0.39894228
+                + y * (0.01328592
+                    + y * (0.00225319
+                        + y * (-0.00157565
+                            + y * (0.00916281
+                                + y * (-0.02057706
+                                    + y * (0.02635537
+                                        + y * (-0.01647633 + y * 0.00392377))))))))
+    }
+}
+
+/// Real-time adaptive True-Peak headroom limiter (BS.1770 4x oversampled lookahead).
+/// - Bit-identical unity gain (`1.0`) whenever True Peak stays at or below `-0.5 dBTP`.
+/// - Fast smooth attack (~1 ms) + slow transparent release (~1500 ms) so hot masters
+///   never clip inter-sample peaks while dynamic tracks keep full crest factor.
+#[derive(Debug, Clone)]
+pub struct AdaptiveHeadroomLimiter {
+    detector: TruePeakDetector,
+    target_tp: f64,
+    gain: f64,
+    attack_coeff: f64,
+    release_coeff: f64,
+    delay_l: [f64; 6],
+    delay_r: [f64; 6],
+    delay_pos: usize,
+    peak_hold_tp: f64,
+}
+
+impl AdaptiveHeadroomLimiter {
+    pub fn new(sample_rate: f64) -> Self {
+        let sr = if sample_rate.is_finite() && sample_rate >= 8000.0 {
+            sample_rate
+        } else {
+            44100.0
+        };
+        let target_tp = 10.0f64.powf(-0.5 / 20.0); // -0.5 dBTP ≈ 0.94406
+        let attack_coeff = (-1.0 / (0.0005 * sr).max(1.0)).exp();
+        let release_coeff = (-1.0 / (1.500 * sr).max(1.0)).exp();
+        Self {
+            detector: TruePeakDetector::new(),
+            target_tp,
+            gain: 1.0,
+            attack_coeff,
+            release_coeff,
+            delay_l: [0.0; 6],
+            delay_r: [0.0; 6],
+            delay_pos: 0,
+            peak_hold_tp: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.detector.reset();
+        self.gain = 1.0;
+        self.delay_l.fill(0.0);
+        self.delay_r.fill(0.0);
+        self.delay_pos = 0;
+        self.peak_hold_tp = 0.0;
+    }
+
+    pub fn current_attenuation_db(&self) -> f64 {
+        20.0 * self.gain.clamp(1e-6, 1.0).log10()
+    }
+
+    pub fn process_stereo(&mut self, left: &mut [f64], right: &mut [f64]) {
+        let n = left.len().min(right.len());
+        for i in 0..n {
+            let in_l = left[i];
+            let in_r = right[i];
+            let tp = self.detector.process_sample(in_l, in_r);
+
+            if tp > self.peak_hold_tp {
+                self.peak_hold_tp = tp;
+            } else {
+                self.peak_hold_tp = tp.max(self.peak_hold_tp * self.release_coeff);
+            }
+
+            let req_gain = if self.peak_hold_tp > self.target_tp {
+                (self.target_tp / self.peak_hold_tp).clamp(0.1, 1.0)
+            } else {
+                1.0
+            };
+
+            if req_gain < self.gain {
+                self.gain = self.gain * self.attack_coeff + req_gain * (1.0 - self.attack_coeff);
+                if self.gain > req_gain && tp * self.gain > self.target_tp {
+                    // Instant guard if fast transient would still exceed target_tp
+                    self.gain = req_gain;
+                }
+            } else {
+                self.gain = (self.gain * self.release_coeff + req_gain * (1.0 - self.release_coeff))
+                    .min(1.0);
+            }
+
+            let dl = self.delay_l[self.delay_pos];
+            let dr = self.delay_r[self.delay_pos];
+            self.delay_l[self.delay_pos] = in_l;
+            self.delay_r[self.delay_pos] = in_r;
+            self.delay_pos = (self.delay_pos + 1) % 6;
+
+            left[i] = dl * self.gain;
+            right[i] = dr * self.gain;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,5 +607,61 @@ mod tests {
         gated_album.push_track(loud.block_powers(), loud.peak());
         let gated_res = gated_album.finish().unwrap();
         assert!((gated_res.lufs - l_res.lufs).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_true_peak_and_adaptive_limiter() {
+        // 11.025 kHz sine at 44.1 kHz sampled at 45 deg: sample peak = 0.90, true peak = 0.90 * sqrt(2) ≈ 1.2728 (+2.10 dBTP)
+        const SR: f64 = 44_100.0;
+        let mut det = TruePeakDetector::new();
+        let mut max_tp = 0.0f64;
+        let mut max_sp = 0.0f64;
+        let amp = 0.90 * std::f64::consts::SQRT_2;
+        for i in 0..4096 {
+            let s = amp * (2.0 * PI * 11_025.0 * i as f64 / SR + PI * 0.25).sin();
+            max_sp = max_sp.max(s.abs());
+            max_tp = max_tp.max(det.process_sample(s, s));
+        }
+        assert!(max_sp < 0.91, "sample peak should stay ~0.90, got {}", max_sp);
+        assert!(
+            max_tp > 1.24,
+            "4x True Peak should catch +2 dBTP ISP (>1.24), got {}",
+            max_tp
+        );
+
+        // AdaptiveHeadroomLimiter attenuates hot ISP signal back below -0.3 dBTP
+        let mut limiter = AdaptiveHeadroomLimiter::new(SR);
+        let mut l: Vec<f64> = (0..4096)
+            .map(|i| amp * (2.0 * PI * 11_025.0 * i as f64 / SR + PI * 0.25).sin())
+            .collect();
+        let mut r = l.clone();
+        limiter.process_stereo(&mut l, &mut r);
+        assert!(
+            limiter.current_attenuation_db() < -2.0,
+            "expected > 2 dB adaptive headroom reduction, got {:.2} dB",
+            limiter.current_attenuation_db()
+        );
+
+        let mut verify_det = TruePeakDetector::new();
+        let mut post_tp = 0.0f64;
+        for &x in &l[256..] {
+            post_tp = post_tp.max(verify_det.process_sample(x, x));
+        }
+        let post_dbtp = 20.0 * post_tp.max(1e-12).log10();
+        assert!(
+            post_dbtp <= -0.3,
+            "post-limiter True Peak should be <= -0.3 dBTP, got {:.2} dBTP",
+            post_dbtp
+        );
+
+        // Quiet -12 dBFS signal keeps 0.0 dB unity gain
+        let mut quiet_lim = AdaptiveHeadroomLimiter::new(SR);
+        let mut ql = vec![0.25; 1024];
+        let mut qr = vec![-0.25; 1024];
+        quiet_lim.process_stereo(&mut ql, &mut qr);
+        assert!(
+            quiet_lim.current_attenuation_db().abs() < 1e-9,
+            "quiet signal must keep 0.0 dB gain"
+        );
     }
 }

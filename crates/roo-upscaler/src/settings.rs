@@ -17,15 +17,18 @@ pub struct AppSettings {
     pub ai_restore_enabled: bool,
     pub ai_restore_model: AiRestoreModel,
     pub universr_steps: u8,
+    pub ai_use_cuda: bool,
     pub target_format: TargetFormat,
     pub selected_filter_id: String,
     pub headroom_db: f64,
     pub dsd_order: u8,
     pub dsd_48k: bool,
     pub dither_type: DitherType,
+    pub adaptive_headroom: bool,
     pub volume_pct: u8,
     pub airplay_rx_enabled: bool,
     pub dlna_rx_enabled: bool,
+    pub openhome_rx_enabled: bool,
     pub close_to_tray: bool,
     pub window_width: f32,
     pub window_height: f32,
@@ -43,15 +46,18 @@ impl Default for AppSettings {
             ai_restore_enabled: false,
             ai_restore_model: AiRestoreModel::FlashSr,
             universr_steps: roo_dsp::DEFAULT_UNIVERSR_STEPS,
+            ai_use_cuda: false,
             target_format: TargetFormat::Pcm192k,
             selected_filter_id: "precise-linear".to_string(),
             headroom_db: -3.0,
             dsd_order: 5,
             dsd_48k: false,
             dither_type: DitherType::Gauss,
+            adaptive_headroom: true,
             volume_pct: 100,
             airplay_rx_enabled: true,
             dlna_rx_enabled: true,
+            openhome_rx_enabled: true,
             close_to_tray: false,
             window_width: 1400.0,
             window_height: 820.0,
@@ -134,15 +140,18 @@ mod tests {
             ai_restore_enabled: true,
             ai_restore_model: AiRestoreModel::Apollo,
             universr_steps: 4,
+            ai_use_cuda: true,
             target_format: TargetFormat::Dsd128Native,
             selected_filter_id: "gauss-long".to_string(),
             headroom_db: -6.0,
             dsd_order: 7,
             dsd_48k: true,
             dither_type: DitherType::NoiseShaped,
+            adaptive_headroom: false,
             volume_pct: 80,
             airplay_rx_enabled: false,
             dlna_rx_enabled: true,
+            openhome_rx_enabled: false,
             close_to_tray: true,
             window_width: 1280.0,
             window_height: 760.0,
@@ -158,9 +167,12 @@ mod tests {
         assert_eq!(partial.volume_pct, 50);
         assert_eq!(partial.target_format, TargetFormat::Pcm192k);
         assert_eq!(partial.dither_type, DitherType::Gauss);
+        assert!(partial.adaptive_headroom);
         assert!(!partial.ai_restore_enabled);
         assert_eq!(partial.universr_steps, roo_dsp::DEFAULT_UNIVERSR_STEPS);
+        assert!(!partial.ai_use_cuda);
         assert!(partial.airplay_rx_enabled);
+        assert!(partial.openhome_rx_enabled);
         assert!((partial.window_width - 1400.0).abs() < 0.01);
         assert!((partial.window_height - 820.0).abs() < 0.01);
 

@@ -126,9 +126,152 @@ where
     }
 }
 
+/// Stream raw big-endian LPCM (`audio/L16` or `audio/L24`) from any reader into stereo `f64` chunks.
+pub fn stream_raw_lpcm_be_reader<R, F>(
+    mut reader: R,
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    mut on_chunk: F,
+) -> Result<u32>
+where
+    R: std::io::Read,
+    F: FnMut(u32, &[f64], &[f64]) -> bool,
+{
+    anyhow::ensure!(sample_rate > 0, "Invalid LPCM sample rate: {}", sample_rate);
+    anyhow::ensure!(channels >= 1, "Invalid LPCM channel count: {}", channels);
+    anyhow::ensure!(
+        bits_per_sample == 16 || bits_per_sample == 24,
+        "Unsupported raw LPCM bit depth: {}",
+        bits_per_sample
+    );
+
+    const CHUNK_FRAMES: usize = 4096;
+    let ch = channels as usize;
+    let bps_bytes = (bits_per_sample / 8) as usize;
+    let frame_bytes = ch * bps_bytes;
+    let mut read_buf = vec![0u8; CHUNK_FRAMES * frame_bytes];
+    let mut carry = Vec::with_capacity(frame_bytes * 2);
+    let mut left = Vec::with_capacity(CHUNK_FRAMES);
+    let mut right = Vec::with_capacity(CHUNK_FRAMES);
+
+    loop {
+        let n = reader.read(&mut read_buf)?;
+        if n == 0 {
+            break;
+        }
+        carry.extend_from_slice(&read_buf[..n]);
+        let complete_frames = carry.len() / frame_bytes;
+        if complete_frames == 0 {
+            continue;
+        }
+        let consumed = complete_frames * frame_bytes;
+        left.clear();
+        right.clear();
+
+        for frame in carry[..consumed].chunks_exact(frame_bytes) {
+            if bits_per_sample == 16 {
+                let l = i16::from_be_bytes([frame[0], frame[1]]) as f64 / 32768.0;
+                let r = if ch > 1 {
+                    i16::from_be_bytes([frame[2], frame[3]]) as f64 / 32768.0
+                } else {
+                    l
+                };
+                left.push(l);
+                right.push(r);
+            } else {
+                let l_raw =
+                    ((frame[0] as i8 as i32) << 16) | ((frame[1] as i32) << 8) | (frame[2] as i32);
+                let l = l_raw as f64 / 8_388_608.0;
+                let r = if ch > 1 {
+                    let r_raw = ((frame[3] as i8 as i32) << 16)
+                        | ((frame[4] as i32) << 8)
+                        | (frame[5] as i32);
+                    r_raw as f64 / 8_388_608.0
+                } else {
+                    l
+                };
+                left.push(l);
+                right.push(r);
+            }
+        }
+        carry.drain(..consumed);
+
+        if !on_chunk(sample_rate, &left, &right) {
+            return Ok(sample_rate);
+        }
+    }
+
+    Ok(sample_rate)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_stream_raw_lpcm_be_reader_l16_and_l24() {
+        // Test 16-bit BE stereo across odd-sized partial reads
+        let mut l16_bytes = Vec::new();
+        l16_bytes.extend_from_slice(&16384i16.to_be_bytes());
+        l16_bytes.extend_from_slice(&(-16384i16).to_be_bytes());
+        l16_bytes.extend_from_slice(&32767i16.to_be_bytes());
+        l16_bytes.extend_from_slice(&(-32768i16).to_be_bytes());
+
+        struct OddReader<'a>(&'a [u8], usize);
+        impl<'a> std::io::Read for OddReader<'a> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.1 >= self.0.len() {
+                    return Ok(0);
+                }
+                let take = 3.min(buf.len()).min(self.0.len() - self.1);
+                buf[..take].copy_from_slice(&self.0[self.1..self.1 + take]);
+                self.1 += take;
+                Ok(take)
+            }
+        }
+
+        let mut got_l = Vec::new();
+        let mut got_r = Vec::new();
+        let sr = stream_raw_lpcm_be_reader(OddReader(&l16_bytes, 0), 48_000, 2, 16, |r, l, rr| {
+            assert_eq!(r, 48_000);
+            got_l.extend_from_slice(l);
+            got_r.extend_from_slice(rr);
+            true
+        })
+        .unwrap();
+        assert_eq!(sr, 48_000);
+        assert_eq!(got_l.len(), 2);
+        assert!((got_l[0] - 0.5).abs() < 1e-6);
+        assert!((got_r[0] + 0.5).abs() < 1e-6);
+        assert!((got_r[1] + 1.0).abs() < 1e-6);
+
+        // Test 24-bit BE stereo
+        let mut l24_bytes = Vec::new();
+        // +0.5 -> 0x400000, -0.5 -> 0xC00000
+        l24_bytes.extend_from_slice(&[0x40, 0x00, 0x00]);
+        l24_bytes.extend_from_slice(&[0xC0, 0x00, 0x00]);
+        // -1.0 -> 0x800000, +fullscale -> 0x7FFFFF
+        l24_bytes.extend_from_slice(&[0x80, 0x00, 0x00]);
+        l24_bytes.extend_from_slice(&[0x7F, 0xFF, 0xFF]);
+
+        got_l.clear();
+        got_r.clear();
+        let sr24 =
+            stream_raw_lpcm_be_reader(OddReader(&l24_bytes, 0), 96_000, 2, 24, |r, l, rr| {
+                assert_eq!(r, 96_000);
+                got_l.extend_from_slice(l);
+                got_r.extend_from_slice(rr);
+                true
+            })
+            .unwrap();
+        assert_eq!(sr24, 96_000);
+        assert_eq!(got_l.len(), 2);
+        assert!((got_l[0] - 0.5).abs() < 1e-7);
+        assert!((got_r[0] + 0.5).abs() < 1e-7);
+        assert!((got_l[1] + 1.0).abs() < 1e-7);
+        assert!((got_r[1] - (8_388_607.0 / 8_388_608.0)).abs() < 1e-7);
+    }
 
     #[test]
     fn test_stream_pcm_chunks_and_early_cancel() {

@@ -175,6 +175,8 @@ impl From<&AudioCaptureDspConfig> for RealtimeDspConfig {
             ai_restore_enabled: false,
             ai_restore_model: roo_dsp::AiRestoreModel::FlashSr,
             universr_steps: roo_dsp::DEFAULT_UNIVERSR_STEPS,
+            ai_use_cuda: false,
+            adaptive_headroom: true,
         }
     }
 }

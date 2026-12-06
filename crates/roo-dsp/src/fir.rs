@@ -695,22 +695,20 @@ pub fn build_poly_ext3_filter(fs_out: f64, src_rate: f64) -> FirFilter {
     filter
 }
 
-/// 高斯長階，線性相位 (Gauss Long, Linear Phase — 仿 HQPlayer poly-sinc-gauss-long)
-///
-/// 演算法特點：
-/// - 純高斯窗（Pure Gaussian Window）加權長階多相 Sinc 濾波器（單側 224 輸入取樣點，總跨度 449 階）
-/// - sigma = 0.17 * L，窗邊緣自然衰減 < -150 dB，無截斷旁瓣洩漏
-/// - 截止頻率 0.476 * fs_in（44.1kHz 下約 20.99 kHz），0–20 kHz 通帶極致平坦，奈奎斯特點即達 -140 dB 以上深度阻帶抑制
-/// - 嚴格線性相位對稱，時域衝激響應呈平滑高斯包絡、無硬切邊震盪，兼顧高解析、寬鬆音場與自然瞬態
-pub fn build_hq_poly_sinc_gauss_long_filter(fs_out: f64, src_rate: f64) -> FirFilter {
+fn build_gaussian_sinc_filter(
+    fs_out: f64,
+    src_rate: f64,
+    fc_rel: f64,
+    l_in: i32,
+    sigma_rel: f64,
+) -> FirFilter {
     let ratio = fs_out / src_rate;
     let integer_ratio = (ratio - ratio.round()).abs() < 1e-9;
     let s = if integer_ratio { 1 } else { 32 };
 
-    let fc = (0.476 * src_rate).min(0.485 * fs_out);
-    let l_in = 224i32;
+    let fc = (fc_rel * src_rate).min(0.485 * fs_out);
     let l = (l_in as f64 * ratio).round().max(16.0) as i32;
-    let sigma = 0.17 * l as f64;
+    let sigma = sigma_rel * l as f64;
 
     let half = l * s as i32;
     let n = (2 * half + 2) as usize;
@@ -746,6 +744,27 @@ pub fn build_hq_poly_sinc_gauss_long_filter(fs_out: f64, src_rate: f64) -> FirFi
     };
     filter.poly_phases = build_fir_phases(&filter);
     filter
+}
+
+/// 高斯長階，線性相位 (Gauss Long, Linear Phase — 仿 HQPlayer poly-sinc-gauss-long)
+///
+/// 演算法特點：
+/// - 純高斯窗（Pure Gaussian Window）加權長階多相 Sinc 濾波器（單側 224 輸入取樣點，總跨度 449 階）
+/// - sigma = 0.17 * L，窗邊緣自然衰減 < -150 dB，無截斷旁瓣洩漏
+/// - 截止頻率 0.476 * fs_in（44.1kHz 下約 20.99 kHz），0–20 kHz 通帶極致平坦，奈奎斯特點即達 -140 dB 以上深度阻帶抑制
+/// - 嚴格線性相位對稱，時域衝激響應呈平滑高斯包絡、無硬切邊震盪，兼顧高解析、寬鬆音場與自然瞬態
+pub fn build_hq_poly_sinc_gauss_long_filter(fs_out: f64, src_rate: f64) -> FirFilter {
+    build_gaussian_sinc_filter(fs_out, src_rate, 0.476, 224, 0.17)
+}
+
+/// 旗艦切趾高斯超長階，線性相位 (Gauss XLA Apodizing, Linear Phase — 仿 HQPlayer poly-sinc-gauss-xla)
+///
+/// 演算法特點：
+/// - 單側 512 輸入取樣點（1025 階輸入寬度），純高斯窗 sigma = 0.165 * L
+/// - 截止頻率 0.465 * fs_in（44.1kHz 下約 20.51 kHz），0–20 kHz 維持 +0.00 dB 平坦，
+///   在 21.0 kHz（奈奎斯特前）即切入 -177 dB 深度阻帶，徹底抹除 CD 母帶殘留的預響鈴與混疊毛躁
+pub fn build_hq_poly_sinc_gauss_xla_filter(fs_out: f64, src_rate: f64) -> FirFilter {
+    build_gaussian_sinc_filter(fs_out, src_rate, 0.465, 512, 0.165)
 }
 
 pub fn build_gauss_filter(fs_out: f64, src_rate: f64, minimum_phase: bool) -> FirFilter {

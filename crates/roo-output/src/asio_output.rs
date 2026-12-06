@@ -1,8 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(target_os = "windows")]
-use std::sync::LazyLock;
 #[cfg(target_os = "windows")]
 use std::thread;
 #[cfg(target_os = "windows")]
@@ -15,12 +13,14 @@ use std::ffi::c_void;
 #[cfg(target_os = "windows")]
 use crate::stream_source::{is_riff_wav_header, ByteFeedSource};
 #[cfg(target_os = "windows")]
-use windows::core::{GUID, HRESULT, Interface, PCWSTR};
+use windows::core::{s, w, GUID, HRESULT, Interface, PCSTR, PCWSTR};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{
     CLSIDFromString, CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
+#[cfg(target_os = "windows")]
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
@@ -32,6 +32,12 @@ use windows::Win32::System::Threading::{
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+
+#[cfg(target_os = "windows")]
+extern "system" {
+    fn VirtualLock(lp_address: *const c_void, dw_size: usize) -> i32;
+    fn VirtualUnlock(lp_address: *const c_void, dw_size: usize) -> i32;
+}
 
 /// Installed Windows ASIO driver metadata read from `HKLM\SOFTWARE\ASIO`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +53,8 @@ pub struct AsioStartOptions {
     pub url: String,
     pub rate: u32,
     pub is_native_dsd: bool,
+    #[serde(default)]
+    pub is_pcm32: bool,
     #[serde(default, rename = "deviceId")]
     pub device_id: String,
 }
@@ -65,6 +73,7 @@ pub struct AsioController {
     current_rate: Arc<Mutex<u32>>,
     current_native_dsd: Arc<AtomicBool>,
     stop_signal: Arc<AtomicBool>,
+    open_panel_requested: Arc<AtomicBool>,
     underruns: Arc<AtomicU64>,
 }
 
@@ -82,6 +91,7 @@ impl AsioController {
             current_rate: Arc::new(Mutex::new(0)),
             current_native_dsd: Arc::new(AtomicBool::new(false)),
             stop_signal: Arc::new(AtomicBool::new(false)),
+            open_panel_requested: Arc::new(AtomicBool::new(false)),
             underruns: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -150,12 +160,14 @@ impl AsioController {
         self.paused.store(false, Ordering::SeqCst);
         self.current_native_dsd.store(opts.is_native_dsd, Ordering::SeqCst);
         self.stop_signal.store(false, Ordering::SeqCst);
+        self.open_panel_requested.store(false, Ordering::SeqCst);
         self.underruns.store(0, Ordering::SeqCst);
         *self.current_rate.lock().unwrap() = opts.rate;
 
         let running = self.running.clone();
         let paused = self.paused.clone();
         let stop_signal = self.stop_signal.clone();
+        let open_panel_requested = self.open_panel_requested.clone();
         let underruns = self.underruns.clone();
 
         thread::spawn(move || {
@@ -164,6 +176,7 @@ impl AsioController {
                 &target_clsid,
                 &paused,
                 &stop_signal,
+                &open_panel_requested,
                 &underruns,
                 &emit_event,
             );
@@ -178,6 +191,36 @@ impl AsioController {
         });
 
         Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn open_control_panel(&self, device_id: &str) -> Result<(), String> {
+        let drivers = list_asio_drivers();
+        if drivers.is_empty() {
+            return Err("尚未偵測到已安裝的 Windows ASIO 驅動程式".to_string());
+        }
+        let target_clsid = if device_id.trim().is_empty() {
+            drivers[0].id.clone()
+        } else if let Some(found) = drivers.iter().find(|d| d.id.eq_ignore_ascii_case(device_id.trim())) {
+            found.id.clone()
+        } else {
+            device_id.trim().to_string()
+        };
+
+        if self.running.load(Ordering::SeqCst) {
+            self.open_panel_requested.store(true, Ordering::Release);
+            return Ok(());
+        }
+
+        thread::spawn(move || {
+            let _ = open_asio_control_panel_idle(&target_clsid);
+        });
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn open_control_panel(&self, _device_id: &str) -> Result<(), String> {
+        Err("ASIO 輸出僅支援 Windows 平台".to_string())
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -368,6 +411,44 @@ unsafe fn write_pcm_sample(dst: *mut u8, idx: usize, sample_type: i32, val24: i3
 }
 
 #[inline]
+unsafe fn write_pcm32_sample(dst: *mut u8, idx: usize, sample_type: i32, val32: i32) {
+    match sample_type {
+        ASIOST_INT32_LSB => {
+            let v = val32.to_le_bytes();
+            std::ptr::copy_nonoverlapping(v.as_ptr(), dst.add(idx * 4), 4);
+        }
+        ASIOST_INT32_LSB24 => {
+            let v = (val32 >> 8).to_le_bytes();
+            std::ptr::copy_nonoverlapping(v.as_ptr(), dst.add(idx * 4), 4);
+        }
+        ASIOST_INT32_LSB16 => {
+            let v = (val32 >> 16).to_le_bytes();
+            std::ptr::copy_nonoverlapping(v.as_ptr(), dst.add(idx * 4), 4);
+        }
+        ASIOST_INT24_LSB => {
+            let le = val32.to_le_bytes();
+            std::ptr::copy_nonoverlapping(le[1..4].as_ptr(), dst.add(idx * 3), 3);
+        }
+        ASIOST_INT16_LSB => {
+            let v = ((val32 >> 16) as i16).to_le_bytes();
+            std::ptr::copy_nonoverlapping(v.as_ptr(), dst.add(idx * 2), 2);
+        }
+        ASIOST_FLOAT32_LSB => {
+            let v = ((val32 as f32) / 2_147_483_648.0).to_le_bytes();
+            std::ptr::copy_nonoverlapping(v.as_ptr(), dst.add(idx * 4), 4);
+        }
+        ASIOST_FLOAT64_LSB => {
+            let v = ((val32 as f64) / 2_147_483_648.0).to_le_bytes();
+            std::ptr::copy_nonoverlapping(v.as_ptr(), dst.add(idx * 8), 8);
+        }
+        _ => {
+            let v = val32.to_le_bytes();
+            std::ptr::copy_nonoverlapping(v.as_ptr(), dst.add(idx * 4), 4);
+        }
+    }
+}
+
+#[inline]
 fn pcm_bytes_per_sample(sample_type: i32) -> usize {
     match sample_type {
         ASIOST_INT16_LSB => 2,
@@ -486,47 +567,205 @@ pub fn list_asio_drivers() -> Vec<AsioDriverInfo> {
     Vec::new()
 }
 
-// ---------- Active ASIO Callback Dispatcher (Windows) ----------
+// ---------- Lock-Free Wait-Free SPSC Ring Buffer & MMCSS Guard ----------
+
+/// Single-Producer Single-Consumer lock-free byte ring buffer backed by a fixed power-of-2
+/// allocation (page-locked into physical RAM via `VirtualLock` on Windows).
+struct SpscByteRing {
+    buf: Box<[u8]>,
+    mask: usize,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    #[cfg(target_os = "windows")]
+    locked: bool,
+}
+
+impl SpscByteRing {
+    fn new(min_cap: usize) -> Self {
+        let cap = min_cap.max(64 * 1024).next_power_of_two();
+        let buf = vec![0u8; cap].into_boxed_slice();
+        #[cfg(target_os = "windows")]
+        let locked = unsafe { VirtualLock(buf.as_ptr() as *const c_void, cap) != 0 };
+        Self {
+            buf,
+            mask: cap - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            #[cfg(target_os = "windows")]
+            locked,
+        }
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Safe to call from either producer or consumer for approximate fill level.
+    #[inline]
+    fn readable_len(&self) -> usize {
+        let h = self.head.load(Ordering::Acquire);
+        let t = self.tail.load(Ordering::Acquire);
+        h.wrapping_sub(t)
+    }
+
+    #[inline]
+    fn writable_len(&self) -> usize {
+        self.capacity().saturating_sub(self.readable_len())
+    }
+
+    /// Producer-only: push up to free bytes, returns bytes actually written.
+    fn push_slice(&self, src: &[u8]) -> usize {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let used = head.wrapping_sub(tail);
+        let free = self.capacity().saturating_sub(used);
+        let n = src.len().min(free);
+        if n == 0 {
+            return 0;
+        }
+        let start = head & self.mask;
+        let first = n.min(self.capacity() - start);
+        unsafe {
+            let base = self.buf.as_ptr() as *mut u8;
+            std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(start), first);
+            if n > first {
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(first), base, n - first);
+            }
+        }
+        self.head.store(head.wrapping_add(n), Ordering::Release);
+        n
+    }
+
+    /// Consumer-only: borrow up to `max_len` readable bytes as at most two contiguous slices.
+    #[inline]
+    unsafe fn peek_slices(&self, max_len: usize) -> (&[u8], &[u8]) {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        let avail = head.wrapping_sub(tail).min(max_len);
+        if avail == 0 {
+            return (&[], &[]);
+        }
+        let start = tail & self.mask;
+        let first = avail.min(self.capacity() - start);
+        let base = self.buf.as_ptr();
+        let s1 = std::slice::from_raw_parts(base.add(start), first);
+        let s2 = if avail > first {
+            std::slice::from_raw_parts(base, avail - first)
+        } else {
+            &[]
+        };
+        (s1, s2)
+    }
+
+    /// Consumer-only: advance read pointer by `count` bytes after consuming peeked slices.
+    #[inline]
+    fn advance_read(&self, count: usize) {
+        let tail = self.tail.load(Ordering::Relaxed);
+        self.tail.store(tail.wrapping_add(count), Ordering::Release);
+    }
+}
 
 #[cfg(target_os = "windows")]
-struct AsioAudioBuffers {
-    left_dsd: VecDeque<u8>,
-    right_dsd: VecDeque<u8>,
-    pcm_fifo: VecDeque<u8>,
-    eof: bool,
-    scratch_pcm: Vec<u8>,
+impl Drop for SpscByteRing {
+    fn drop(&mut self) {
+        if self.locked {
+            unsafe {
+                let _ = VirtualUnlock(self.buf.as_ptr() as *const c_void, self.buf.len());
+            }
+        }
+    }
 }
+
+#[cfg(target_os = "windows")]
+struct AsioMmcssGuard {
+    handle: usize,
+    revert_fn: Option<unsafe extern "system" fn(usize) -> i32>,
+}
+
+#[cfg(target_os = "windows")]
+impl AsioMmcssGuard {
+    fn enter() -> Self {
+        type SetFn = unsafe extern "system" fn(PCWSTR, *mut u32) -> usize;
+        type RevertFn = unsafe extern "system" fn(usize) -> i32;
+        unsafe {
+            let Ok(hmod) = LoadLibraryW(w!("avrt.dll")) else {
+                return Self {
+                    handle: 0,
+                    revert_fn: None,
+                };
+            };
+            let set_sym = GetProcAddress(hmod, PCSTR(s!("AvSetMmThreadCharacteristicsW").as_ptr()));
+            let rev_sym = GetProcAddress(hmod, PCSTR(s!("AvRevertMmThreadCharacteristics").as_ptr()));
+            let (Some(set_raw), Some(rev_raw)) = (set_sym, rev_sym) else {
+                return Self {
+                    handle: 0,
+                    revert_fn: None,
+                };
+            };
+            let set_fn: SetFn = std::mem::transmute(set_raw);
+            let revert_fn: RevertFn = std::mem::transmute(rev_raw);
+            let mut task_idx = 0u32;
+            let handle = set_fn(w!("Pro Audio"), &mut task_idx);
+            Self {
+                handle,
+                revert_fn: Some(revert_fn),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for AsioMmcssGuard {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            if let Some(rev) = self.revert_fn {
+                unsafe {
+                    let _ = rev(self.handle);
+                }
+            }
+        }
+    }
+}
+
+// ---------- Active ASIO Callback Dispatcher (Windows) ----------
 
 #[cfg(target_os = "windows")]
 struct AsioRtState {
     asio_ptr: usize,
     vtbl_ptr: usize,
     active: AtomicBool,
+    supports_output_ready: bool,
     stop_signal: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     underruns: Arc<AtomicU64>,
     is_native_dsd: bool,
+    is_pcm32: bool,
     sample_type: i32,
     buf_samples: usize,
     buf_bytes_dsd: usize,
     left_bufs: [usize; 2],
     right_bufs: [usize; 2],
-    played_units: AtomicU64, // DSD bits (at dsd_rate) or PCM frames (at pcm_rate)
-    audio: Mutex<AsioAudioBuffers>,
+    played_units: AtomicU64,
+    eof: AtomicBool,
+    ramp_pos: AtomicU32,
+    ramp_total: u32,
+    left_dsd: SpscByteRing,
+    right_dsd: SpscByteRing,
+    pcm_ring: SpscByteRing,
 }
 
 #[cfg(target_os = "windows")]
-static ACTIVE_ASIO: LazyLock<Mutex<Option<Arc<AsioRtState>>>> = LazyLock::new(|| Mutex::new(None));
+static ACTIVE_ASIO_PTR: AtomicPtr<AsioRtState> = AtomicPtr::new(std::ptr::null_mut());
+#[cfg(target_os = "windows")]
+static ACTIVE_ASIO_IN_CALLBACK: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(target_os = "windows")]
 fn wait_for_asio_shutdown(timeout_ms: u64) {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
-        let active = ACTIVE_ASIO
-            .try_lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.active.load(Ordering::Acquire)))
-            .unwrap_or(false);
+        let active = !ACTIVE_ASIO_PTR.load(Ordering::Acquire).is_null()
+            || ACTIVE_ASIO_IN_CALLBACK.load(Ordering::Acquire) > 0;
         if !active || Instant::now() >= deadline {
             break;
         }
@@ -535,14 +774,129 @@ fn wait_for_asio_shutdown(timeout_ms: u64) {
 }
 
 #[cfg(target_os = "windows")]
+#[inline]
+unsafe fn write_pcm_stream_zero_copy(
+    s1: &[u8],
+    s2: &[u8],
+    frames: usize,
+    frame_bytes: usize,
+    sample_type: i32,
+    dst_l: *mut u8,
+    dst_r: *mut u8,
+    scale: f64,
+    apply_scale: bool,
+) {
+    let mut frame_idx = 0usize;
+    let is_pcm32 = frame_bytes == 8;
+    let mut s1_rem_off = (s1.len() / frame_bytes) * frame_bytes;
+
+    // 1. Contiguous fast path over whole frames in s1
+    if is_pcm32 {
+        let count1 = (s1_rem_off / 8).min(frames);
+        match (sample_type, apply_scale) {
+            (ASIOST_INT32_LSB, false) => {
+                for f in 0..count1 {
+                    let off = f * 8;
+                    std::ptr::copy_nonoverlapping(s1.as_ptr().add(off), dst_l.add(f * 4), 4);
+                    std::ptr::copy_nonoverlapping(s1.as_ptr().add(off + 4), dst_r.add(f * 4), 4);
+                }
+            }
+            _ => {
+                for f in 0..count1 {
+                    let off = f * 8;
+                    let mut l = i32::from_le_bytes([s1[off], s1[off + 1], s1[off + 2], s1[off + 3]]);
+                    let mut r = i32::from_le_bytes([s1[off + 4], s1[off + 5], s1[off + 6], s1[off + 7]]);
+                    if apply_scale {
+                        l = ((l as f64) * scale).round() as i32;
+                        r = ((r as f64) * scale).round() as i32;
+                    }
+                    write_pcm32_sample(dst_l, f, sample_type, l);
+                    write_pcm32_sample(dst_r, f, sample_type, r);
+                }
+            }
+        }
+        frame_idx = count1;
+    } else {
+        let count1 = (s1_rem_off / 6).min(frames);
+        for f in 0..count1 {
+            let off = f * 6;
+            let l24 = sign_extend_i24_le(&s1[off..off + 3]);
+            let r24 = sign_extend_i24_le(&s1[off + 3..off + 6]);
+            write_pcm_sample(dst_l, f, sample_type, l24, &s1[off..off + 3]);
+            write_pcm_sample(dst_r, f, sample_type, r24, &s1[off + 3..off + 6]);
+        }
+        frame_idx = count1;
+    }
+
+    // 2. Boundary frame if ring wrapped mid-frame (occurs only for 6-byte 24-bit PCM)
+    let mut s2_off = 0usize;
+    if frame_idx < frames && s1_rem_off < s1.len() {
+        let mut tmp = [0u8; 8];
+        let part1 = s1.len() - s1_rem_off;
+        tmp[..part1].copy_from_slice(&s1[s1_rem_off..]);
+        let part2 = frame_bytes - part1;
+        if s2.len() >= part2 {
+            tmp[part1..frame_bytes].copy_from_slice(&s2[..part2]);
+            s2_off = part2;
+            if is_pcm32 {
+                let mut l = i32::from_le_bytes([tmp[0], tmp[1], tmp[2], tmp[3]]);
+                let mut r = i32::from_le_bytes([tmp[4], tmp[5], tmp[6], tmp[7]]);
+                if apply_scale {
+                    l = ((l as f64) * scale).round() as i32;
+                    r = ((r as f64) * scale).round() as i32;
+                }
+                write_pcm32_sample(dst_l, frame_idx, sample_type, l);
+                write_pcm32_sample(dst_r, frame_idx, sample_type, r);
+            } else {
+                let l24 = sign_extend_i24_le(&tmp[0..3]);
+                let r24 = sign_extend_i24_le(&tmp[3..6]);
+                write_pcm_sample(dst_l, frame_idx, sample_type, l24, &tmp[0..3]);
+                write_pcm_sample(dst_r, frame_idx, sample_type, r24, &tmp[3..6]);
+            }
+            frame_idx += 1;
+        }
+        s1_rem_off = s1.len();
+    }
+    let _ = s1_rem_off;
+
+    // 3. Remaining frames directly from s2
+    while frame_idx < frames && s2_off + frame_bytes <= s2.len() {
+        if is_pcm32 {
+            let mut l = i32::from_le_bytes([s2[s2_off], s2[s2_off + 1], s2[s2_off + 2], s2[s2_off + 3]]);
+            let mut r = i32::from_le_bytes([s2[s2_off + 4], s2[s2_off + 5], s2[s2_off + 6], s2[s2_off + 7]]);
+            if apply_scale {
+                l = ((l as f64) * scale).round() as i32;
+                r = ((r as f64) * scale).round() as i32;
+            }
+            write_pcm32_sample(dst_l, frame_idx, sample_type, l);
+            write_pcm32_sample(dst_r, frame_idx, sample_type, r);
+        } else {
+            let l24 = sign_extend_i24_le(&s2[s2_off..s2_off + 3]);
+            let r24 = sign_extend_i24_le(&s2[s2_off + 3..s2_off + 6]);
+            write_pcm_sample(dst_l, frame_idx, sample_type, l24, &s2[s2_off..s2_off + 3]);
+            write_pcm_sample(dst_r, frame_idx, sample_type, r24, &s2[s2_off + 3..s2_off + 6]);
+        }
+        s2_off += frame_bytes;
+        frame_idx += 1;
+    }
+}
+
+#[cfg(target_os = "windows")]
 extern "system" fn asio_buffer_switch(double_buf_idx: i32, _direct_process: i32) {
-    let state_opt = ACTIVE_ASIO
-        .try_lock()
-        .ok()
-        .and_then(|g| g.as_ref().cloned());
-    let Some(state) = state_opt else {
+    ACTIVE_ASIO_IN_CALLBACK.fetch_add(1, Ordering::AcqRel);
+    struct CallbackGuard;
+    impl Drop for CallbackGuard {
+        fn drop(&mut self) {
+            ACTIVE_ASIO_IN_CALLBACK.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let _cb_guard = CallbackGuard;
+
+    let ptr = ACTIVE_ASIO_PTR.load(Ordering::Acquire);
+    if ptr.is_null() {
         return;
-    };
+    }
+    let state = unsafe { &*ptr };
     if !state.active.load(Ordering::Acquire) {
         return;
     }
@@ -554,39 +908,35 @@ extern "system" fn asio_buffer_switch(double_buf_idx: i32, _direct_process: i32)
         return;
     }
 
-    let is_paused = state.paused.load(Ordering::Relaxed) || state.stop_signal.load(Ordering::Relaxed);
+    let want_mute = state.paused.load(Ordering::Relaxed) || state.stop_signal.load(Ordering::Relaxed);
 
     unsafe {
         if state.is_native_dsd {
             let need = state.buf_bytes_dsd;
             let mut filled = false;
-            if !is_paused {
-                if let Ok(mut guard) = state.audio.try_lock() {
-                    if guard.left_dsd.len() >= need && guard.right_dsd.len() >= need {
-                        let (l1, l2) = guard.left_dsd.as_slices();
-                        let fl = need.min(l1.len());
-                        std::ptr::copy_nonoverlapping(l1.as_ptr(), dst_l, fl);
-                        if need > fl {
-                            std::ptr::copy_nonoverlapping(l2.as_ptr(), dst_l.add(fl), need - fl);
-                        }
-                        guard.left_dsd.drain(..need);
-
-                        let (r1, r2) = guard.right_dsd.as_slices();
-                        let fr = need.min(r1.len());
-                        std::ptr::copy_nonoverlapping(r1.as_ptr(), dst_r, fr);
-                        if need > fr {
-                            std::ptr::copy_nonoverlapping(r2.as_ptr(), dst_r.add(fr), need - fr);
-                        }
-                        guard.right_dsd.drain(..need);
-
-                        filled = true;
-                        state
-                            .played_units
-                            .fetch_add((need as u64) * 8, Ordering::Relaxed);
-                    } else if !guard.eof {
-                        state.underruns.fetch_add(1, Ordering::Relaxed);
+            if !want_mute {
+                if state.left_dsd.readable_len() >= need && state.right_dsd.readable_len() >= need {
+                    let (l1, l2) = state.left_dsd.peek_slices(need);
+                    let fl = l1.len();
+                    std::ptr::copy_nonoverlapping(l1.as_ptr(), dst_l, fl);
+                    if !l2.is_empty() {
+                        std::ptr::copy_nonoverlapping(l2.as_ptr(), dst_l.add(fl), l2.len());
                     }
-                } else {
+                    state.left_dsd.advance_read(need);
+
+                    let (r1, r2) = state.right_dsd.peek_slices(need);
+                    let fr = r1.len();
+                    std::ptr::copy_nonoverlapping(r1.as_ptr(), dst_r, fr);
+                    if !r2.is_empty() {
+                        std::ptr::copy_nonoverlapping(r2.as_ptr(), dst_r.add(fr), r2.len());
+                    }
+                    state.right_dsd.advance_read(need);
+
+                    filled = true;
+                    state
+                        .played_units
+                        .fetch_add((need as u64) * 8, Ordering::Relaxed);
+                } else if !state.eof.load(Ordering::Acquire) {
                     state.underruns.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -596,39 +946,54 @@ extern "system" fn asio_buffer_switch(double_buf_idx: i32, _direct_process: i32)
             }
         } else {
             let frames = state.buf_samples;
-            let need_bytes = frames * 6;
-            let mut filled = false;
-            if !is_paused {
-                if let Ok(mut guard) = state.audio.try_lock() {
-                    if guard.pcm_fifo.len() >= need_bytes {
-                        let mut tmp = std::mem::take(&mut guard.scratch_pcm);
-                        tmp.clear();
-                        tmp.resize(need_bytes, 0);
-                        let (s1, s2) = guard.pcm_fifo.as_slices();
-                        let f = need_bytes.min(s1.len());
-                        tmp[..f].copy_from_slice(&s1[..f]);
-                        if need_bytes > f {
-                            tmp[f..need_bytes].copy_from_slice(&s2[..need_bytes - f]);
-                        }
-                        guard.pcm_fifo.drain(..need_bytes);
-                        drop(guard);
+            let frame_bytes = if state.is_pcm32 { 8 } else { 6 };
+            let need_bytes = frames * frame_bytes;
 
-                        for frame in 0..frames {
-                            let off = frame * 6;
-                            let l24 = sign_extend_i24_le(&tmp[off..off + 3]);
-                            let r24 = sign_extend_i24_le(&tmp[off + 3..off + 6]);
-                            write_pcm_sample(dst_l, frame, state.sample_type, l24, &tmp[off..off + 3]);
-                            write_pcm_sample(dst_r, frame, state.sample_type, r24, &tmp[off + 3..off + 6]);
-                        }
-                        if let Ok(mut g2) = state.audio.try_lock() {
-                            g2.scratch_pcm = tmp;
-                        }
-                        filled = true;
-                        state.played_units.fetch_add(frames as u64, Ordering::Relaxed);
-                    } else if !guard.eof {
-                        state.underruns.fetch_add(1, Ordering::Relaxed);
+            // 3 ms de-click ramp ONLY for pure PCM (is_pcm32 == true) on pause/resume transitions;
+            // steady playback skips multiplication for 100% Bit-Exact output.
+            let (should_read, apply_scale, scale_val) = if state.is_pcm32 {
+                let total = state.ramp_total;
+                let cur = state.ramp_pos.load(Ordering::Relaxed);
+                if want_mute {
+                    if cur == 0 {
+                        (false, false, 0.0)
+                    } else {
+                        let next = cur.saturating_sub(frames as u32);
+                        state.ramp_pos.store(next, Ordering::Relaxed);
+                        let mid = ((cur + next) as f64 * 0.5) / total.max(1) as f64;
+                        (true, true, mid)
                     }
+                } else if cur < total {
+                    let next = (cur + frames as u32).min(total);
+                    state.ramp_pos.store(next, Ordering::Relaxed);
+                    let mid = ((cur + next) as f64 * 0.5) / total.max(1) as f64;
+                    (true, next < total || cur > 0, mid)
                 } else {
+                    (true, false, 1.0)
+                }
+            } else {
+                (!want_mute, false, 1.0)
+            };
+
+            let mut filled = false;
+            if should_read {
+                if state.pcm_ring.readable_len() >= need_bytes {
+                    let (s1, s2) = state.pcm_ring.peek_slices(need_bytes);
+                    write_pcm_stream_zero_copy(
+                        s1,
+                        s2,
+                        frames,
+                        frame_bytes,
+                        state.sample_type,
+                        dst_l,
+                        dst_r,
+                        scale_val,
+                        apply_scale,
+                    );
+                    state.pcm_ring.advance_read(need_bytes);
+                    filled = true;
+                    state.played_units.fetch_add(frames as u64, Ordering::Relaxed);
+                } else if !state.eof.load(Ordering::Acquire) {
                     state.underruns.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -639,7 +1004,7 @@ extern "system" fn asio_buffer_switch(double_buf_idx: i32, _direct_process: i32)
             }
         }
 
-        if state.active.load(Ordering::Acquire) {
+        if state.supports_output_ready && state.active.load(Ordering::Acquire) {
             let vtbl = &*(state.vtbl_ptr as *const IAsioVtbl);
             let _ = (vtbl.output_ready)(state.asio_ptr as *mut c_void);
         }
@@ -663,9 +1028,10 @@ extern "system" fn asio_message(selector: i32, value: i32, _message: *mut c_void
         2 => 2, // kAsioEngineVersion -> 2
         3 | 4 => {
             // kAsioResetRequest / kAsioBufferSizeChange
-            if let Ok(g) = ACTIVE_ASIO.try_lock() {
-                if let Some(st) = g.as_ref() {
-                    st.stop_signal.store(true, Ordering::SeqCst);
+            let ptr = ACTIVE_ASIO_PTR.load(Ordering::Acquire);
+            if !ptr.is_null() {
+                unsafe {
+                    (*ptr).stop_signal.store(true, Ordering::SeqCst);
                 }
             }
             1
@@ -702,11 +1068,63 @@ fn read_asio_error_msg(asio_ptr: *mut c_void, vtbl: &IAsioVtbl) -> String {
 }
 
 #[cfg(target_os = "windows")]
+fn open_asio_control_panel_idle(clsid_str: &str) -> Result<(), String> {
+    unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com_ok = com_hr.is_ok();
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _com_guard = ComGuard(com_ok);
+
+        let clsid_wide: Vec<u16> = clsid_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let clsid = CLSIDFromString(PCWSTR(clsid_wide.as_ptr()))
+            .map_err(|e| format!("ASIO CLSID 無效 ({}): {}", clsid_str, e))?;
+        let unk: windows::core::IUnknown = CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("無法載入 ASIO 驅動程式 ({}): {}", clsid_str, e))?;
+        let mut asio_ptr: *mut c_void = std::ptr::null_mut();
+        let qi_hr = unk.query(&clsid, &mut asio_ptr);
+        drop(unk);
+        if qi_hr.is_err() || asio_ptr.is_null() {
+            return Err("ASIO QueryInterface 失敗".to_string());
+        }
+        let vtbl = &**(asio_ptr as *const *const IAsioVtbl);
+        let hwnd = GetDesktopWindow().0;
+        let _ = (vtbl.init)(asio_ptr, hwnd);
+        let _ = (vtbl.control_panel)(asio_ptr);
+        let _ = (vtbl.release)(asio_ptr);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn push_chunk_spsc(ring: &SpscByteRing, mut data: &[u8], stop: &AtomicBool) -> bool {
+    while !data.is_empty() {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let n = ring.push_slice(data);
+        if n == 0 {
+            thread::sleep(Duration::from_millis(2));
+        } else {
+            data = &data[n..];
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
 fn run_asio_playback_loop<F>(
     opts: &AsioStartOptions,
     clsid_str: &str,
     paused: &Arc<AtomicBool>,
     stop_signal: &Arc<AtomicBool>,
+    open_panel_requested: &Arc<AtomicBool>,
     underruns: &Arc<AtomicU64>,
     emit_event: &F,
 ) -> Result<(), String>
@@ -717,6 +1135,7 @@ where
         let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let com_ok = com_hr.is_ok();
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let _mmcss_guard = AsioMmcssGuard::enter();
 
         struct ComGuard(bool);
         impl Drop for ComGuard {
@@ -749,15 +1168,19 @@ where
             vtbl: *const IAsioVtbl,
             started: bool,
             buffers_created: bool,
+            rt_holder: Option<Arc<AsioRtState>>,
         }
         impl Drop for AsioInstanceGuard {
             fn drop(&mut self) {
-                if let Ok(mut g) = ACTIVE_ASIO.lock() {
-                    if let Some(st) = g.take() {
-                        st.active.store(false, Ordering::Release);
-                    }
+                if let Some(st) = &self.rt_holder {
+                    st.active.store(false, Ordering::Release);
                 }
-                std::thread::sleep(Duration::from_millis(30));
+                ACTIVE_ASIO_PTR.store(std::ptr::null_mut(), Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while ACTIVE_ASIO_IN_CALLBACK.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(25));
                 unsafe {
                     let v = &*self.vtbl;
                     if self.started {
@@ -768,6 +1191,7 @@ where
                     }
                     let _ = (v.release)(self.ptr);
                 }
+                self.rt_holder.take();
             }
         }
 
@@ -776,6 +1200,7 @@ where
             vtbl: vtbl_ptr,
             started: false,
             buffers_created: false,
+            rt_holder: None,
         };
 
         let hwnd = GetDesktopWindow().0;
@@ -896,27 +1321,35 @@ where
             }
         }
 
+        let supports_output_ready = is_asio_ok((vtbl.output_ready)(asio_ptr));
+
+        let frame_bytes = if opts.is_pcm32 { 8 } else { 6 };
+        let max_fifo_dsd = (opts.rate as usize / 8).div_ceil(4).max(256 * 1024);
+        let max_fifo_pcm = (opts.rate as usize * frame_bytes / 4).max(512 * 1024);
+        let ramp_total = ((opts.rate as u64 * 3) / 1000).clamp(64, 1024) as u32;
+
         let rt_state = Arc::new(AsioRtState {
             asio_ptr: asio_ptr as usize,
             vtbl_ptr: vtbl_ptr as usize,
             active: AtomicBool::new(true),
+            supports_output_ready,
             stop_signal: Arc::clone(stop_signal),
             paused: Arc::clone(paused),
             underruns: Arc::clone(underruns),
             is_native_dsd: opts.is_native_dsd,
+            is_pcm32: opts.is_pcm32,
             sample_type,
             buf_samples,
             buf_bytes_dsd,
             left_bufs: [buf_infos[0].buffers[0] as usize, buf_infos[0].buffers[1] as usize],
             right_bufs: [buf_infos[1].buffers[0] as usize, buf_infos[1].buffers[1] as usize],
             played_units: AtomicU64::new(0),
-            audio: Mutex::new(AsioAudioBuffers {
-                left_dsd: VecDeque::with_capacity(256 * 1024),
-                right_dsd: VecDeque::with_capacity(256 * 1024),
-                pcm_fifo: VecDeque::with_capacity(512 * 1024),
-                eof: false,
-                scratch_pcm: Vec::with_capacity(buf_samples * 6),
-            }),
+            eof: AtomicBool::new(false),
+            ramp_pos: AtomicU32::new(ramp_total),
+            ramp_total,
+            left_dsd: SpscByteRing::new(if opts.is_native_dsd { max_fifo_dsd } else { 64 * 1024 }),
+            right_dsd: SpscByteRing::new(if opts.is_native_dsd { max_fifo_dsd } else { 64 * 1024 }),
+            pcm_ring: SpscByteRing::new(if opts.is_native_dsd { 64 * 1024 } else { max_fifo_pcm }),
         });
 
         let mut source = ByteFeedSource::open(&opts.url, 0)?;
@@ -924,9 +1357,11 @@ where
         // Wait for initial pre-buffer before starting ASIO clock/DMA to avoid startup clicks
         let mut need_hdr = true;
         let mut leftover_dsf = Vec::<u8>::with_capacity(8192);
+        let mut dsd_tmp_l = [0u8; 4096];
+        let mut dsd_tmp_r = [0u8; 4096];
         let mut chunk = vec![0u8; 65_536];
         let min_prebuf_dsd = (opts.rate as usize / 8).div_ceil(16).max(buf_bytes_dsd * 4);
-        let min_prebuf_pcm = (opts.rate as usize * 6 / 16).max(buf_samples * 6 * 3);
+        let min_prebuf_pcm = (opts.rate as usize * frame_bytes / 16).max(buf_samples * frame_bytes * 3);
 
         let prebuf_deadline = Instant::now() + Duration::from_secs(6);
         loop {
@@ -951,45 +1386,55 @@ where
                 }
                 need_hdr = false;
                 if got > 0 && !(got == 44 && is_riff_wav_header(&hdr)) {
-                    let mut guard = rt_state.audio.lock().unwrap();
-                    let a = &mut *guard;
                     if opts.is_native_dsd {
                         leftover_dsf.extend_from_slice(&hdr[..got]);
-                    } else {
-                        a.pcm_fifo.extend(&hdr[..got]);
+                    } else if !push_chunk_spsc(&rt_state.pcm_ring, &hdr[..got], stop_signal) {
+                        return Ok(());
                     }
                 } else if got == 0 {
-                    rt_state.audio.lock().unwrap().eof = true;
+                    rt_state.eof.store(true, Ordering::Release);
                     break;
                 }
             }
 
             match source.read_at(0, &mut chunk, stop_signal) {
                 Ok(0) => {
-                    rt_state.audio.lock().unwrap().eof = true;
+                    rt_state.eof.store(true, Ordering::Release);
                     break;
                 }
                 Ok(n) => {
-                    let mut guard = rt_state.audio.lock().unwrap();
-                    let a = &mut *guard;
                     if opts.is_native_dsd {
                         leftover_dsf.extend_from_slice(&chunk[..n]);
                         let aligned = (leftover_dsf.len() / 8192) * 8192;
                         if aligned > 0 {
-                            dsf_split_blocks_into_lr(
-                                &leftover_dsf[..aligned],
-                                msb_first,
-                                &mut a.left_dsd,
-                                &mut a.right_dsd,
-                            );
+                            for block in leftover_dsf[..aligned].chunks_exact(8192) {
+                                if msb_first {
+                                    for (d, &s) in dsd_tmp_l.iter_mut().zip(&block[..4096]) {
+                                        *d = s.reverse_bits();
+                                    }
+                                    for (d, &s) in dsd_tmp_r.iter_mut().zip(&block[4096..8192]) {
+                                        *d = s.reverse_bits();
+                                    }
+                                } else {
+                                    dsd_tmp_l.copy_from_slice(&block[..4096]);
+                                    dsd_tmp_r.copy_from_slice(&block[4096..8192]);
+                                }
+                                if !push_chunk_spsc(&rt_state.left_dsd, &dsd_tmp_l, stop_signal)
+                                    || !push_chunk_spsc(&rt_state.right_dsd, &dsd_tmp_r, stop_signal)
+                                {
+                                    return Ok(());
+                                }
+                            }
                             leftover_dsf.drain(..aligned);
                         }
-                        if a.left_dsd.len() >= min_prebuf_dsd {
+                        if rt_state.left_dsd.readable_len() >= min_prebuf_dsd {
                             break;
                         }
                     } else {
-                        a.pcm_fifo.extend(&chunk[..n]);
-                        if a.pcm_fifo.len() >= min_prebuf_pcm {
+                        if !push_chunk_spsc(&rt_state.pcm_ring, &chunk[..n], stop_signal) {
+                            return Ok(());
+                        }
+                        if rt_state.pcm_ring.readable_len() >= min_prebuf_pcm {
                             break;
                         }
                     }
@@ -1007,7 +1452,10 @@ where
             return Ok(());
         }
 
-        *ACTIVE_ASIO.lock().unwrap() = Some(Arc::clone(&rt_state));
+        let rt_raw_ptr = Arc::as_ptr(&rt_state) as *mut AsioRtState;
+        guard.rt_holder = Some(Arc::clone(&rt_state));
+        ACTIVE_ASIO_PTR.store(rt_raw_ptr, Ordering::Release);
+
         let start_err = (vtbl.start)(asio_ptr);
         if !is_asio_ok(start_err) {
             let drv_err = read_asio_error_msg(asio_ptr, vtbl);
@@ -1022,28 +1470,34 @@ where
             "ev": "ready",
             "rate": opts.rate,
             "nativeDsd": opts.is_native_dsd,
+            "pcm32": opts.is_pcm32,
             "sampleType": sample_type,
             "bufferSamples": buf_samples
         }));
 
-        let max_fifo_dsd = (opts.rate as usize / 8).div_ceil(4).max(256 * 1024);
-        let max_fifo_pcm = (opts.rate as usize * 6 / 4).max(512 * 1024);
         let mut last_pos_emit = Instant::now();
-        let mut eof_reached = rt_state.audio.lock().unwrap().eof;
+        let mut eof_reached = rt_state.eof.load(Ordering::Acquire);
 
         while !stop_signal.load(Ordering::SeqCst) {
-            let (cur_len, buf_ms) = {
-                let a = rt_state.audio.lock().unwrap();
-                if opts.is_native_dsd {
-                    let len = a.left_dsd.len();
-                    let ms = ((len as u64 * 8 * 1000) / (opts.rate as u64).max(1)) as u32;
-                    (len, ms)
-                } else {
-                    let len = a.pcm_fifo.len();
-                    let bps = (opts.rate as u64 * 6).max(1);
-                    let ms = ((len as u64 * 1000) / bps) as u32;
-                    (len, ms)
-                }
+            if open_panel_requested.swap(false, Ordering::AcqRel) {
+                let _ = (vtbl.control_panel)(asio_ptr);
+            }
+
+            let (free_space, buf_ms) = if opts.is_native_dsd {
+                let used = rt_state.left_dsd.readable_len();
+                let ms = ((used as u64 * 8 * 1000) / (opts.rate as u64).max(1)) as u32;
+                (
+                    rt_state
+                        .left_dsd
+                        .writable_len()
+                        .min(rt_state.right_dsd.writable_len()),
+                    ms,
+                )
+            } else {
+                let used = rt_state.pcm_ring.readable_len();
+                let bps = (opts.rate as u64 * frame_bytes as u64).max(1);
+                let ms = ((used as u64 * 1000) / bps) as u32;
+                (rt_state.pcm_ring.writable_len(), ms)
             };
             source.report_consumer_buffer_ms(buf_ms);
 
@@ -1059,13 +1513,10 @@ where
             }
 
             if eof_reached {
-                let empty = {
-                    let a = rt_state.audio.lock().unwrap();
-                    if opts.is_native_dsd {
-                        a.left_dsd.len() < buf_bytes_dsd
-                    } else {
-                        a.pcm_fifo.len() < buf_samples * 6
-                    }
+                let empty = if opts.is_native_dsd {
+                    rt_state.left_dsd.readable_len() < buf_bytes_dsd
+                } else {
+                    rt_state.pcm_ring.readable_len() < buf_samples * frame_bytes
                 };
                 if empty {
                     thread::sleep(Duration::from_millis(40));
@@ -1076,34 +1527,45 @@ where
                 continue;
             }
 
-            let max_len = if opts.is_native_dsd { max_fifo_dsd } else { max_fifo_pcm };
-            if cur_len >= max_len {
-                thread::sleep(Duration::from_millis(12));
+            let min_write_room = if opts.is_native_dsd { 8192 } else { 16_384 };
+            if free_space < min_write_room {
+                thread::sleep(Duration::from_millis(8));
                 continue;
             }
 
-            match source.read_at(0, &mut chunk, stop_signal) {
+            let max_read = chunk.len().min(free_space);
+            match source.read_at(0, &mut chunk[..max_read], stop_signal) {
                 Ok(0) => {
-                    rt_state.audio.lock().unwrap().eof = true;
+                    rt_state.eof.store(true, Ordering::Release);
                     eof_reached = true;
                 }
                 Ok(n) => {
-                    let mut guard = rt_state.audio.lock().unwrap();
-                    let a = &mut *guard;
                     if opts.is_native_dsd {
                         leftover_dsf.extend_from_slice(&chunk[..n]);
                         let aligned = (leftover_dsf.len() / 8192) * 8192;
                         if aligned > 0 {
-                            dsf_split_blocks_into_lr(
-                                &leftover_dsf[..aligned],
-                                msb_first,
-                                &mut a.left_dsd,
-                                &mut a.right_dsd,
-                            );
+                            for block in leftover_dsf[..aligned].chunks_exact(8192) {
+                                if msb_first {
+                                    for (d, &s) in dsd_tmp_l.iter_mut().zip(&block[..4096]) {
+                                        *d = s.reverse_bits();
+                                    }
+                                    for (d, &s) in dsd_tmp_r.iter_mut().zip(&block[4096..8192]) {
+                                        *d = s.reverse_bits();
+                                    }
+                                } else {
+                                    dsd_tmp_l.copy_from_slice(&block[..4096]);
+                                    dsd_tmp_r.copy_from_slice(&block[4096..8192]);
+                                }
+                                if !push_chunk_spsc(&rt_state.left_dsd, &dsd_tmp_l, stop_signal)
+                                    || !push_chunk_spsc(&rt_state.right_dsd, &dsd_tmp_r, stop_signal)
+                                {
+                                    return Ok(());
+                                }
+                            }
                             leftover_dsf.drain(..aligned);
                         }
-                    } else {
-                        a.pcm_fifo.extend(&chunk[..n]);
+                    } else if !push_chunk_spsc(&rt_state.pcm_ring, &chunk[..n], stop_signal) {
+                        return Ok(());
                     }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted || e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1171,6 +1633,65 @@ mod tests {
             write_pcm_sample(out32_lsb24.as_mut_ptr(), 0, ASIOST_INT32_LSB24, val, &le);
         }
         assert_eq!(i32::from_le_bytes(out32_lsb24), 0x00123456);
+    }
+
+    #[test]
+    fn test_spsc_byte_ring_wraparound_and_zero_copy_peek() {
+        let ring = SpscByteRing::new(1024); // power-of-2 >= 64KB
+        let cap = ring.capacity();
+        assert!(cap.is_power_of_two() && cap >= 64 * 1024);
+
+        // Push & drain most of the buffer so head/tail advance near end of buffer
+        let seed: Vec<u8> = (0u8..=255).cycle().take(cap - 100).collect();
+        assert_eq!(ring.push_slice(&seed), seed.len());
+        unsafe {
+            let (s1, s2) = ring.peek_slices(seed.len());
+            assert_eq!(s1.len() + s2.len(), seed.len());
+        }
+        ring.advance_read(seed.len());
+        assert_eq!(ring.readable_len(), 0);
+
+        // Now push 512 bytes that wrap right across the ring boundary
+        let wrap_data: Vec<u8> = (0u8..=255).cycle().take(512).collect();
+        assert_eq!(ring.push_slice(&wrap_data), 512);
+        assert_eq!(ring.readable_len(), 512);
+        unsafe {
+            let (s1, s2) = ring.peek_slices(512);
+            assert_eq!(s1.len(), 100);
+            assert_eq!(s2.len(), 412);
+            let mut combined = Vec::new();
+            combined.extend_from_slice(s1);
+            combined.extend_from_slice(s2);
+            assert_eq!(combined, wrap_data);
+        }
+        ring.advance_read(512);
+        assert_eq!(ring.readable_len(), 0);
+    }
+
+    #[test]
+    fn test_write_pcm32_sample_all_asio_formats() {
+        let val: i32 = 0x1234_5678;
+
+        let mut b32 = [0u8; 4];
+        unsafe { write_pcm32_sample(b32.as_mut_ptr(), 0, ASIOST_INT32_LSB, val) };
+        assert_eq!(i32::from_le_bytes(b32), 0x1234_5678);
+
+        let mut b32_24 = [0u8; 4];
+        unsafe { write_pcm32_sample(b32_24.as_mut_ptr(), 0, ASIOST_INT32_LSB24, val) };
+        assert_eq!(i32::from_le_bytes(b32_24), 0x0012_3456);
+
+        let mut b24 = [0u8; 3];
+        unsafe { write_pcm32_sample(b24.as_mut_ptr(), 0, ASIOST_INT24_LSB, val) };
+        assert_eq!(b24, [0x56, 0x34, 0x12]);
+
+        let mut b16 = [0u8; 2];
+        unsafe { write_pcm32_sample(b16.as_mut_ptr(), 0, ASIOST_INT16_LSB, val) };
+        assert_eq!(i16::from_le_bytes(b16), 0x1234);
+
+        let mut bf32 = [0u8; 4];
+        unsafe { write_pcm32_sample(bf32.as_mut_ptr(), 0, ASIOST_FLOAT32_LSB, val) };
+        let f = f32::from_le_bytes(bf32);
+        assert!((f - (val as f32 / 2_147_483_648.0)).abs() < 1e-7);
     }
 
     #[test]

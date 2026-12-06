@@ -30,6 +30,103 @@ use windows::core::HRESULT;
 #[cfg(target_os = "windows")]
 use crate::probe::KSDATAFORMAT_SUBTYPE_PCM;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WasapiSamplePacking {
+    Pcm32From24,
+    Pcm24Packed,
+}
+
+impl WasapiSamplePacking {
+    fn out_bytes_per_frame(self) -> usize {
+        match self {
+            Self::Pcm32From24 => 8,
+            Self::Pcm24Packed => 6,
+        }
+    }
+}
+
+fn build_exclusive_duration_candidates(default_period: i64, min_period: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    for dur in [
+        default_period.max(200_000),
+        default_period,
+        min_period,
+    ] {
+        if dur > 0 && !out.contains(&dur) {
+            out.push(dur);
+        }
+    }
+    if out.is_empty() {
+        out.push(200_000);
+    }
+    out
+}
+
+fn pack_pcm24_frames(
+    src_24: &[u8],
+    frames_read: usize,
+    total_frames: usize,
+    packing: WasapiSamplePacking,
+    dst: &mut [u8],
+) {
+    let out_bpf = packing.out_bytes_per_frame();
+    let total_bytes = total_frames.saturating_mul(out_bpf).min(dst.len());
+    let valid_frames = frames_read
+        .min(total_frames)
+        .min(src_24.len() / 6)
+        .min(total_bytes / out_bpf);
+
+    match packing {
+        WasapiSamplePacking::Pcm32From24 => {
+            for f in 0..valid_frames {
+                let src_base = f * 6;
+                let dst_base = f * 8;
+
+                dst[dst_base] = 0;
+                dst[dst_base + 1] = src_24[src_base];
+                dst[dst_base + 2] = src_24[src_base + 1];
+                dst[dst_base + 3] = src_24[src_base + 2];
+
+                dst[dst_base + 4] = 0;
+                dst[dst_base + 5] = src_24[src_base + 3];
+                dst[dst_base + 6] = src_24[src_base + 4];
+                dst[dst_base + 7] = src_24[src_base + 5];
+            }
+        }
+        WasapiSamplePacking::Pcm24Packed => {
+            let copy_bytes = valid_frames * 6;
+            dst[..copy_bytes].copy_from_slice(&src_24[..copy_bytes]);
+        }
+    }
+
+    let filled_bytes = valid_frames * out_bpf;
+    if filled_bytes < total_bytes {
+        dst[filled_bytes..total_bytes].fill(0);
+    }
+}
+
+fn format_wasapi_init_error(rate: u32, code: u32, raw_err: &str) -> String {
+    match code {
+        0x8889_000F => format!(
+            "WASAPI 獨佔端點建立失敗 ({} Hz, 0x8889000F)：請確認輸出裝置支援此取樣率且 Windows 音效內容已勾選「允許應用程式獨佔控制這個裝置」({})",
+            rate, raw_err
+        ),
+        0x8889_0008 => format!(
+            "WASAPI 獨佔模式不支援 {} Hz / 24-bit 格式 (0x88890008)：({})",
+            rate, raw_err
+        ),
+        0x8889_000A => format!(
+            "輸出裝置正被其他程式獨佔使用中 ({} Hz, 0x8889000A)：({})",
+            rate, raw_err
+        ),
+        0x8889_0004 => format!(
+            "WASAPI 輸出裝置已離線或變更 ({} Hz, 0x88890004)：({})",
+            rate, raw_err
+        ),
+        _ => format!("WASAPI 獨佔模式初始化失敗 ({} Hz): {}", rate, raw_err),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExclusiveStartOptions {
     pub url: String,
@@ -194,56 +291,99 @@ where
                 .map_err(|e| format!("GetDefaultAudioEndpoint failed: {}", e))?
         };
 
-        let mut client: IAudioClient = device.Activate(CLSCTX_ALL, None)
+        let probe_client: IAudioClient = device.Activate(CLSCTX_ALL, None)
             .map_err(|e| format!("Activate IAudioClient failed: {}", e))?;
 
         let rate = opts.rate;
-        let bits = 24u16;
-        let block_align = 2 * (32 / 8); // 24-bit in 32-bit container
+        let mut default_period: i64 = 0;
+        let mut min_period: i64 = 0;
+        if probe_client
+            .GetDevicePeriod(Some(&mut default_period), Some(&mut min_period))
+            .is_err()
+        {
+            default_period = 100_000;
+            min_period = 30_000;
+        }
+        drop(probe_client);
 
-        let mut wf = WAVEFORMATEXTENSIBLE::default();
-        wf.Format.wFormatTag = 0xFFFE;
-        wf.Format.nChannels = 2;
-        wf.Format.nSamplesPerSec = rate;
-        wf.Format.wBitsPerSample = 32;
-        wf.Format.nBlockAlign = block_align;
-        wf.Format.nAvgBytesPerSec = rate * block_align as u32;
-        wf.Format.cbSize = 22;
-        wf.Samples.wValidBitsPerSample = bits;
-        wf.dwChannelMask = 0x3;
-        wf.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+        let dur_candidates = build_exclusive_duration_candidates(default_period, min_period);
+        let format_candidates = [
+            (32u16, 24u16, WasapiSamplePacking::Pcm32From24),
+            (32u16, 32u16, WasapiSamplePacking::Pcm32From24),
+            (24u16, 24u16, WasapiSamplePacking::Pcm24Packed),
+        ];
 
-        let p_fmt = &wf as *const _ as *const WAVEFORMATEX;
-        let mut buffer_duration_hns: i64 = 500000; // 50 ms
+        let mut selected: Option<(IAudioClient, i64, WasapiSamplePacking)> = None;
+        let mut last_code: u32 = 0;
+        let mut last_err = String::new();
 
-        let init_res = client.Initialize(
-            AUDCLNT_SHAREMODE_EXCLUSIVE,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            buffer_duration_hns,
-            buffer_duration_hns,
-            p_fmt,
-            None,
-        );
+        'negotiate: for &(container_bits, valid_bits, packing) in &format_candidates {
+            let block_align = 2 * (container_bits / 8);
+            let mut wf = WAVEFORMATEXTENSIBLE::default();
+            wf.Format.wFormatTag = 0xFFFE;
+            wf.Format.nChannels = 2;
+            wf.Format.nSamplesPerSec = rate;
+            wf.Format.wBitsPerSample = container_bits;
+            wf.Format.nBlockAlign = block_align;
+            wf.Format.nAvgBytesPerSec = rate * block_align as u32;
+            wf.Format.cbSize = 22;
+            wf.Samples.wValidBitsPerSample = valid_bits;
+            wf.dwChannelMask = 0x3;
+            wf.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+            let p_fmt = &wf as *const _ as *const WAVEFORMATEX;
 
-        if let Err(e) = init_res {
-            if e.code() == HRESULT(0x88890019u32 as i32) {
-                let actual_frames = client.GetBufferSize().unwrap_or(2048);
-                buffer_duration_hns = ((actual_frames as i64 * 10_000_000) + (rate as i64 / 2)) / rate as i64;
-                let client2: IAudioClient = device.Activate(CLSCTX_ALL, None)
-                    .map_err(|e| format!("Re-activate failed: {}", e))?;
-                client2.Initialize(
+            for &dur in &dur_candidates {
+                let candidate: IAudioClient = device.Activate(CLSCTX_ALL, None)
+                    .map_err(|e| format!("Activate IAudioClient failed: {}", e))?;
+                match candidate.Initialize(
                     AUDCLNT_SHAREMODE_EXCLUSIVE,
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                    buffer_duration_hns,
-                    buffer_duration_hns,
+                    dur,
+                    dur,
                     p_fmt,
                     None,
-                ).map_err(|e| format!("WASAPI aligned init failed: {}", e))?;
-                client = client2;
-            } else {
-                return Err(format!("Initialize exclusive mode failed: {}", e));
+                ) {
+                    Ok(()) => {
+                        selected = Some((candidate, dur, packing));
+                        break 'negotiate;
+                    }
+                    Err(e) if e.code() == HRESULT(0x88890019u32 as i32) => {
+                        let actual_frames = candidate.GetBufferSize().unwrap_or(2048);
+                        drop(candidate);
+                        let aligned_dur = ((actual_frames as i64 * 10_000_000) + (rate as i64 / 2))
+                            / rate as i64;
+                        let candidate2: IAudioClient = device.Activate(CLSCTX_ALL, None)
+                            .map_err(|e2| format!("Re-activate failed: {}", e2))?;
+                        match candidate2.Initialize(
+                            AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            aligned_dur,
+                            aligned_dur,
+                            p_fmt,
+                            None,
+                        ) {
+                            Ok(()) => {
+                                selected = Some((candidate2, aligned_dur, packing));
+                                break 'negotiate;
+                            }
+                            Err(e2) => {
+                                last_code = e2.code().0 as u32;
+                                last_err = e2.to_string();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_code = e.code().0 as u32;
+                        last_err = e.to_string();
+                    }
+                }
             }
         }
+
+        let (client, buffer_duration_hns, packing) = match selected {
+            Some(s) => s,
+            None => return Err(format_wasapi_init_error(rate, last_code, &last_err)),
+        };
 
         let audio_event: HANDLE = CreateEventW(None, false, false, None)
             .map_err(|e| format!("CreateEventW failed: {}", e))?;
@@ -443,34 +583,18 @@ where
             }
 
             let frames_read = (valid_bytes / bytes_per_frame) as u32;
-
-            // Pack 24-bit into 32-bit container (Left 3 bytes -> 4 bytes, Right 3 bytes -> 4 bytes)
-            let dest_slice = std::slice::from_raw_parts_mut(dest_buf_ptr, buffer_frame_count as usize * 8);
-            for f in 0..frames_read as usize {
-                let src_base = f * 6;
-                let dst_base = f * 8;
-
-                dest_slice[dst_base] = 0;
-                dest_slice[dst_base + 1] = raw_buf[src_base];
-                dest_slice[dst_base + 2] = raw_buf[src_base + 1];
-                dest_slice[dst_base + 3] = raw_buf[src_base + 2];
-
-                dest_slice[dst_base + 4] = 0;
-                dest_slice[dst_base + 5] = raw_buf[src_base + 3];
-                dest_slice[dst_base + 6] = raw_buf[src_base + 4];
-                dest_slice[dst_base + 7] = raw_buf[src_base + 5];
-            }
-
-            // Zero fill remainder on partial period / graceful live underrun recovery
-            if frames_read < buffer_frame_count {
-                for item in dest_slice
-                    .iter_mut()
-                    .take(buffer_frame_count as usize * 8)
-                    .skip(frames_read as usize * 8)
-                {
-                    *item = 0;
-                }
-            }
+            let out_bpf = packing.out_bytes_per_frame();
+            let dest_slice = std::slice::from_raw_parts_mut(
+                dest_buf_ptr,
+                buffer_frame_count as usize * out_bpf,
+            );
+            pack_pcm24_frames(
+                &raw_buf,
+                frames_read as usize,
+                buffer_frame_count as usize,
+                packing,
+                dest_slice,
+            );
 
             let _ = render_client.ReleaseBuffer(buffer_frame_count, 0);
             total_bytes_streamed += valid_bytes as u64;
@@ -564,5 +688,50 @@ mod tests {
         let expected: Vec<u8> = (10u8..22u8).collect();
         assert_eq!(&dst[..12], expected.as_slice());
         assert_eq!(fifo.into_iter().collect::<Vec<u8>>(), vec![22, 23, 24, 25]);
+    }
+
+    #[test]
+    fn test_build_exclusive_duration_candidates_dedups_and_orders() {
+        assert_eq!(
+            build_exclusive_duration_candidates(100_000, 30_000),
+            vec![200_000, 100_000, 30_000]
+        );
+        assert_eq!(
+            build_exclusive_duration_candidates(300_000, 300_000),
+            vec![300_000]
+        );
+        assert_eq!(
+            build_exclusive_duration_candidates(0, 0),
+            vec![200_000]
+        );
+    }
+
+    #[test]
+    fn test_pack_pcm24_frames_32bit_and_24bit_modes() {
+        let src = [1u8, 2, 3, 4, 5, 6];
+        let mut dst32 = [0xFFu8; 16];
+        pack_pcm24_frames(&src, 1, 2, WasapiSamplePacking::Pcm32From24, &mut dst32);
+        assert_eq!(
+            dst32,
+            [0, 1, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+
+        let mut dst24 = [0xFFu8; 12];
+        pack_pcm24_frames(&src, 1, 2, WasapiSamplePacking::Pcm24Packed, &mut dst24);
+        assert_eq!(dst24, [1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn test_format_wasapi_init_error_messages() {
+        let e1 = format_wasapi_init_error(384_000, 0x8889_000F, "err");
+        assert!(e1.contains("384000 Hz"));
+        assert!(e1.contains("0x8889000F"));
+
+        let e2 = format_wasapi_init_error(352_800, 0x8889_0008, "fmt");
+        assert!(e2.contains("352800 Hz"));
+        assert!(e2.contains("0x88890008"));
+
+        let e3 = format_wasapi_init_error(192_000, 0x8889_000A, "busy");
+        assert!(e3.contains("0x8889000A"));
     }
 }

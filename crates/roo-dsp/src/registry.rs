@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use crate::fir::{
-    build_hq_poly_sinc_gauss_long_filter, build_poly_ext2_filter, build_poly_ext3_filter,
-    build_precise_linear_filter, build_precise_min_filter, build_smooth_linear_filter,
-    build_smooth_min_filter, windowed_sinc_fir_ext, FirFilter,
+    build_hq_poly_sinc_gauss_long_filter, build_hq_poly_sinc_gauss_xla_filter,
+    build_poly_ext2_filter, build_poly_ext3_filter, build_precise_linear_filter,
+    build_precise_min_filter, build_smooth_linear_filter, build_smooth_min_filter,
+    windowed_sinc_fir_ext, FirFilter,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +111,13 @@ impl FilterRegistry {
                 dsd_safe: true,
             },
             FilterDescriptor {
+                id: "gauss-xla".to_string(),
+                label: "poly-sinc-gauss-xla".to_string(),
+                sound: "旗艦 Apodizing 去預響鈴高斯濾波：1025 階純高斯包絡、20kHz 零衰減且奈奎斯特前 -177dB 徹底抑鏡，消除 CD 母帶原始響鈴".to_string(),
+                kind: "fir".to_string(),
+                dsd_safe: true,
+            },
+            FilterDescriptor {
                 id: "poly-ext2".to_string(),
                 label: "poly-sinc-ext2".to_string(),
                 sound: "仿 HQPlayer poly-sinc-ext2：1281 階超陡峭磚牆，通帶延伸至 21kHz 零衰減、奈奎斯特 -170dB 徹底抑鏡，通透高密度微細節".to_string(),
@@ -158,12 +166,13 @@ impl FilterRegistry {
     }
 
     pub fn list(&self) -> Vec<FilterDescriptor> {
-        const CORE_ORDER: [&str; 9] = [
+        const CORE_ORDER: [&str; 10] = [
             "precise-linear",
             "precise-min",
             "smooth-linear",
             "smooth-min",
             "gauss-long",
+            "gauss-xla",
             "poly-ext2",
             "poly-ext3",
             "sinc-m",
@@ -211,6 +220,7 @@ impl FilterRegistry {
             "precise-linear" => Some(build_precise_linear_filter(fs_out, src_rate)),
             "precise-min" => Some(build_precise_min_filter(fs_out, src_rate)),
             "gauss-long" | "poly-sinc-gauss-long" => Some(build_hq_poly_sinc_gauss_long_filter(fs_out, src_rate)),
+            "gauss-xla" | "poly-sinc-gauss-xla" => Some(build_hq_poly_sinc_gauss_xla_filter(fs_out, src_rate)),
             "poly-ext2" | "hqp-ps-ext2" => Some(build_poly_ext2_filter(fs_out, src_rate)),
             "poly-ext3" | "poly-sinc-ext3" | "hqp-ps-ext3" => Some(build_poly_ext3_filter(fs_out, src_rate)),
             "sinc-m" | "sinc-M" | "hqp-sinc-m" => Some(build_poly_ext2_filter(fs_out, src_rate)),

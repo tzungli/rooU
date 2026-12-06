@@ -905,16 +905,19 @@ async fn handle_rtsp_client(
                 let init_epoch = ctrl.flush_epoch.fetch_add(1, Ordering::SeqCst) + 1;
                 ctrl.pcm_queue.start_session(sid, init_epoch);
 
-                let (_client_ctrl_port, client_timing_port) = headers
+                let (client_ctrl_port, client_timing_port) = headers
                     .get("transport")
                     .map(|t| parse_transport_ports(t))
                     .unwrap_or((None, None));
+                let client_ctrl_addr = client_ctrl_port
+                    .filter(|&p| p > 0)
+                    .map(|p| SocketAddr::new(peer.ip(), p));
                 let client_timing_addr = client_timing_port
                     .filter(|&p| p > 0)
                     .map(|p| SocketAddr::new(peer.ip(), p));
 
                 let audio_sock = bind_udp_socket_with_recv_buf(2 * 1024 * 1024)?;
-                let ctrl_sock = bind_udp_socket_with_recv_buf(256 * 1024)?;
+                let ctrl_sock = Arc::new(bind_udp_socket_with_recv_buf(256 * 1024)?);
                 let time_sock = bind_udp_socket_with_recv_buf(256 * 1024)?;
 
                 let audio_port = audio_sock.local_addr()?.port();
@@ -924,9 +927,22 @@ async fn handle_rtsp_client(
                 let stop_tok = Arc::new(AtomicBool::new(false));
                 rtp_stop = Some(Arc::clone(&stop_tok));
 
+                let shared_jitter = Arc::new((
+                    Mutex::new(SharedJitterState {
+                        queue: RtpJitterBuffer::new(JITTER_PREBUFFER_PKTS),
+                        seen_flush_epoch: init_epoch,
+                        free_bufs: Vec::with_capacity(32),
+                        closed: false,
+                    }),
+                    Condvar::new(),
+                ));
+
                 tokio::spawn(run_rtp_audio_loop(
                     ctrl.clone(),
                     audio_sock,
+                    Arc::clone(&ctrl_sock),
+                    client_ctrl_addr,
+                    Arc::clone(&shared_jitter),
                     session.clone(),
                     Arc::clone(&stop_tok),
                     Arc::clone(&stop),
@@ -938,7 +954,12 @@ async fn handle_rtsp_client(
                     client_timing_addr,
                     Arc::clone(&stop_tok),
                 ));
-                tokio::spawn(run_control_loop(ctrl_sock, stop_tok));
+                tokio::spawn(run_control_loop(
+                    ctrl.clone(),
+                    ctrl_sock,
+                    shared_jitter,
+                    stop_tok,
+                ));
 
                 extra_headers.push_str(&format!(
                     "Transport: RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port={};timing_port={};server_port={}\r\n",
@@ -1195,13 +1216,39 @@ async fn run_timing_loop(
     }
 }
 
-async fn run_control_loop(sock: UdpSocket, stop: Arc<AtomicBool>) {
-    let mut buf = [0u8; 512];
+/// Build a standard Apple RAOP RTCP resend request packet (`PT=0x55`).
+pub fn build_raop_resend_request(first_missed_seq: u16, count: u16) -> [u8; 8] {
+    [
+        0x80,
+        0xD5,
+        0x00,
+        0x01,
+        (first_missed_seq >> 8) as u8,
+        first_missed_seq as u8,
+        (count >> 8) as u8,
+        count as u8,
+    ]
+}
+
+async fn run_control_loop(
+    ctrl: AirPlayReceiverController,
+    sock: Arc<UdpSocket>,
+    shared_jitter: Arc<(Mutex<SharedJitterState>, Condvar)>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut buf = [0u8; 2048];
     while !stop.load(Ordering::Relaxed) {
-        if let Ok(Err(_)) =
-            tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf)).await
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        match tokio::time::timeout(Duration::from_millis(250), sock.recv_from(&mut buf)).await {
+            Ok(Ok((len, _))) => {
+                if len > 16 && (buf[1] & 0x7F) == 0x56 {
+                    let cur_epoch = ctrl.flush_epoch.load(Ordering::Acquire);
+                    enqueue_raop_rtp_packet(&buf[..len], cur_epoch, &shared_jitter);
+                }
+            }
+            Ok(Err(_)) => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(_) => {}
         }
     }
 }
@@ -1237,6 +1284,7 @@ pub struct RtpJitterBuffer {
     prebuffering: bool,
     prebuffer_started: Option<Instant>,
     gap_wait_since: Option<Instant>,
+    resend_requested: BTreeMap<i64, Instant>,
 }
 
 impl RtpJitterBuffer {
@@ -1250,6 +1298,7 @@ impl RtpJitterBuffer {
             prebuffering: true,
             prebuffer_started: None,
             gap_wait_since: None,
+            resend_requested: BTreeMap::new(),
         }
     }
 
@@ -1284,6 +1333,7 @@ impl RtpJitterBuffer {
         self.prebuffering = true;
         self.prebuffer_started = None;
         self.gap_wait_since = None;
+        self.resend_requested.clear();
     }
 
     pub fn push_at(
@@ -1302,6 +1352,7 @@ impl RtpJitterBuffer {
                 return;
             }
         }
+        self.resend_requested.remove(&ext);
         if self.packets.is_empty() && self.prebuffering && self.prebuffer_started.is_none() {
             self.prebuffer_started = Some(now);
         }
@@ -1322,11 +1373,68 @@ impl RtpJitterBuffer {
         }
     }
 
+    /// Collect missing sequence ranges `(first_seq, count)` that have not been requested in the last 35 ms.
+    pub fn collect_missing_for_resend(&mut self, now: Instant) -> Vec<(u16, u16)> {
+        if self.prebuffering {
+            return Vec::new();
+        }
+        let Some(expect) = self.next_play_ext else {
+            return Vec::new();
+        };
+        self.resend_requested.retain(|&seq_ext, _| seq_ext >= expect);
+        let Some(&first_avail) = self.packets.keys().next() else {
+            return Vec::new();
+        };
+        if first_avail <= expect {
+            return Vec::new();
+        }
+
+        let scan_end = first_avail.min(expect + 16);
+        let mut ranges: Vec<(u16, u16)> = Vec::new();
+        let mut run_start: Option<i64> = None;
+        let mut run_count: u16 = 0;
+
+        for seq_ext in expect..scan_end {
+            let need_req = !self.packets.contains_key(&seq_ext)
+                && self
+                    .resend_requested
+                    .get(&seq_ext)
+                    .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_millis(35));
+            if need_req {
+                self.resend_requested.insert(seq_ext, now);
+                if run_start.is_none() {
+                    run_start = Some(seq_ext);
+                    run_count = 1;
+                } else {
+                    run_count = run_count.saturating_add(1);
+                }
+            } else if let Some(start) = run_start.take() {
+                ranges.push((start.rem_euclid(65_536) as u16, run_count));
+                run_count = 0;
+            }
+        }
+        if let Some(start) = run_start.take() {
+            ranges.push((start.rem_euclid(65_536) as u16, run_count));
+        }
+        ranges
+    }
+
     pub fn pop_ready_batch_at(
         &mut self,
         max_batch: usize,
         now: Instant,
         out: &mut Vec<Vec<u8>>,
+    ) {
+        let mut raw = Vec::with_capacity(max_batch);
+        self.pop_ready_batch_with_gaps_at(max_batch, now, &mut raw);
+        out.extend(raw.into_iter().flatten());
+    }
+
+    pub fn pop_ready_batch_with_gaps_at(
+        &mut self,
+        max_batch: usize,
+        now: Instant,
+        out: &mut Vec<Option<Vec<u8>>>,
     ) {
         if self.packets.is_empty() {
             self.gap_wait_since = None;
@@ -1346,9 +1454,10 @@ impl RtpJitterBuffer {
                 break;
             };
             if let Some(pkt) = self.packets.remove(&expect) {
+                self.resend_requested.remove(&expect);
                 self.next_play_ext = Some(expect + 1);
                 self.gap_wait_since = None;
-                out.push(pkt);
+                out.push(Some(pkt));
                 continue;
             }
             let Some(&first_avail) = self.packets.keys().next() else {
@@ -1356,6 +1465,7 @@ impl RtpJitterBuffer {
                 break;
             };
             if first_avail < expect {
+                self.resend_requested.remove(&first_avail);
                 let _ = self.packets.remove(&first_avail);
                 continue;
             }
@@ -1364,6 +1474,12 @@ impl RtpJitterBuffer {
                 || now.saturating_duration_since(gap_started) >= JITTER_GAP_WAIT
                 || (first_avail - expect) > 40
             {
+                let skipped = (first_avail - expect).clamp(1, 4) as usize;
+                let slots_left = max_batch.saturating_sub(out.len());
+                for _ in 0..skipped.min(slots_left) {
+                    out.push(None);
+                }
+                self.resend_requested.retain(|&seq_ext, _| seq_ext >= first_avail);
                 self.next_play_ext = Some(first_avail);
                 self.gap_wait_since = None;
             } else {
@@ -1380,26 +1496,59 @@ struct SharedJitterState {
     closed: bool,
 }
 
+fn enqueue_raop_rtp_packet(
+    pkt_buf: &[u8],
+    cur_epoch: u64,
+    shared_jitter: &(Mutex<SharedJitterState>, Condvar),
+) {
+    if pkt_buf.len() <= 12 {
+        return;
+    }
+    let payload_type = pkt_buf[1] & 0x7F;
+    if payload_type != 0x60 && payload_type != 0x56 {
+        return;
+    }
+    let (seq, offset) = if payload_type == 0x56 {
+        if pkt_buf.len() <= 16 {
+            return;
+        }
+        (u16::from_be_bytes([pkt_buf[6], pkt_buf[7]]), 16usize)
+    } else {
+        (u16::from_be_bytes([pkt_buf[2], pkt_buf[3]]), 12usize)
+    };
+    let (lock, cvar) = shared_jitter;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if cur_epoch != state.seen_flush_epoch {
+        let mut recycled = std::mem::take(&mut state.free_bufs);
+        state.queue.clear_into(&mut recycled);
+        state.free_bufs = recycled;
+        state.seen_flush_epoch = cur_epoch;
+    }
+    let mut buf = state
+        .free_bufs
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(1600));
+    buf.clear();
+    buf.extend_from_slice(&pkt_buf[offset..]);
+    let mut recycled = std::mem::take(&mut state.free_bufs);
+    state.queue.push_at(seq, buf, Instant::now(), &mut recycled);
+    state.free_bufs = recycled;
+    cvar.notify_one();
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_rtp_audio_loop(
     ctrl: AirPlayReceiverController,
     sock: UdpSocket,
+    ctrl_sock: Arc<UdpSocket>,
+    client_ctrl_addr: Option<SocketAddr>,
+    shared_jitter: Arc<(Mutex<SharedJitterState>, Condvar)>,
     session: RaopSessionParams,
     stop: Arc<AtomicBool>,
     session_stop: Arc<AtomicBool>,
     my_gen: u64,
     session_id: u64,
 ) {
-    let init_epoch = ctrl.flush_epoch.load(Ordering::Acquire);
-    let shared_jitter = Arc::new((
-        Mutex::new(SharedJitterState {
-            queue: RtpJitterBuffer::new(JITTER_PREBUFFER_PKTS),
-            seen_flush_epoch: init_epoch,
-            free_bufs: Vec::with_capacity(32),
-            closed: false,
-        }),
-        Condvar::new(),
-    ));
-
     let worker_handle = std::thread::Builder::new()
         .name("roo-airplay-decode".to_string())
         .spawn({
@@ -1421,40 +1570,12 @@ async fn run_rtp_audio_loop(
         && !session_stop.load(Ordering::Relaxed)
         && ctrl.client_gen.load(Ordering::Relaxed) == my_gen
     {
-        let recv = tokio::time::timeout(Duration::from_millis(120), sock.recv_from(&mut pkt_buf)).await;
+        let recv = tokio::time::timeout(Duration::from_millis(25), sock.recv_from(&mut pkt_buf)).await;
         let cur_epoch = ctrl.flush_epoch.load(Ordering::Acquire);
 
         match recv {
             Ok(Ok((len, _))) => {
-                if len <= 12 {
-                    continue;
-                }
-                let payload_type = pkt_buf[1] & 0x7F;
-                if payload_type != 0x60 && payload_type != 0x56 {
-                    continue;
-                }
-                let offset = if payload_type == 0x56 { 16 } else { 12 };
-                if len <= offset {
-                    continue;
-                }
-                let seq = u16::from_be_bytes([pkt_buf[2], pkt_buf[3]]);
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if cur_epoch != state.seen_flush_epoch {
-                    let mut recycled = std::mem::take(&mut state.free_bufs);
-                    state.queue.clear_into(&mut recycled);
-                    state.free_bufs = recycled;
-                    state.seen_flush_epoch = cur_epoch;
-                }
-                let mut buf = state
-                    .free_bufs
-                    .pop()
-                    .unwrap_or_else(|| Vec::with_capacity(1600));
-                buf.clear();
-                buf.extend_from_slice(&pkt_buf[offset..len]);
-                let mut recycled = std::mem::take(&mut state.free_bufs);
-                state.queue.push_at(seq, buf, Instant::now(), &mut recycled);
-                state.free_bufs = recycled;
-                cvar.notify_one();
+                enqueue_raop_rtp_packet(&pkt_buf[..len], cur_epoch, &shared_jitter);
             }
             Ok(Err(_)) => continue,
             Err(_) => {
@@ -1468,6 +1589,17 @@ async fn run_rtp_audio_loop(
                 } else if !state.queue.packets.is_empty() {
                     cvar.notify_one();
                 }
+            }
+        }
+
+        if let Some(dest) = client_ctrl_addr {
+            let missing = {
+                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.queue.collect_missing_for_resend(Instant::now())
+            };
+            for (first_seq, count) in missing {
+                let req = build_raop_resend_request(first_seq, count);
+                let _ = ctrl_sock.send_to(&req, dest).await;
             }
         }
     }
@@ -1529,6 +1661,14 @@ fn extract_stereo_f64(buf: &AudioBufferRef<'_>, out_l: &mut Vec<f64>, out_r: &mu
                 out_r.push(ch1[i] as f64 / 32768.0);
             }
         }
+        AudioBufferRef::S24(b) => {
+            let ch0 = b.chan(0);
+            let ch1 = if b.spec().channels.count() > 1 { b.chan(1) } else { ch0 };
+            for i in 0..b.frames() {
+                out_l.push(ch0[i].inner() as f64 / 8_388_608.0);
+                out_r.push(ch1[i].inner() as f64 / 8_388_608.0);
+            }
+        }
         AudioBufferRef::S32(b) => {
             let ch0 = b.chan(0);
             let ch1 = if b.spec().channels.count() > 1 { b.chan(1) } else { ch0 };
@@ -1556,6 +1696,38 @@ fn extract_stereo_f64(buf: &AudioBufferRef<'_>, out_l: &mut Vec<f64>, out_r: &mu
     }
 }
 
+fn append_plc_concealment(
+    tail_l: &[f64],
+    tail_r: &[f64],
+    frame_len: usize,
+    out_l: &mut Vec<f64>,
+    out_r: &mut Vec<f64>,
+) {
+    let decay_len = tail_l.len().min(tail_r.len()).min(frame_len);
+    for i in 0..decay_len {
+        let idx = decay_len - 1 - i;
+        let w = 0.5 * (1.0 + (std::f64::consts::PI * (i as f64) / (decay_len.max(1) as f64)).cos());
+        out_l.push(tail_l[idx] * w);
+        out_r.push(tail_r[idx] * w);
+    }
+    if frame_len > decay_len {
+        let zeros = frame_len - decay_len;
+        out_l.resize(out_l.len() + zeros, 0.0);
+        out_r.resize(out_r.len() + zeros, 0.0);
+    }
+}
+
+fn apply_hann_fade_in(samples: &mut [f64], max_fade: usize) {
+    let n = samples.len().min(max_fade);
+    if n == 0 {
+        return;
+    }
+    for (i, s) in samples[..n].iter_mut().enumerate() {
+        let w = 0.5 * (1.0 - (std::f64::consts::PI * (i as f64) / (n as f64)).cos());
+        *s *= w;
+    }
+}
+
 fn run_rtp_decode_worker(
     ctrl: AirPlayReceiverController,
     session: RaopSessionParams,
@@ -1580,8 +1752,11 @@ fn run_rtp_decode_worker(
         None
     };
 
-    let mut batch: Vec<Vec<u8>> = Vec::with_capacity(4);
+    let mut batch: Vec<Option<Vec<u8>>> = Vec::with_capacity(4);
     let mut seen_flush_epoch = ctrl.flush_epoch.load(Ordering::Acquire);
+    let mut last_tail_l: Vec<f64> = Vec::with_capacity(96);
+    let mut last_tail_r: Vec<f64> = Vec::with_capacity(96);
+    let mut need_fade_in = false;
     let (lock, cvar) = &*shared_jitter;
 
     while !stop.load(Ordering::Relaxed)
@@ -1594,6 +1769,9 @@ fn run_rtp_decode_worker(
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             if cur_flush_epoch != seen_flush_epoch {
                 seen_flush_epoch = cur_flush_epoch;
+                last_tail_l.clear();
+                last_tail_r.clear();
+                need_fade_in = false;
                 if state.seen_flush_epoch != cur_flush_epoch {
                     let mut recycled = std::mem::take(&mut state.free_bufs);
                     state.queue.clear_into(&mut recycled);
@@ -1607,7 +1785,7 @@ fn run_rtp_decode_worker(
             }
             state
                 .queue
-                .pop_ready_batch_at(4, Instant::now(), &mut batch);
+                .pop_ready_batch_with_gaps_at(4, Instant::now(), &mut batch);
             if batch.is_empty() {
                 let wait_ms = if state.queue.gap_wait_since.is_some() {
                     10
@@ -1623,7 +1801,7 @@ fn run_rtp_decode_worker(
                 }
                 state
                     .queue
-                    .pop_ready_batch_at(4, Instant::now(), &mut batch);
+                    .pop_ready_batch_with_gaps_at(4, Instant::now(), &mut batch);
             }
         }
 
@@ -1633,13 +1811,51 @@ fn run_rtp_decode_worker(
 
         let mut left_f64 = Vec::with_capacity(batch.len() * 352);
         let mut right_f64 = Vec::with_capacity(batch.len() * 352);
-        for pkt in batch.iter_mut() {
-            decrypt_and_decode_packet(pkt, &session, &mut decoder, &mut left_f64, &mut right_f64);
+        let mut recycled_pkts = Vec::with_capacity(batch.len());
+
+        for item in batch.drain(..) {
+            match item {
+                Some(mut pkt) => {
+                    let start = left_f64.len();
+                    decrypt_and_decode_packet(
+                        &mut pkt,
+                        &session,
+                        &mut decoder,
+                        &mut left_f64,
+                        &mut right_f64,
+                    );
+                    if need_fade_in && left_f64.len() > start {
+                        apply_hann_fade_in(&mut left_f64[start..], 64);
+                        apply_hann_fade_in(&mut right_f64[start..], 64);
+                        need_fade_in = false;
+                    }
+                    if left_f64.len() > start {
+                        let tail_start = left_f64.len().saturating_sub(96);
+                        last_tail_l.clear();
+                        last_tail_r.clear();
+                        last_tail_l.extend_from_slice(&left_f64[tail_start..]);
+                        last_tail_r.extend_from_slice(&right_f64[tail_start..]);
+                    }
+                    recycled_pkts.push(pkt);
+                }
+                None => {
+                    append_plc_concealment(
+                        &last_tail_l,
+                        &last_tail_r,
+                        352,
+                        &mut left_f64,
+                        &mut right_f64,
+                    );
+                    last_tail_l.clear();
+                    last_tail_r.clear();
+                    need_fade_in = true;
+                }
+            }
         }
 
         {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            for mut pkt in batch.drain(..) {
+            for mut pkt in recycled_pkts {
                 pkt.clear();
                 if state.free_bufs.len() < 64 {
                     state.free_bufs.push(pkt);
@@ -1739,6 +1955,63 @@ mod tests {
         let mut out = Vec::new();
         jb.pop_ready_batch_at(8, t0, &mut out);
         assert_eq!(out, vec![vec![1], vec![2], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn raop_resend_request_format_and_gap_collection() {
+        let req = build_raop_resend_request(0x1234, 3);
+        assert_eq!(req, [0x80, 0xD5, 0x00, 0x01, 0x12, 0x34, 0x00, 0x03]);
+
+        let mut jb = RtpJitterBuffer::new(2);
+        let mut free = Vec::new();
+        let t0 = Instant::now();
+        jb.push_at(100, vec![10], t0, &mut free);
+        jb.push_at(101, vec![11], t0, &mut free);
+
+        let mut first = Vec::new();
+        jb.pop_ready_batch_at(1, t0, &mut first);
+        assert_eq!(first, vec![vec![10]]);
+
+        // Missing seq 101 was already popped above; push 104 leaving gap 102..=103.
+        let mut second = Vec::new();
+        jb.pop_ready_batch_at(1, t0, &mut second);
+        assert_eq!(second, vec![vec![11]]);
+
+        jb.push_at(104, vec![14], t0, &mut free);
+        let ranges = jb.collect_missing_for_resend(t0);
+        assert_eq!(ranges, vec![(102, 2)]);
+
+        // Deduplicated within 35 ms window.
+        assert!(jb.collect_missing_for_resend(t0 + Duration::from_millis(10)).is_empty());
+
+        // Retried after >= 35 ms, excluding packets that arrived in the meantime.
+        jb.push_at(102, vec![12], t0 + Duration::from_millis(20), &mut free);
+        let mut recovered = Vec::new();
+        jb.pop_ready_batch_at(4, t0 + Duration::from_millis(25), &mut recovered);
+        assert_eq!(recovered, vec![vec![12]]);
+        let ranges2 = jb.collect_missing_for_resend(t0 + Duration::from_millis(40));
+        assert_eq!(ranges2, vec![(103, 1)]);
+    }
+
+    #[test]
+    fn jitter_buffer_signals_gap_none_on_permanent_loss() {
+        let mut jb = RtpJitterBuffer::new(2);
+        let mut free = Vec::new();
+        let t0 = Instant::now();
+        jb.push_at(10, vec![1], t0, &mut free);
+        jb.push_at(12, vec![3], t0, &mut free);
+
+        let mut out = Vec::new();
+        jb.pop_ready_batch_with_gaps_at(4, t0, &mut out);
+        // Pkt 10 pops immediately; seq 11 pauses in gap-wait.
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].as_deref(), Some(&[1u8][..]));
+
+        out.clear();
+        jb.pop_ready_batch_with_gaps_at(4, t0 + JITTER_GAP_WAIT + Duration::from_millis(5), &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].is_none());
+        assert_eq!(out[1].as_deref(), Some(&[3u8][..]));
     }
 
     #[test]

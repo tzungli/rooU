@@ -7,13 +7,14 @@ mod dlna_client;
 mod dlna_receiver;
 mod gpu_monitor;
 mod http_source;
+mod openhome_receiver;
 mod settings;
 mod stream_server;
 mod tray;
 
 use std::borrow::Cow;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,8 +30,10 @@ use gpui::{
 use gpu_monitor::GpuMonitor;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use roo_dsp::{
-    ai_model_path_display, default_external_models_dir, is_ai_model_available,
-    normalize_universr_steps, AiRestoreModel, DitherType, FilterDescriptor,
+    ai_model_path_display, configure_cuda_dll_search_path, default_cuda_runtime_dir,
+    default_external_models_dir, is_ai_model_available, is_cuda_execution_available,
+    is_cuda_runtime_available, normalize_universr_steps, AiRestoreModel, DitherType,
+    FilterDescriptor, CUDA_RUNTIME_ARCHIVES,
 };
 use roo_output::{AsioDriverInfo, CaptureAudioDevice, ProbeResult, RenderAudioDevice};
 use settings::{load_settings, save_settings, AppSettings};
@@ -221,12 +224,14 @@ struct RooUpscalerApp {
     ai_restore_enabled: bool,
     ai_restore_model: AiRestoreModel,
     universr_steps: u8,
+    ai_use_cuda: bool,
     target_format: TargetFormat,
     selected_filter_id: String,
     headroom_db: f64,
     dsd_order: u8,
     dsd_48k: bool,
     dither_type: DitherType,
+    adaptive_headroom: bool,
     volume_pct: u8,
     window_width: f32,
     window_height: f32,
@@ -238,6 +243,8 @@ struct RooUpscalerApp {
     queue_auto_advance_armed: bool,
     model_dl_state: Arc<Mutex<ModelDownloadState>>,
     last_dl_view: ModelDownloadState,
+    cuda_dl_state: Arc<Mutex<ModelDownloadState>>,
+    last_cuda_dl_view: ModelDownloadState,
     update_state: Arc<Mutex<UpdateCheckState>>,
     last_update_view: UpdateCheckState,
     gpu_monitor: GpuMonitor,
@@ -326,7 +333,7 @@ impl RooUpscalerApp {
             -3.0
         };
         let dsd_order = match initial.dsd_order {
-            7 | 50 | 55 | 70 | 75 => initial.dsd_order,
+            7 | 50 | 55 | 70 | 75 | 78 => initial.dsd_order,
             _ => 5,
         };
         let volume_pct = initial.volume_pct.min(100);
@@ -354,6 +361,22 @@ impl RooUpscalerApp {
                             }
                             view.last_dl_view = dl_now.clone();
                         }
+                        let cuda_dl_now = view.cuda_dl_state.lock().unwrap().clone();
+                        let cuda_dl_changed = cuda_dl_now != view.last_cuda_dl_view;
+                        if cuda_dl_changed {
+                            let just_finished = view.last_cuda_dl_view.downloading
+                                && !cuda_dl_now.downloading
+                                && cuda_dl_now.error.is_none();
+                            if let Some(err) = cuda_dl_now.error.clone() {
+                                if !cuda_dl_now.downloading {
+                                    view.snapshot.status = PlaybackStatus::Error(err);
+                                }
+                            }
+                            view.last_cuda_dl_view = cuda_dl_now.clone();
+                            if just_finished && view.ai_use_cuda && is_cuda_execution_available() {
+                                view.restart_if_active(cx);
+                            }
+                        }
                         let upd_now = view.update_state.lock().unwrap().clone();
                         let upd_changed = upd_now != view.last_update_view;
                         if upd_changed {
@@ -375,6 +398,7 @@ impl RooUpscalerApp {
                         );
                         next_poll_ms = if active_now
                             || dl_now.downloading
+                            || cuda_dl_now.downloading
                             || matches!(upd_now, UpdateCheckState::Checking)
                         {
                             150
@@ -383,6 +407,12 @@ impl RooUpscalerApp {
                         };
                         let snap_changed = next != view.snapshot;
                         if snap_changed {
+                            if let Some(q_idx) = next.active_queue_index {
+                                if q_idx < view.play_queue.len() {
+                                    view.queue_index = Some(q_idx);
+                                    view.loaded_file = Some(view.play_queue[q_idx].clone());
+                                }
+                            }
                             let finished_naturally =
                                 was_active && matches!(next.status, PlaybackStatus::Stopped);
                             view.snapshot = next;
@@ -398,7 +428,8 @@ impl RooUpscalerApp {
                                 }
                             }
                         }
-                        if snap_changed || dl_changed || upd_changed || gpu_changed {
+                        if snap_changed || dl_changed || cuda_dl_changed || upd_changed || gpu_changed
+                        {
                             cx.notify();
                         }
                     })
@@ -432,12 +463,14 @@ impl RooUpscalerApp {
             ai_restore_enabled: false,
             ai_restore_model: initial.ai_restore_model,
             universr_steps: normalize_universr_steps(initial.universr_steps),
+            ai_use_cuda: initial.ai_use_cuda && is_cuda_execution_available(),
             target_format: initial.target_format,
             selected_filter_id,
             headroom_db,
             dsd_order,
             dsd_48k: initial.dsd_48k,
             dither_type: initial.dither_type,
+            adaptive_headroom: initial.adaptive_headroom,
             volume_pct,
             window_width: initial.window_width.clamp(800.0, 3840.0),
             window_height: initial.window_height.clamp(560.0, 2160.0),
@@ -448,6 +481,8 @@ impl RooUpscalerApp {
             queue_auto_advance_armed: false,
             model_dl_state: Arc::new(Mutex::new(ModelDownloadState::default())),
             last_dl_view: ModelDownloadState::default(),
+            cuda_dl_state: Arc::new(Mutex::new(ModelDownloadState::default())),
+            last_cuda_dl_view: ModelDownloadState::default(),
             update_state: Arc::new(Mutex::new(UpdateCheckState::Idle)),
             last_update_view: UpdateCheckState::Idle,
             gpu_monitor: GpuMonitor::start(),
@@ -471,15 +506,18 @@ impl RooUpscalerApp {
             ai_restore_enabled: false,
             ai_restore_model: self.ai_restore_model,
             universr_steps: self.universr_steps,
+            ai_use_cuda: self.ai_use_cuda && is_cuda_execution_available(),
             target_format: self.target_format,
             selected_filter_id: self.selected_filter_id.clone(),
             headroom_db: self.headroom_db,
             dsd_order: self.dsd_order,
             dsd_48k: self.dsd_48k,
             dither_type: self.dither_type,
+            adaptive_headroom: self.adaptive_headroom,
             volume_pct: self.volume_pct,
             airplay_rx_enabled: snap.airplay_rx_enabled,
             dlna_rx_enabled: snap.dlna_rx_enabled,
+            openhome_rx_enabled: snap.openhome_rx_enabled,
             close_to_tray: self.close_to_tray,
             window_width: self.window_width,
             window_height: self.window_height,
@@ -530,11 +568,13 @@ impl RooUpscalerApp {
             ai_restore_enabled: self.ai_restore_enabled,
             ai_restore_model: self.ai_restore_model,
             universr_steps: self.universr_steps,
+            ai_use_cuda: self.ai_use_cuda && is_cuda_execution_available(),
             filter_id: self.selected_filter_id.clone(),
             headroom_db: self.headroom_db,
             dsd_order: self.dsd_order,
             dsd_48k: self.dsd_48k,
             dither_type: self.dither_type,
+            adaptive_headroom: self.adaptive_headroom,
             output_target,
         })
     }
@@ -579,7 +619,9 @@ impl RooUpscalerApp {
         };
         self.queue_index = Some(idx);
         self.loaded_file = Some(path);
-        self.queue_auto_advance_armed = true;
+        // Local folder auto-advance is handled natively inside AudioEngine for True Gapless
+        self.queue_auto_advance_armed = false;
+        self.engine.set_local_queue(self.play_queue.clone(), idx);
         self.start_loaded_file(cx);
     }
 
@@ -670,6 +712,102 @@ impl RooUpscalerApp {
         cx.notify();
     }
 
+    fn download_url_to_part(
+        client: &reqwest::blocking::Client,
+        url: &str,
+        label: &str,
+        part_path: &Path,
+        file_idx: usize,
+        total_files: usize,
+        fallback_size: u64,
+        state_arc: &Arc<Mutex<ModelDownloadState>>,
+    ) -> Result<(), String> {
+        let _ = std::fs::remove_file(part_path);
+        let mut resp = client
+            .get(url)
+            .send()
+            .map_err(|e| format!("下載 {} 連線失敗: {}", label, e))?;
+        if !resp.status().is_success() {
+            return Err(format!("下載 {} 失敗: HTTP {}", label, resp.status()));
+        }
+        let content_len = resp.content_length().unwrap_or(fallback_size).max(1);
+        let mut file = std::fs::File::create(part_path)
+            .map_err(|e| format!("寫入 {} 失敗: {}", part_path.display(), e))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut received: u64 = 0;
+        loop {
+            match resp.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = std::io::Write::write_all(&mut file, &buf[..n]) {
+                        drop(file);
+                        let _ = std::fs::remove_file(part_path);
+                        return Err(format!("寫入 {} 失敗: {}", label, e));
+                    }
+                    received += n as u64;
+                    let file_frac = (received as f64 / content_len as f64).clamp(0.0, 1.0);
+                    let overall =
+                        ((file_idx as f64 + file_frac) / total_files.max(1) as f64) * 100.0;
+                    state_arc.lock().unwrap().progress_pct = overall.round().clamp(0.0, 99.0) as u8;
+                }
+                Err(e) => {
+                    drop(file);
+                    let _ = std::fs::remove_file(part_path);
+                    return Err(format!("下載 {} 中斷: {}", label, e));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn extract_dlls_from_zip(zip_path: &Path, dest_dir: &Path) -> Result<usize, String> {
+        let file = std::fs::File::open(zip_path)
+            .map_err(|e| format!("開啟壓縮檔失敗: {}", e))?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| format!("解析壓縮檔失敗: {}", e))?;
+        let mut extracted = 0usize;
+        for idx in 0..archive.len() {
+            let mut entry = archive
+                .by_index(idx)
+                .map_err(|e| format!("讀取壓縮項目失敗: {}", e))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let entry_path = Path::new(entry.name());
+            let is_dll = entry_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("dll"))
+                .unwrap_or(false);
+            if !is_dll {
+                continue;
+            }
+            let Some(file_name) = entry_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            let final_path = dest_dir.join(&file_name);
+            let part_path = dest_dir.join(format!("{}.part", file_name));
+            let _ = std::fs::remove_file(&part_path);
+            let mut out = std::fs::File::create(&part_path)
+                .map_err(|e| format!("寫入 {} 失敗: {}", part_path.display(), e))?;
+            if let Err(e) = std::io::copy(&mut entry, &mut out) {
+                drop(out);
+                let _ = std::fs::remove_file(&part_path);
+                return Err(format!("解壓 {} 失敗: {}", file_name, e));
+            }
+            drop(out);
+            if let Err(e) = std::fs::rename(&part_path, &final_path) {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(format!("儲存 {} 失敗: {}", file_name, e));
+            }
+            extracted += 1;
+        }
+        Ok(extracted)
+    }
+
     fn start_download_missing_models(&mut self, cx: &mut Context<Self>) {
         {
             let st = self.model_dl_state.lock().unwrap();
@@ -713,7 +851,8 @@ impl RooUpscalerApp {
                     return;
                 }
                 let client = match reqwest::blocking::Client::builder()
-                    .timeout(Duration::from_secs(600))
+                    .connect_timeout(Duration::from_secs(30))
+                    .timeout(Duration::from_secs(1800))
                     .build()
                 {
                     Ok(c) => c,
@@ -726,68 +865,24 @@ impl RooUpscalerApp {
                 };
 
                 let total_files = targets.len();
-                let mut buf = vec![0u8; 64 * 1024];
                 for (file_idx, (fname, url)) in targets.into_iter().enumerate() {
                     let final_path = models_dir.join(fname);
                     let part_path = models_dir.join(format!("{}.part", fname));
-                    let _ = std::fs::remove_file(&part_path);
-
-                    let mut resp = match client.get(url).send() {
-                        Ok(r) if r.status().is_success() => r,
-                        Ok(r) => {
-                            let mut st = state_arc.lock().unwrap();
-                            st.downloading = false;
-                            st.error = Some(format!("下載 {} 失敗: HTTP {}", fname, r.status()));
-                            return;
-                        }
-                        Err(e) => {
-                            let mut st = state_arc.lock().unwrap();
-                            st.downloading = false;
-                            st.error = Some(format!("下載 {} 連線失敗: {}", fname, e));
-                            return;
-                        }
-                    };
-
-                    let content_len = resp.content_length().unwrap_or(90_000_000).max(1);
-                    let mut file = match std::fs::File::create(&part_path) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            let mut st = state_arc.lock().unwrap();
-                            st.downloading = false;
-                            st.error = Some(format!("寫入 {} 失敗: {}", part_path.display(), e));
-                            return;
-                        }
-                    };
-
-                    let mut received: u64 = 0;
-                    loop {
-                        match resp.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                if let Err(e) = std::io::Write::write_all(&mut file, &buf[..n]) {
-                                    drop(file);
-                                    let _ = std::fs::remove_file(&part_path);
-                                    let mut st = state_arc.lock().unwrap();
-                                    st.downloading = false;
-                                    st.error = Some(format!("寫入 {} 失敗: {}", fname, e));
-                                    return;
-                                }
-                                received += n as u64;
-                                let file_frac = (received as f64 / content_len as f64).clamp(0.0, 1.0);
-                                let overall = ((file_idx as f64 + file_frac) / total_files as f64) * 100.0;
-                                state_arc.lock().unwrap().progress_pct = overall.round().clamp(0.0, 99.0) as u8;
-                            }
-                            Err(e) => {
-                                drop(file);
-                                let _ = std::fs::remove_file(&part_path);
-                                let mut st = state_arc.lock().unwrap();
-                                st.downloading = false;
-                                st.error = Some(format!("下載 {} 中斷: {}", fname, e));
-                                return;
-                            }
-                        }
+                    if let Err(err) = Self::download_url_to_part(
+                        &client,
+                        url,
+                        fname,
+                        &part_path,
+                        file_idx,
+                        total_files,
+                        90_000_000,
+                        &state_arc,
+                    ) {
+                        let mut st = state_arc.lock().unwrap();
+                        st.downloading = false;
+                        st.error = Some(err);
+                        return;
                     }
-                    drop(file);
                     if let Err(e) = std::fs::rename(&part_path, &final_path) {
                         let _ = std::fs::remove_file(&part_path);
                         let mut st = state_arc.lock().unwrap();
@@ -797,6 +892,84 @@ impl RooUpscalerApp {
                     }
                 }
 
+                let mut st = state_arc.lock().unwrap();
+                st.progress_pct = 100;
+                st.downloading = false;
+                st.error = None;
+            })
+            .ok();
+    }
+
+    fn start_download_cuda_runtime(&mut self, cx: &mut Context<Self>) {
+        {
+            let st = self.cuda_dl_state.lock().unwrap();
+            if st.downloading {
+                return;
+            }
+        }
+        {
+            let mut st = self.cuda_dl_state.lock().unwrap();
+            st.downloading = true;
+            st.progress_pct = 0;
+            st.error = None;
+            self.last_cuda_dl_view = st.clone();
+        }
+        cx.notify();
+
+        let state_arc = Arc::clone(&self.cuda_dl_state);
+        std::thread::Builder::new()
+            .name("roo-cuda-dl".to_string())
+            .spawn(move || {
+                let cuda_dir = default_cuda_runtime_dir();
+                if let Err(e) = std::fs::create_dir_all(&cuda_dir) {
+                    let mut st = state_arc.lock().unwrap();
+                    st.downloading = false;
+                    st.error = Some(format!("建立 CUDA 資料夾失敗: {}", e));
+                    return;
+                }
+                let client = match reqwest::blocking::Client::builder()
+                    .connect_timeout(Duration::from_secs(30))
+                    .timeout(Duration::from_secs(1800))
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let mut st = state_arc.lock().unwrap();
+                        st.downloading = false;
+                        st.error = Some(format!("初始化下載用戶端失敗: {}", e));
+                        return;
+                    }
+                };
+
+                let total_files = CUDA_RUNTIME_ARCHIVES.len();
+                for (file_idx, &(archive_name, url)) in CUDA_RUNTIME_ARCHIVES.iter().enumerate() {
+                    let part_path = cuda_dir.join(format!("{}.part", archive_name));
+                    if let Err(err) = Self::download_url_to_part(
+                        &client,
+                        url,
+                        archive_name,
+                        &part_path,
+                        file_idx,
+                        total_files,
+                        150_000_000,
+                        &state_arc,
+                    ) {
+                        let mut st = state_arc.lock().unwrap();
+                        st.downloading = false;
+                        st.error = Some(err);
+                        return;
+                    }
+                    let extract_res = Self::extract_dlls_from_zip(&part_path, &cuda_dir);
+                    let _ = std::fs::remove_file(&part_path);
+                    if let Err(err) = extract_res {
+                        let mut st = state_arc.lock().unwrap();
+                        st.downloading = false;
+                        st.error = Some(format!("解壓 {} 失敗: {}", archive_name, err));
+                        return;
+                    }
+                }
+
+                configure_cuda_dll_search_path();
                 let mut st = state_arc.lock().unwrap();
                 st.progress_pct = 100;
                 st.downloading = false;
@@ -975,6 +1148,7 @@ impl RooUpscalerApp {
             55 => "ASDM5EC-super 512+fs",
             70 => "ASDM7EC",
             75 => "ASDM7EC-super 512+fs",
+            78 => "ASDM7EC-ul",
             _ => "5階",
         }
     }
@@ -984,7 +1158,7 @@ impl RooUpscalerApp {
             DitherType::Gauss => "Gauss",
             DitherType::Tpdf => "TPDF",
             DitherType::HpTpdf => "HP-TPDF",
-            DitherType::NoiseShaped => "Noise-Shaped",
+            DitherType::NoiseShaped => "LNS9",
             DitherType::None => "關閉",
         }
     }
@@ -1122,11 +1296,20 @@ impl Render for RooUpscalerApp {
                 cap.name.clone()
             }
         } else {
-            match (snap.airplay_rx_enabled, snap.dlna_rx_enabled) {
-                (true, true) => "AirPlay · DLNA 接收待命".to_string(),
-                (true, false) => "AirPlay 接收待命".to_string(),
-                (false, true) => "DLNA 接收待命".to_string(),
-                (false, false) => "—".to_string(),
+            let mut rx_names = Vec::new();
+            if snap.airplay_rx_enabled {
+                rx_names.push("AirPlay");
+            }
+            if snap.dlna_rx_enabled {
+                rx_names.push("DLNA");
+            }
+            if snap.openhome_rx_enabled {
+                rx_names.push("OpenHome");
+            }
+            if rx_names.is_empty() {
+                "—".to_string()
+            } else {
+                format!("{} 接收待命", rx_names.join(" · "))
             }
         }
         .into();
@@ -1545,6 +1728,21 @@ impl Render for RooUpscalerApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let next = !this.snapshot.dlna_rx_enabled;
                                     this.engine.set_dlna_receiver_enabled(next);
+                                    this.snapshot = this.engine.snapshot();
+                                    this.persist_settings();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Self::render_pill_button(
+                                    "btn-openhome-rx",
+                                    "OpenHome 接收",
+                                    snap.openhome_rx_enabled,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.snapshot.openhome_rx_enabled;
+                                    this.engine.set_openhome_receiver_enabled(next);
                                     this.snapshot = this.engine.snapshot();
                                     this.persist_settings();
                                     cx.notify();
@@ -2049,7 +2247,19 @@ impl Render for RooUpscalerApp {
                                                     this.headroom_db = db;
                                                     this.restart_if_active(cx);
                                                 }))
-                                            })),
+                                            }))
+                                            .child(
+                                                Self::render_pill_button(
+                                                    "btn-adaptive-headroom",
+                                                    "智慧餘裕",
+                                                    self.adaptive_headroom,
+                                                    !self.dsp_enabled,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.adaptive_headroom = !this.adaptive_headroom;
+                                                    this.restart_if_active(cx);
+                                                })),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -2066,6 +2276,7 @@ impl Render for RooUpscalerApp {
                                                 (55u8, "ASDM5EC-super 512+fs"),
                                                 (70u8, "ASDM7EC"),
                                                 (75u8, "ASDM7EC-super 512+fs"),
+                                                (78u8, "ASDM7EC-ul"),
                                             ].into_iter().map(|(ord, lbl)| {
                                                 Self::render_pill_button(
                                                     SharedString::from(format!("ord-{}", ord)),
@@ -2157,6 +2368,39 @@ impl Render for RooUpscalerApp {
                                                                     this.start_download_missing_models(cx);
                                                                 }
                                                             }))
+                                                    })
+                                                    .child({
+                                                        let cuda_dl_st = self.cuda_dl_state.lock().unwrap().clone();
+                                                        let cuda_ready = is_cuda_runtime_available();
+                                                        let (lbl, active, disabled) = if cuda_dl_st.downloading {
+                                                            (format!("CUDA 下載中 {}%", cuda_dl_st.progress_pct), true, true)
+                                                        } else if !cuda_ready {
+                                                            ("下載 CUDA".to_string(), false, false)
+                                                        } else {
+                                                            ("CUDA 已就緒".to_string(), false, true)
+                                                        };
+                                                        Self::render_pill_button("btn-download-cuda", lbl, active, disabled)
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                if !cuda_dl_st.downloading && !cuda_ready {
+                                                                    this.start_download_cuda_runtime(cx);
+                                                                }
+                                                            }))
+                                                    })
+                                                    .child({
+                                                        let cuda_usable = is_cuda_execution_available();
+                                                        Self::render_pill_button(
+                                                            "btn-ai-cuda-toggle",
+                                                            "CUDA 運算",
+                                                            self.ai_use_cuda && cuda_usable,
+                                                            !self.dsp_enabled || !cuda_usable,
+                                                        )
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            if !this.dsp_enabled || !is_cuda_execution_available() {
+                                                                return;
+                                                            }
+                                                            this.ai_use_cuda = !this.ai_use_cuda;
+                                                            this.restart_if_active(cx);
+                                                        }))
                                                     })
                                                     .child(
                                                         div()
@@ -2467,10 +2711,46 @@ impl Render for RooUpscalerApp {
                                                 .child(format!("本機 ASIO 裝置 ({})", self.asio_devices.len())),
                                         )
                                         .child(
-                                            Self::render_pill_button("btn-refresh-asio", "重新掃描", false, false)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.refresh_devices(cx);
-                                                })),
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    Self::render_pill_button(
+                                                        "btn-asio-panel",
+                                                        "ASIO 面板",
+                                                        false,
+                                                        self.asio_devices.is_empty(),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if !this.asio_devices.is_empty()
+                                                            && !this.selected_asio_id.is_empty()
+                                                        {
+                                                            if let Err(e) = this
+                                                                .engine
+                                                                .open_asio_control_panel(
+                                                                    &this.selected_asio_id,
+                                                                )
+                                                            {
+                                                                this.snapshot.status =
+                                                                    PlaybackStatus::Error(e);
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                    })),
+                                                )
+                                                .child(
+                                                    Self::render_pill_button(
+                                                        "btn-refresh-asio",
+                                                        "重新掃描",
+                                                        false,
+                                                        false,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.refresh_devices(cx);
+                                                    })),
+                                                ),
                                         ),
                                 )
                                 .child(
@@ -2756,10 +3036,10 @@ impl Render for RooUpscalerApp {
                                             if this.loaded_file.is_none() && !this.play_queue.is_empty() {
                                                 this.play_queue_index(0, cx);
                                             } else {
-                                                if this.queue_index.is_some() && this.loaded_file.is_some()
-                                                {
-                                                    this.queue_auto_advance_armed = true;
+                                                if let Some(idx) = this.queue_index {
+                                                    this.engine.set_local_queue(this.play_queue.clone(), idx);
                                                 }
+                                                this.queue_auto_advance_armed = false;
                                                 if let Some(routing) = this.build_routing() {
                                                     this.engine.play_or_replay_active(routing);
                                                     this.snapshot = this.engine.snapshot();
@@ -2890,6 +3170,7 @@ impl Render for RooUpscalerApp {
                                                     this.play_queue.clear();
                                                     this.queue_index = None;
                                                     this.queue_auto_advance_armed = false;
+                                                    this.engine.clear_local_queue();
                                                     cx.notify();
                                                 }))
                                             }),
@@ -2998,6 +3279,7 @@ fn main() {
     let engine = AudioEngine::new(
         initial_settings.airplay_rx_enabled,
         initial_settings.dlna_rx_enabled,
+        initial_settings.openhome_rx_enabled,
     );
     let tray = TrayController::new();
     tray.set_close_to_tray(initial_settings.close_to_tray);
@@ -3011,6 +3293,7 @@ fn main() {
                 if cx.windows().is_empty() {
                     engine_on_close.set_airplay_receiver_enabled(false);
                     engine_on_close.set_dlna_receiver_enabled(false);
+                    engine_on_close.set_openhome_receiver_enabled(false);
                     engine_on_close.stop();
                     tray_on_close.shutdown();
                     cx.quit();
@@ -3125,6 +3408,51 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         assert_eq!(names, vec!["01_track.FLAC", "02_track.wav", "03_track.dsf"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_extract_dlls_from_zip_flattens_and_filters() {
+        use std::io::Write;
+        let unique = format!(
+            "roo_upscaler_zip_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let dest = root.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let zip_path = root.join("test.whl");
+
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("nvidia/cublas/bin/cublas64_13.dll", opts).unwrap();
+            zw.write_all(b"MZ-cublas").unwrap();
+            zw.start_file("../../evil/CUSTOM.DLL", opts).unwrap();
+            zw.write_all(b"MZ-custom").unwrap();
+            zw.start_file("nvidia/cublas/README.txt", opts).unwrap();
+            zw.write_all(b"ignored").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let count = RooUpscalerApp::extract_dlls_from_zip(&zip_path, &dest).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            std::fs::read(dest.join("cublas64_13.dll")).unwrap(),
+            b"MZ-cublas"
+        );
+        assert_eq!(
+            std::fs::read(dest.join("CUSTOM.DLL")).unwrap(),
+            b"MZ-custom"
+        );
+        assert!(!dest.join("README.txt").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
