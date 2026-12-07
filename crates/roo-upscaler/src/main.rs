@@ -1908,9 +1908,18 @@ impl Render for RooUpscalerApp {
             .text_color(rgb(0x0f172a))
             .p_4()
             .gap_3()
-            // Top Header (Title / Status / Receiver Controls)
             .child(
                 div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    // Top Header (Title / Status / Receiver Controls)
+                    .child(
+                        div()
                     .w_full()
                     .flex_shrink_0()
                     .flex()
@@ -3691,6 +3700,21 @@ impl Render for RooUpscalerApp {
                             }),
                     ),
             )
+            .when(self.show_queue_panel, |el| {
+                el.child(
+                    div()
+                        .id("queue-modal-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .rounded_xl()
+                        .bg(gpui::rgba(0x0f172a12))
+                        .occlude()
+                        .on_any_mouse_down(|_, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                )
+            }),
+            )
             // Bottom Playback Bar
             .child(
                 div()
@@ -3938,6 +3962,7 @@ impl Render for RooUpscalerApp {
             .when(self.show_queue_panel, |el| {
                 el.child(
                     div()
+                        .id("queue-panel-card")
                         .absolute()
                         .bottom(px(88.0))
                         .right(px(20.0))
@@ -3948,6 +3973,10 @@ impl Render for RooUpscalerApp {
                         .border_1()
                         .border_color(rgb(0xcbd5e1))
                         .shadow_lg()
+                        .occlude()
+                        .on_any_mouse_down(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .flex()
                         .flex_col()
                         .gap_2()

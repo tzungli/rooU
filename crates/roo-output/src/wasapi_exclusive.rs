@@ -526,6 +526,11 @@ where
             }
         }
 
+        // Prime 1 silent period before starting hardware clock to prevent initial glitch / cutoff
+        if let Ok(_ptr) = render_client.GetBuffer(buffer_frame_count) {
+            let _ = render_client.ReleaseBuffer(buffer_frame_count, 0x2); // AUDCLNT_BUFFERFLAGS_SILENT
+        }
+
         if let Err(e) = client.Start() {
             channel.stop.store(true, Ordering::Release);
             let _ = reader_handle.join();

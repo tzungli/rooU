@@ -86,11 +86,19 @@ impl StreamKind {
             Self::Dsf { .. } => 8192,
         }
     }
+
+    pub fn bytes_per_sec(&self) -> u64 {
+        match *self {
+            Self::Wav24 { rate } => (rate as u64).saturating_mul(6).max(1),
+            Self::Dsf { dsd_rate } => (dsd_rate as u64 / 4).max(1),
+        }
+    }
 }
 
 struct StreamBufferInner {
     header: Vec<u8>,
     head_cache: Vec<u8>,
+    head_cache_cap: usize,
     ring: VecDeque<u8>,
     ring_start_offset: u64,
     total_pushed: u64,
@@ -108,12 +116,17 @@ pub struct LiveHttpStream {
 impl LiveHttpStream {
     pub fn new(token: String, kind: StreamKind, max_ring_bytes: usize) -> Arc<Self> {
         let header = kind.build_header();
+        let head_cache_cap = ((kind.bytes_per_sec() as usize).saturating_mul(4))
+            .clamp(HEAD_CACHE_CAP, 16 * 1024 * 1024)
+            .div_ceil(STREAM_ALIGN_LCM)
+            * STREAM_ALIGN_LCM;
         Arc::new(Self {
             token,
             kind,
             inner: Mutex::new(StreamBufferInner {
                 header,
-                head_cache: Vec::with_capacity(HEAD_CACHE_CAP),
+                head_cache: Vec::with_capacity(head_cache_cap.min(2 * 1024 * 1024)),
+                head_cache_cap,
                 ring: VecDeque::with_capacity(max_ring_bytes.min(2 * 1024 * 1024)),
                 ring_start_offset: 0,
                 total_pushed: 0,
@@ -134,8 +147,8 @@ impl LiveHttpStream {
                 return;
             }
             let mut slice = data;
-            if g.head_cache.len() < HEAD_CACHE_CAP {
-                let space = HEAD_CACHE_CAP - g.head_cache.len();
+            if g.head_cache.len() < g.head_cache_cap {
+                let space = g.head_cache_cap - g.head_cache.len();
                 let take = space.min(slice.len());
                 g.head_cache.extend_from_slice(&slice[..take]);
                 g.total_pushed += take as u64;
@@ -960,5 +973,47 @@ mod tests {
         });
 
         oh_rx.stop(&rt);
+    }
+
+    #[test]
+    fn test_high_rate_head_cache_prevents_probe_eviction_jump() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let live = LiveHttpStream::new(
+                "wav384".to_string(),
+                StreamKind::Wav24 { rate: 384_000 },
+                2 * 1024 * 1024,
+            );
+            // Push ~2.5s of 384kHz 24-bit stereo (~5.76 MB) which exceeds old 1.5MB HEAD_CACHE_CAP.
+            let frames = 384_000usize * 2 + 192_000;
+            let mut payload = Vec::with_capacity(frames * 6);
+            for i in 0..frames {
+                let tag = (i as u32).to_le_bytes();
+                payload.extend_from_slice(&[tag[0], tag[1], tag[2], tag[3], 0x33, 0xCC]);
+            }
+            for chunk in payload.chunks(49_152) {
+                live.push_bytes(chunk);
+            }
+            live.mark_eof();
+
+            // Connection 1 (probe) reads everything then drops
+            let mut probe_cursor = 0u64;
+            let mut probe_len = 0usize;
+            while let Some((chunk, next)) = live.read_next_chunk(probe_cursor).await {
+                probe_len += chunk.len();
+                probe_cursor = next;
+            }
+            assert_eq!(probe_len, 44 + payload.len());
+
+            // Connection 2 (real player) reads from offset 0 and must receive 100% continuous bytes
+            let mut real_bytes = Vec::with_capacity(44 + payload.len());
+            let mut cursor = 0u64;
+            while let Some((chunk, next)) = live.read_next_chunk(cursor).await {
+                real_bytes.extend_from_slice(&chunk);
+                cursor = next;
+            }
+            assert_eq!(real_bytes.len(), 44 + payload.len());
+            assert_eq!(&real_bytes[44..], payload.as_slice());
+        });
     }
 }

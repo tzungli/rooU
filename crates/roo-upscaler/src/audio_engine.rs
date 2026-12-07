@@ -1769,6 +1769,50 @@ fn drain_and_close_gapless_session(
     }
 }
 
+const LOCAL_START_PREROLL_MS: u32 = 500;
+const DLNA_START_PREROLL_MS: u32 = 900;
+
+fn build_aligned_silence_bytes(
+    stream_bps: u64,
+    dsd_rate: u32,
+    duration_ms: u32,
+    is_native_dsd: bool,
+    is_dop: bool,
+    is_pcm32: bool,
+    dop_frame_idx: &mut usize,
+) -> Vec<u8> {
+    if duration_ms == 0 || stream_bps == 0 {
+        return Vec::new();
+    }
+    if is_native_dsd {
+        let blocks = ((stream_bps * duration_ms as u64) / 1000)
+            .div_ceil(8192)
+            .max(1) as usize;
+        vec![0x69u8; blocks * 8192]
+    } else if is_dop {
+        let dsd_bps = (dsd_rate as u64 / 4).max(1);
+        let blocks = ((dsd_bps * duration_ms as u64) / 1000)
+            .div_ceil(8192)
+            .max(1) as usize;
+        let raw_dsd = vec![0x69u8; blocks * 8192];
+        let mut out = Vec::new();
+        pack_dsf_blocks_to_dop(&raw_dsd, dop_frame_idx, &mut out);
+        out
+    } else if is_pcm32 {
+        let bytes = ((stream_bps * duration_ms as u64) / 1000)
+            .div_ceil(8)
+            .max(1) as usize
+            * 8;
+        vec![0u8; bytes]
+    } else {
+        let bytes = ((stream_bps * duration_ms as u64) / 1000)
+            .div_ceil(6)
+            .max(1) as usize
+            * 6;
+        vec![0u8; bytes]
+    }
+}
+
 struct UpscalePump<'a> {
     start_sec: f64,
     track_title: &'a str,
@@ -1797,6 +1841,7 @@ struct UpscalePump<'a> {
     dop_buf: Vec<u8>,
     skipped_frames: u64,
     is_dlna: bool,
+    is_live_input: bool,
     native_dsd_stream: bool,
 }
 
@@ -1815,6 +1860,7 @@ impl<'a> UpscalePump<'a> {
         dlna_rx: &'a Arc<DlnaReceiverController>,
         openhome_rx: &'a Arc<OpenHomeReceiverController>,
         is_openhome: bool,
+        is_live_input: bool,
         upnp: &'a UpnpClient,
         exclusive: &'a Arc<ExclusiveController>,
         shared: &'a Arc<SharedOutputController>,
@@ -1857,6 +1903,7 @@ impl<'a> UpscalePump<'a> {
             dop_buf: Vec::new(),
             skipped_frames: 0,
             is_dlna,
+            is_live_input,
             native_dsd_stream,
         }
     }
@@ -2055,6 +2102,8 @@ impl<'a> UpscalePump<'a> {
                 let pos_offset_bits = Arc::new(AtomicU64::new(self.start_sec.max(0.0).to_bits()));
                 let last_hw_sec_bits = Arc::new(AtomicU64::new(0.0f64.to_bits()));
                 let is_openhome_flag = Arc::new(AtomicBool::new(self.is_openhome));
+                let mut dop_frame_idx = 0usize;
+                let is_dop_out = p.dsd_rate() > 0 && !is_native_dsd;
 
                 let (stream_bps, high_water_bytes, active_gen, http_stream) = match self.target {
                     OutputTarget::WasapiExclusive { device_id }
@@ -2076,6 +2125,25 @@ impl<'a> UpscalePump<'a> {
                         let high_water_bytes =
                             (stream_bps as usize).saturating_mul(3).max(512 * 1024);
                         let gen = self.feed.reset_stream(sr, ring_cap);
+                        if !self.is_live_input {
+                            let preroll = build_aligned_silence_bytes(
+                                stream_bps,
+                                p.dsd_rate(),
+                                LOCAL_START_PREROLL_MS,
+                                is_native_dsd,
+                                is_dop_out,
+                                is_pcm32_out,
+                                &mut dop_frame_idx,
+                            );
+                            if !preroll.is_empty() {
+                                let preroll_sec = preroll.len() as f64 / stream_bps.max(1) as f64;
+                                pos_offset_bits.store(
+                                    (self.start_sec.max(0.0) - preroll_sec).to_bits(),
+                                    Ordering::Relaxed,
+                                );
+                                self.feed.push_bytes(gen, &preroll);
+                            }
+                        }
 
                         let url = format!("http://127.0.0.1:0{}?rate={}", LIVE_PATH_KEY, sr);
                         let snap_ev = Arc::clone(self.snapshot);
@@ -2235,6 +2303,20 @@ impl<'a> UpscalePump<'a> {
                         let high_water_bytes =
                             (stream_bps as usize).saturating_mul(3).max(512 * 1024);
                         let live = self.stream_server.create_stream(stream_kind, ring_cap);
+                        if !self.is_live_input {
+                            let preroll = build_aligned_silence_bytes(
+                                stream_bps,
+                                p.dsd_rate(),
+                                DLNA_START_PREROLL_MS,
+                                is_native_dsd,
+                                is_dop_out,
+                                false,
+                                &mut dop_frame_idx,
+                            );
+                            if !preroll.is_empty() {
+                                live.push_bytes(&preroll);
+                            }
+                        }
                         self.stream_server.set_cover_art(self.cover_art.clone());
 
                         let lan_ip = detect_lan_ipv4_for_target(&dev.ip);
@@ -2315,7 +2397,7 @@ impl<'a> UpscalePump<'a> {
                     http_stream,
                     stream_bps,
                     high_water_bytes,
-                    dop_frame_idx: 0,
+                    dop_frame_idx,
                     native_dsd_stream: self.native_dsd_stream,
                     is_pcm32: is_pcm32_out,
                     pos_offset_bits,
@@ -2624,6 +2706,19 @@ fn run_dsf_passthrough_reader<R: Read + Seek>(
                 dsd_rate: info.dsd_rate,
             };
             let live = stream_server.create_stream(stream_kind, ring_cap);
+            let mut dsf_dop_idx = 0usize;
+            let dlna_preroll = build_aligned_silence_bytes(
+                stream_bps,
+                info.dsd_rate,
+                DLNA_START_PREROLL_MS,
+                true,
+                false,
+                false,
+                &mut dsf_dop_idx,
+            );
+            if !dlna_preroll.is_empty() {
+                live.push_bytes(&dlna_preroll);
+            }
             stream_server.set_cover_art(cover_art);
 
             let lan_ip = detect_lan_ipv4_for_target(&dev.ip);
@@ -2768,6 +2863,20 @@ fn run_dsf_passthrough_reader<R: Read + Seek>(
             };
             let high_water_bytes = (stream_bps as usize).saturating_mul(3).max(512 * 1024);
             let gen = feed.reset_stream(carrier_rate, ring_cap);
+            let mut dop_frame_idx = 0usize;
+            let local_preroll = build_aligned_silence_bytes(
+                stream_bps,
+                info.dsd_rate,
+                LOCAL_START_PREROLL_MS,
+                is_asio_native,
+                !is_asio_native,
+                false,
+                &mut dop_frame_idx,
+            );
+            let preroll_sec = local_preroll.len() as f64 / stream_bps.max(1) as f64;
+            if !local_preroll.is_empty() {
+                feed.push_bytes(gen, &local_preroll);
+            }
 
             let url = format!("http://127.0.0.1:0{}?rate={}", LIVE_PATH_KEY, carrier_rate);
             let snap_ev = Arc::clone(snapshot);
@@ -2785,7 +2894,7 @@ fn run_dsf_passthrough_reader<R: Read + Seek>(
                     }
                     "pos" => {
                         if let Some(sec) = ev.get("sec").and_then(|v| v.as_f64()) {
-                            snap.position_sec = start_sec.max(0.0) + sec;
+                            snap.position_sec = (start_sec.max(0.0) + sec - preroll_sec).max(0.0);
                             dlna_rx_ev.update_playback_progress(
                                 if matches!(snap.status, PlaybackStatus::Paused) {
                                     "PAUSED_PLAYBACK"
@@ -2850,7 +2959,6 @@ fn run_dsf_passthrough_reader<R: Read + Seek>(
             let lsb_first = info.bits_per_sample == 1;
             let mut raw_buf = vec![0u8; 65_536];
             let mut dop_buf = Vec::new();
-            let mut dop_frame_idx = 0usize;
 
             while remaining_bytes > 0 && !stop_flag.load(Ordering::SeqCst) {
                 loop {
@@ -3065,6 +3173,10 @@ fn run_upscale_worker(
     }
 
     let is_openhome = matches!(source, AudioSource::OpenHomeUrl { .. });
+    let is_live_input = matches!(
+        source,
+        AudioSource::AirPlayStream { .. } | AudioSource::ExternalCapture { .. }
+    );
     let mut pump = UpscalePump::new(
         start_sec,
         track_title,
@@ -3078,6 +3190,7 @@ fn run_upscale_worker(
         dlna_rx,
         openhome_rx,
         is_openhome,
+        is_live_input,
         upnp,
         exclusive,
         shared,
@@ -3525,5 +3638,43 @@ mod tests {
         assert!(!is_local_dsf_source(&AudioSource::LocalFile {
             path: PathBuf::from("album/04.wav"),
         }));
+    }
+
+    #[test]
+    fn test_build_aligned_silence_bytes_formats_and_alignment() {
+        let mut dop_idx = 0usize;
+        // PCM 24-bit @ 192 kHz (6-byte frame aligned, zeroed)
+        let pcm24 = build_aligned_silence_bytes(192_000 * 6, 0, 500, false, false, false, &mut dop_idx);
+        assert!(!pcm24.is_empty());
+        assert_eq!(pcm24.len() % 6, 0);
+        assert!(pcm24.iter().all(|&b| b == 0));
+
+        // PCM 32-bit @ 384 kHz (8-byte frame aligned, zeroed)
+        let pcm32 = build_aligned_silence_bytes(384_000 * 8, 0, 500, false, false, true, &mut dop_idx);
+        assert!(!pcm32.is_empty());
+        assert_eq!(pcm32.len() % 8, 0);
+        assert!(pcm32.iter().all(|&b| b == 0));
+
+        // Native DSD64 (8192-byte DSF block aligned, 0x69 idle pattern)
+        let native_dsd = build_aligned_silence_bytes(2_822_400 / 4, 2_822_400, 900, true, false, false, &mut dop_idx);
+        assert!(!native_dsd.is_empty());
+        assert_eq!(native_dsd.len() % 8192, 0);
+        assert!(native_dsd.iter().all(|&b| b == 0x69));
+
+        // DoP DSD64 (6-byte frame aligned, alternating 0x05/0xFA markers with balanced DSD silence)
+        let mut dop_idx2 = 0usize;
+        let dop_dsd = build_aligned_silence_bytes(176_400 * 6, 2_822_400, 500, false, true, false, &mut dop_idx2);
+        assert!(!dop_dsd.is_empty());
+        assert_eq!(dop_dsd.len() % 6, 0);
+        assert!(dop_idx2 > 0);
+        let expected_dop_byte = 0x69u8.reverse_bits();
+        assert_eq!(dop_dsd[0], expected_dop_byte);
+        assert_eq!(dop_dsd[1], expected_dop_byte);
+        assert_eq!(dop_dsd[2], 0x05);
+        assert_eq!(dop_dsd[3], expected_dop_byte);
+        assert_eq!(dop_dsd[4], expected_dop_byte);
+        assert_eq!(dop_dsd[5], 0x05);
+        assert_eq!(dop_dsd[8], 0xFA);
+        assert_eq!(dop_dsd[11], 0xFA);
     }
 }
