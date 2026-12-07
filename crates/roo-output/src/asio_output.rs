@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "windows")]
 use std::thread;
@@ -11,16 +11,17 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "windows")]
 use std::ffi::c_void;
 #[cfg(target_os = "windows")]
+use crate::rt_utils::MmcssGuard;
+use crate::rt_utils::SpscByteRing;
+#[cfg(target_os = "windows")]
 use crate::stream_source::{is_riff_wav_header, ByteFeedSource};
 #[cfg(target_os = "windows")]
-use windows::core::{s, w, GUID, HRESULT, Interface, PCSTR, PCWSTR};
+use windows::core::{GUID, HRESULT, Interface, PCWSTR};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{
     CLSIDFromString, CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
-#[cfg(target_os = "windows")]
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
@@ -32,12 +33,6 @@ use windows::Win32::System::Threading::{
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
-
-#[cfg(target_os = "windows")]
-extern "system" {
-    fn VirtualLock(lp_address: *const c_void, dw_size: usize) -> i32;
-    fn VirtualUnlock(lp_address: *const c_void, dw_size: usize) -> i32;
-}
 
 /// Installed Windows ASIO driver metadata read from `HKLM\SOFTWARE\ASIO`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -567,166 +562,7 @@ pub fn list_asio_drivers() -> Vec<AsioDriverInfo> {
     Vec::new()
 }
 
-// ---------- Lock-Free Wait-Free SPSC Ring Buffer & MMCSS Guard ----------
-
-/// Single-Producer Single-Consumer lock-free byte ring buffer backed by a fixed power-of-2
-/// allocation (page-locked into physical RAM via `VirtualLock` on Windows).
-struct SpscByteRing {
-    buf: Box<[u8]>,
-    mask: usize,
-    head: AtomicUsize,
-    tail: AtomicUsize,
-    #[cfg(target_os = "windows")]
-    locked: bool,
-}
-
-impl SpscByteRing {
-    fn new(min_cap: usize) -> Self {
-        let cap = min_cap.max(64 * 1024).next_power_of_two();
-        let buf = vec![0u8; cap].into_boxed_slice();
-        #[cfg(target_os = "windows")]
-        let locked = unsafe { VirtualLock(buf.as_ptr() as *const c_void, cap) != 0 };
-        Self {
-            buf,
-            mask: cap - 1,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
-            #[cfg(target_os = "windows")]
-            locked,
-        }
-    }
-
-    #[inline]
-    fn capacity(&self) -> usize {
-        self.buf.len()
-    }
-
-    /// Safe to call from either producer or consumer for approximate fill level.
-    #[inline]
-    fn readable_len(&self) -> usize {
-        let h = self.head.load(Ordering::Acquire);
-        let t = self.tail.load(Ordering::Acquire);
-        h.wrapping_sub(t)
-    }
-
-    #[inline]
-    fn writable_len(&self) -> usize {
-        self.capacity().saturating_sub(self.readable_len())
-    }
-
-    /// Producer-only: push up to free bytes, returns bytes actually written.
-    fn push_slice(&self, src: &[u8]) -> usize {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        let used = head.wrapping_sub(tail);
-        let free = self.capacity().saturating_sub(used);
-        let n = src.len().min(free);
-        if n == 0 {
-            return 0;
-        }
-        let start = head & self.mask;
-        let first = n.min(self.capacity() - start);
-        unsafe {
-            let base = self.buf.as_ptr() as *mut u8;
-            std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(start), first);
-            if n > first {
-                std::ptr::copy_nonoverlapping(src.as_ptr().add(first), base, n - first);
-            }
-        }
-        self.head.store(head.wrapping_add(n), Ordering::Release);
-        n
-    }
-
-    /// Consumer-only: borrow up to `max_len` readable bytes as at most two contiguous slices.
-    #[inline]
-    unsafe fn peek_slices(&self, max_len: usize) -> (&[u8], &[u8]) {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
-        let avail = head.wrapping_sub(tail).min(max_len);
-        if avail == 0 {
-            return (&[], &[]);
-        }
-        let start = tail & self.mask;
-        let first = avail.min(self.capacity() - start);
-        let base = self.buf.as_ptr();
-        let s1 = std::slice::from_raw_parts(base.add(start), first);
-        let s2 = if avail > first {
-            std::slice::from_raw_parts(base, avail - first)
-        } else {
-            &[]
-        };
-        (s1, s2)
-    }
-
-    /// Consumer-only: advance read pointer by `count` bytes after consuming peeked slices.
-    #[inline]
-    fn advance_read(&self, count: usize) {
-        let tail = self.tail.load(Ordering::Relaxed);
-        self.tail.store(tail.wrapping_add(count), Ordering::Release);
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for SpscByteRing {
-    fn drop(&mut self) {
-        if self.locked {
-            unsafe {
-                let _ = VirtualUnlock(self.buf.as_ptr() as *const c_void, self.buf.len());
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-struct AsioMmcssGuard {
-    handle: usize,
-    revert_fn: Option<unsafe extern "system" fn(usize) -> i32>,
-}
-
-#[cfg(target_os = "windows")]
-impl AsioMmcssGuard {
-    fn enter() -> Self {
-        type SetFn = unsafe extern "system" fn(PCWSTR, *mut u32) -> usize;
-        type RevertFn = unsafe extern "system" fn(usize) -> i32;
-        unsafe {
-            let Ok(hmod) = LoadLibraryW(w!("avrt.dll")) else {
-                return Self {
-                    handle: 0,
-                    revert_fn: None,
-                };
-            };
-            let set_sym = GetProcAddress(hmod, PCSTR(s!("AvSetMmThreadCharacteristicsW").as_ptr()));
-            let rev_sym = GetProcAddress(hmod, PCSTR(s!("AvRevertMmThreadCharacteristics").as_ptr()));
-            let (Some(set_raw), Some(rev_raw)) = (set_sym, rev_sym) else {
-                return Self {
-                    handle: 0,
-                    revert_fn: None,
-                };
-            };
-            let set_fn: SetFn = std::mem::transmute(set_raw);
-            let revert_fn: RevertFn = std::mem::transmute(rev_raw);
-            let mut task_idx = 0u32;
-            let handle = set_fn(w!("Pro Audio"), &mut task_idx);
-            Self {
-                handle,
-                revert_fn: Some(revert_fn),
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for AsioMmcssGuard {
-    fn drop(&mut self) {
-        if self.handle != 0 {
-            if let Some(rev) = self.revert_fn {
-                unsafe {
-                    let _ = rev(self.handle);
-                }
-            }
-        }
-    }
-}
+// ---------- Lock-Free Wait-Free SPSC Ring Buffer & MMCSS Guard (shared via crate::rt_utils) ----------
 
 // ---------- Active ASIO Callback Dispatcher (Windows) ----------
 
@@ -1135,7 +971,7 @@ where
         let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let com_ok = com_hr.is_ok();
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        let _mmcss_guard = AsioMmcssGuard::enter();
+        let _mmcss_guard = MmcssGuard::enter();
 
         struct ComGuard(bool);
         impl Drop for ComGuard {

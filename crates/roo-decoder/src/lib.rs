@@ -47,9 +47,7 @@ pub fn stream_pcm_chunks<F>(path: &str, on_chunk: F) -> Result<u32>
 where
     F: FnMut(u32, &[f64], &[f64]) -> bool,
 {
-    use std::io::{Read, Seek, SeekFrom};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    use std::io::{Cursor, Read, Seek, SeekFrom};
 
     let p = Path::new(path);
     let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
@@ -68,16 +66,13 @@ where
                 drop(file);
                 if let Ok(data) = fs::read(path) {
                     if let Some(raw_flac) = extract_flac_from_isobmff(&data) {
-                        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                        let temp_path = std::env::temp_dir().join(format!(
-                            "roo_rg_demux_{}_{}.flac",
-                            std::process::id(),
-                            seq
-                        ));
-                        fs::write(&temp_path, raw_flac)?;
-                        let res = stream_symphonia_pcm(&temp_path.to_string_lossy(), on_chunk);
-                        let _ = fs::remove_file(&temp_path);
-                        return res;
+                        let len = raw_flac.len() as u64;
+                        return stream_symphonia_pcm_reader(
+                            Cursor::new(raw_flac),
+                            Some(len),
+                            Some("flac"),
+                            on_chunk,
+                        );
                     }
                 }
                 return stream_symphonia_pcm(path, on_chunk);

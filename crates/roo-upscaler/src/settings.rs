@@ -27,8 +27,11 @@ pub struct AppSettings {
     pub adaptive_headroom: bool,
     pub volume_pct: u8,
     pub airplay_rx_enabled: bool,
+    pub airplay_fixed_volume: bool,
     pub dlna_rx_enabled: bool,
     pub openhome_rx_enabled: bool,
+    pub peq_preset: String,
+    pub convolution_ir_path: Option<String>,
     pub close_to_tray: bool,
     pub window_width: f32,
     pub window_height: f32,
@@ -56,8 +59,11 @@ impl Default for AppSettings {
             adaptive_headroom: true,
             volume_pct: 100,
             airplay_rx_enabled: true,
+            airplay_fixed_volume: false,
             dlna_rx_enabled: true,
             openhome_rx_enabled: true,
+            peq_preset: "off".to_string(),
+            convolution_ir_path: None,
             close_to_tray: false,
             window_width: 1400.0,
             window_height: 820.0,
@@ -150,8 +156,11 @@ mod tests {
             adaptive_headroom: false,
             volume_pct: 80,
             airplay_rx_enabled: false,
+            airplay_fixed_volume: true,
             dlna_rx_enabled: true,
             openhome_rx_enabled: false,
+            peq_preset: "vocal".to_string(),
+            convolution_ir_path: Some("C:\\ir\\room.wav".to_string()),
             close_to_tray: true,
             window_width: 1280.0,
             window_height: 760.0,
@@ -172,6 +181,9 @@ mod tests {
         assert_eq!(partial.universr_steps, roo_dsp::DEFAULT_UNIVERSR_STEPS);
         assert!(!partial.ai_use_cuda);
         assert!(partial.airplay_rx_enabled);
+        assert!(!partial.airplay_fixed_volume);
+        assert_eq!(partial.peq_preset, "off");
+        assert!(partial.convolution_ir_path.is_none());
         assert!(partial.openhome_rx_enabled);
         assert!((partial.window_width - 1400.0).abs() < 0.01);
         assert!((partial.window_height - 820.0).abs() < 0.01);

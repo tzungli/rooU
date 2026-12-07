@@ -1,4 +1,5 @@
 // roo-output
+pub(crate) mod rt_utils;
 mod stream_source;
 pub mod wasapi_exclusive;
 pub mod wasapi_shared;

@@ -14,8 +14,8 @@ use roo_dsp::live_bridge::{
     parse_query_rate, register_live_reader_factory, LiveAudioRingFeed,
 };
 use roo_dsp::{
-    normalize_universr_steps, AiRestoreModel, DitherType, FilterDescriptor, RealtimeDspConfig,
-    RealtimeDspPipeline, REGISTRY,
+    normalize_universr_steps, AiRestoreModel, DitherType, FilterDescriptor, PeqBand,
+    RealtimeDspConfig, RealtimeDspPipeline, REGISTRY,
 };
 use roo_output::{
     list_asio_drivers, list_capture_devices, list_render_devices, probe_exclusive_device,
@@ -273,6 +273,9 @@ pub struct RoutingConfig {
     pub dsd_48k: bool,
     pub dither_type: DitherType,
     pub adaptive_headroom: bool,
+    pub peq_bands: Vec<PeqBand>,
+    pub peq_pre_gain_db: f64,
+    pub convolution_ir_path: Option<String>,
     pub output_target: OutputTarget,
 }
 
@@ -291,6 +294,9 @@ impl RoutingConfig {
             effective_dsd_48k,
             self.dither_type,
             self.adaptive_headroom,
+            self.peq_bands.clone(),
+            self.peq_pre_gain_db,
+            self.convolution_ir_path.clone(),
         )
     }
 }
@@ -370,9 +376,22 @@ impl TargetFormat {
         dsd_48k: bool,
         dither_type: DitherType,
         adaptive_headroom: bool,
+        peq_bands: Vec<PeqBand>,
+        peq_pre_gain_db: f64,
+        convolution_ir_path: Option<String>,
     ) -> RealtimeDspConfig {
-        let (enabled, target_rate, dsd_mode) = if !dsp_enabled || *self == Self::Native {
+        let has_corr = !peq_bands.is_empty()
+            || convolution_ir_path
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty());
+        let (enabled, target_rate, dsd_mode) = if !dsp_enabled {
             (false, 44_100, String::new())
+        } else if *self == Self::Native {
+            if has_corr || ai_restore_enabled {
+                (true, 0, String::new())
+            } else {
+                (false, 44_100, String::new())
+            }
         } else {
             match self {
                 Self::Native => (false, 44_100, String::new()),
@@ -400,6 +419,9 @@ impl TargetFormat {
             universr_steps: normalize_universr_steps(universr_steps),
             ai_use_cuda,
             adaptive_headroom,
+            peq_bands: if enabled { peq_bands } else { Vec::new() },
+            peq_pre_gain_db: if enabled { peq_pre_gain_db } else { 0.0 },
+            convolution_ir_path: if enabled { convolution_ir_path } else { None },
         }
     }
 }
@@ -449,6 +471,7 @@ pub struct EngineSnapshot {
     pub dlna_rx_enabled: bool,
     pub openhome_rx_enabled: bool,
     pub airplay_rx_enabled: bool,
+    pub airplay_fixed_volume: bool,
     pub capture_device_id: String,
     pub active_queue_index: Option<usize>,
     pub adaptive_headroom_enabled: bool,
@@ -477,6 +500,7 @@ impl Default for EngineSnapshot {
             dlna_rx_enabled: false,
             openhome_rx_enabled: false,
             airplay_rx_enabled: false,
+            airplay_fixed_volume: false,
             capture_device_id: String::new(),
             active_queue_index: None,
             adaptive_headroom_enabled: true,
@@ -499,6 +523,7 @@ pub struct AudioEngine {
     airplay_rx: Arc<AirPlayReceiverController>,
     airplay_cmd_tx: std_mpsc::Sender<AirPlayRxCommand>,
     airplay_flush_epoch: Arc<AtomicU64>,
+    airplay_fixed_volume: Arc<AtomicBool>,
     airplay_cover: Arc<Mutex<Option<(u64, Vec<u8>, &'static str)>>>,
     upnp: UpnpClient,
     exclusive: Arc<ExclusiveController>,
@@ -565,6 +590,9 @@ impl AudioEngine {
             dsd_48k: false,
             dither_type: DitherType::Gauss,
             adaptive_headroom: true,
+            peq_bands: Vec::new(),
+            peq_pre_gain_db: 0.0,
+            convolution_ir_path: None,
             output_target: OutputTarget::WasapiExclusive {
                 device_id: String::new(),
             },
@@ -585,6 +613,7 @@ impl AudioEngine {
             airplay_rx,
             airplay_cmd_tx,
             airplay_flush_epoch: Arc::new(AtomicU64::new(0)),
+            airplay_fixed_volume: Arc::new(AtomicBool::new(false)),
             airplay_cover: Arc::new(Mutex::new(None)),
             upnp: UpnpClient::new(),
             exclusive: Arc::new(ExclusiveController::new()),
@@ -665,6 +694,14 @@ impl AudioEngine {
         } else {
             self.airplay_rx.stop();
             self.snapshot.lock().unwrap().airplay_rx_enabled = false;
+        }
+    }
+
+    pub fn set_airplay_fixed_volume(&self, fixed: bool) {
+        self.airplay_fixed_volume.store(fixed, Ordering::SeqCst);
+        self.snapshot.lock().unwrap().airplay_fixed_volume = fixed;
+        if fixed {
+            self.set_volume_gain(1.0);
         }
     }
 
@@ -1486,7 +1523,11 @@ fn run_airplay_command_loop(
                 engine.stream_server.set_cover_art(Some((data, mime)));
             }
             AirPlayRxCommand::Volume(linear) => {
-                engine.set_volume_gain(linear);
+                if engine.airplay_fixed_volume.load(Ordering::Relaxed) {
+                    engine.set_volume_gain(1.0);
+                } else {
+                    engine.set_volume_gain(linear);
+                }
             }
             AirPlayRxCommand::StopStream { session_id } => {
                 {
@@ -1555,6 +1596,9 @@ fn same_dsp_session_config(a: &RealtimeDspConfig, b: &RealtimeDspConfig) -> bool
         && a.universr_steps == b.universr_steps
         && a.ai_use_cuda == b.ai_use_cuda
         && a.adaptive_headroom == b.adaptive_headroom
+        && a.peq_bands == b.peq_bands
+        && (a.peq_pre_gain_db - b.peq_pre_gain_db).abs() < 1e-6
+        && a.convolution_ir_path == b.convolution_ir_path
 }
 
 struct GaplessOutputSession {
@@ -1954,8 +1998,13 @@ impl<'a> UpscalePump<'a> {
             } else {
                 let p = RealtimeDspPipeline::new(in_rate, &self.dsp_cfg);
                 let is_native_dsd = self.native_dsd_stream && p.dsd_rate() > 0;
-                let is_pcm32_asio =
-                    matches!(self.target, OutputTarget::Asio { .. }) && p.dsd_rate() == 0 && !is_native_dsd;
+                let is_pcm32_out = matches!(
+                    self.target,
+                    OutputTarget::Asio { .. }
+                        | OutputTarget::WasapiExclusive { .. }
+                        | OutputTarget::WasapiShared { .. }
+                ) && p.dsd_rate() == 0
+                    && !is_native_dsd;
                 let sr = if is_native_dsd {
                     p.dsd_rate()
                 } else {
@@ -1983,7 +2032,7 @@ impl<'a> UpscalePump<'a> {
                     | OutputTarget::Asio { device_id } => {
                         let stream_bps = if is_native_dsd {
                             (p.dsd_rate() as u64 / 4).max(1)
-                        } else if is_pcm32_asio {
+                        } else if is_pcm32_out {
                             (sr as u64).saturating_mul(8).max(1)
                         } else {
                             (sr as u64).saturating_mul(6).max(1)
@@ -2094,6 +2143,7 @@ impl<'a> UpscalePump<'a> {
                                     url,
                                     rate: sr,
                                     start_byte: 0,
+                                    is_pcm32: is_pcm32_out,
                                     device_id: device_id.clone(),
                                 },
                                 emit_event,
@@ -2103,6 +2153,7 @@ impl<'a> UpscalePump<'a> {
                                     url,
                                     rate: sr,
                                     start_byte: 0,
+                                    is_pcm32: is_pcm32_out,
                                     device_id: device_id.clone(),
                                 },
                                 emit_event,
@@ -2112,7 +2163,7 @@ impl<'a> UpscalePump<'a> {
                                     url,
                                     rate: sr,
                                     is_native_dsd,
-                                    is_pcm32: is_pcm32_asio,
+                                    is_pcm32: is_pcm32_out,
                                     device_id: device_id.clone(),
                                 },
                                 emit_event,
@@ -2236,7 +2287,7 @@ impl<'a> UpscalePump<'a> {
                     high_water_bytes,
                     dop_frame_idx: 0,
                     native_dsd_stream: self.native_dsd_stream,
-                    is_pcm32: is_pcm32_asio,
+                    is_pcm32: is_pcm32_out,
                     pos_offset_bits,
                     last_hw_sec_bits,
                     is_openhome_flag,
@@ -2740,6 +2791,7 @@ fn run_dsf_passthrough_reader<R: Read + Seek>(
                         url,
                         rate: carrier_rate,
                         start_byte: 0,
+                        is_pcm32: false,
                         device_id: device_id.clone(),
                     },
                     emit_event,
@@ -3202,21 +3254,22 @@ mod tests {
 
     #[test]
     fn test_target_format_to_dsp_config() {
-        let cfg_native = TargetFormat::Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, false, "precise-linear", -3.0, 5, false, DitherType::Gauss, true);
+        let cfg_native = TargetFormat::Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, false, "precise-linear", -3.0, 5, false, DitherType::Gauss, true, Vec::new(), 0.0, None);
         assert!(!cfg_native.enabled);
         assert!(!cfg_native.ai_restore_enabled);
         assert!(!cfg_native.ai_use_cuda);
         assert!(cfg_native.adaptive_headroom);
 
-        let cfg_native_ai = TargetFormat::Native.to_dsp_config(true, true, AiRestoreModel::Apollo, 4, true, "precise-linear", -3.0, 5, false, DitherType::Tpdf, false);
-        assert!(!cfg_native_ai.enabled);
+        let cfg_native_ai = TargetFormat::Native.to_dsp_config(true, true, AiRestoreModel::Apollo, 4, true, "precise-linear", -3.0, 5, false, DitherType::Tpdf, false, Vec::new(), 0.0, None);
+        assert!(cfg_native_ai.enabled);
+        assert_eq!(cfg_native_ai.target_rate, 0);
         assert!(cfg_native_ai.ai_restore_enabled);
         assert!(cfg_native_ai.ai_use_cuda);
         assert!(!cfg_native_ai.adaptive_headroom);
         assert_eq!(cfg_native_ai.ai_restore_model, AiRestoreModel::Apollo);
         assert_eq!(cfg_native_ai.dither_type, DitherType::Tpdf);
 
-        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, true, AiRestoreModel::ApBwe, 4, false, "gauss-long", -1.5, 5, false, DitherType::NoiseShaped, true);
+        let cfg_pcm = TargetFormat::Pcm192k.to_dsp_config(true, true, AiRestoreModel::ApBwe, 4, false, "gauss-long", -1.5, 5, false, DitherType::NoiseShaped, true, Vec::new(), 0.0, None);
         assert!(cfg_pcm.enabled);
         assert!(cfg_pcm.ai_restore_enabled);
         assert_eq!(cfg_pcm.ai_restore_model, AiRestoreModel::ApBwe);
@@ -3231,21 +3284,21 @@ mod tests {
         assert!(!TargetFormat::Pcm384k.is_dsd());
         assert!(!TargetFormat::Pcm384k.is_native_dsd());
         assert!(!TargetFormat::Pcm384k.is_dop());
-        let cfg_pcm8x = TargetFormat::Pcm384k.to_dsp_config(true, false, AiRestoreModel::FlashSr, 2, false, "precise-linear", -3.0, 5, false, DitherType::Gauss, true);
+        let cfg_pcm8x = TargetFormat::Pcm384k.to_dsp_config(true, false, AiRestoreModel::FlashSr, 2, false, "precise-linear", -3.0, 5, false, DitherType::Gauss, true, Vec::new(), 0.0, None);
         assert!(cfg_pcm8x.enabled);
         assert_eq!(cfg_pcm8x.target_rate, 384_000);
         assert_eq!(cfg_pcm8x.dsd_mode, "");
         assert_eq!(RealtimeDspPipeline::compute_rates(44_100, &cfg_pcm8x), (352_800, 0, 8, false));
         assert_eq!(RealtimeDspPipeline::compute_rates(48_000, &cfg_pcm8x), (384_000, 0, 8, false));
 
-        let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, false, "poly-ext2", -3.0, 5, false, DitherType::Gauss, true);
+        let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, false, "poly-ext2", -3.0, 5, false, DitherType::Gauss, true, Vec::new(), 0.0, None);
         assert!(cfg_dsd_dop.enabled);
         assert_eq!(cfg_dsd_dop.dsd_mode, "dsd64");
         assert!(!cfg_dsd_dop.dsd_48k);
         assert!(TargetFormat::Dsd64Dop.is_dop());
         assert!(!TargetFormat::Dsd64Dop.is_native_dsd());
 
-        let cfg_dsd64_native = TargetFormat::Dsd64Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, false, "poly-ext2", -3.0, 5, true, DitherType::Gauss, true);
+        let cfg_dsd64_native = TargetFormat::Dsd64Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, false, "poly-ext2", -3.0, 5, true, DitherType::Gauss, true, Vec::new(), 0.0, None);
         assert_eq!(cfg_dsd64_native.dsd_mode, "dsd64");
         assert!(cfg_dsd64_native.dsd_48k);
         assert!(TargetFormat::Dsd64Native.is_native_dsd());
@@ -3254,18 +3307,19 @@ mod tests {
         assert!(!snap_default.ai_active);
         assert!(!snap_default.gpu_active);
         assert!(snap_default.adaptive_headroom_enabled);
+        assert!(!snap_default.airplay_fixed_volume);
 
-        let cfg_dsd128 = TargetFormat::Dsd128Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, false, "poly-ext2", -3.0, 7, false, DitherType::Gauss, true);
+        let cfg_dsd128 = TargetFormat::Dsd128Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, false, "poly-ext2", -3.0, 7, false, DitherType::Gauss, true, Vec::new(), 0.0, None);
         assert_eq!(cfg_dsd128.dsd_mode, "dsd128");
         assert_eq!(cfg_dsd128.dsd_order, 7);
         assert!(TargetFormat::Dsd128Native.is_native_dsd());
 
-        let cfg_dsd256 = TargetFormat::Dsd256Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, false, "poly-ext2", -3.0, 7, false, DitherType::Gauss, true);
+        let cfg_dsd256 = TargetFormat::Dsd256Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, false, "poly-ext2", -3.0, 7, false, DitherType::Gauss, true, Vec::new(), 0.0, None);
         assert_eq!(cfg_dsd256.dsd_mode, "dsd256");
         assert!(TargetFormat::Dsd256Native.is_native_dsd());
         assert_eq!(TargetFormat::Dsd256Native.label(), "DSD256");
 
-        let cfg_dsd512 = TargetFormat::Dsd512Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 99, false, "poly-ext2", -3.0, 75, true, DitherType::None, false);
+        let cfg_dsd512 = TargetFormat::Dsd512Native.to_dsp_config(true, false, AiRestoreModel::FlashSr, 99, false, "poly-ext2", -3.0, 75, true, DitherType::None, false, Vec::new(), 0.0, None);
         assert_eq!(cfg_dsd512.dsd_mode, "dsd512");
         assert_eq!(cfg_dsd512.universr_steps, 2);
         assert_eq!(cfg_dsd512.dsd_order, 75);
@@ -3302,6 +3356,9 @@ mod tests {
             dsd_48k: true,
             dither_type: DitherType::None,
             adaptive_headroom: true,
+            peq_bands: Vec::new(),
+            peq_pre_gain_db: 0.0,
+            convolution_ir_path: None,
             output_target: OutputTarget::Dlna(dlna_dev),
         };
         assert!(!routing_dlna.dsp_config().dsd_48k);

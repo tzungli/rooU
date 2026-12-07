@@ -32,8 +32,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use roo_dsp::{
     ai_model_path_display, configure_cuda_dll_search_path, default_cuda_runtime_dir,
     default_external_models_dir, is_ai_model_available, is_cuda_execution_available,
-    is_cuda_runtime_available, normalize_universr_steps, AiRestoreModel, DitherType,
-    FilterDescriptor, CUDA_RUNTIME_ARCHIVES,
+    is_cuda_runtime_available, normalize_universr_steps, AiRestoreModel, BiquadType, DitherType,
+    FilterDescriptor, PeqBand, CUDA_RUNTIME_ARCHIVES,
 };
 use roo_output::{AsioDriverInfo, CaptureAudioDevice, ProbeResult, RenderAudioDevice};
 use settings::{load_settings, save_settings, AppSettings};
@@ -93,6 +93,39 @@ fn scan_audio_folder_top_level(dir: &std::path::Path) -> Vec<PathBuf> {
         a_name.cmp(&b_name).then_with(|| a.cmp(b))
     });
     files
+}
+
+fn peq_preset_params(preset: &str) -> (Vec<PeqBand>, f64) {
+    match preset {
+        "bass" => (
+            vec![PeqBand {
+                filter_type: BiquadType::Lowshelf,
+                f0: 80.0,
+                gain_db: 2.0,
+                q: 0.707,
+            }],
+            -2.0,
+        ),
+        "vocal" => (
+            vec![PeqBand {
+                filter_type: BiquadType::Peaking,
+                f0: 2500.0,
+                gain_db: 1.5,
+                q: 1.0,
+            }],
+            -1.5,
+        ),
+        "air" => (
+            vec![PeqBand {
+                filter_type: BiquadType::Highshelf,
+                f0: 10000.0,
+                gain_db: 1.5,
+                q: 0.707,
+            }],
+            -1.5,
+        ),
+        _ => (Vec::new(), 0.0),
+    }
 }
 
 struct EmbeddedAssets;
@@ -232,6 +265,8 @@ struct RooUpscalerApp {
     dsd_48k: bool,
     dither_type: DitherType,
     adaptive_headroom: bool,
+    peq_preset: String,
+    convolution_ir_path: Option<String>,
     volume_pct: u8,
     window_width: f32,
     window_height: f32,
@@ -471,6 +506,17 @@ impl RooUpscalerApp {
             dsd_48k: initial.dsd_48k,
             dither_type: initial.dither_type,
             adaptive_headroom: initial.adaptive_headroom,
+            peq_preset: if matches!(
+                initial.peq_preset.as_str(),
+                "off" | "bass" | "vocal" | "air"
+            ) {
+                initial.peq_preset
+            } else {
+                "off".to_string()
+            },
+            convolution_ir_path: initial
+                .convolution_ir_path
+                .filter(|p| !p.trim().is_empty() && Path::new(p).is_file()),
             volume_pct,
             window_width: initial.window_width.clamp(800.0, 3840.0),
             window_height: initial.window_height.clamp(560.0, 2160.0),
@@ -516,8 +562,11 @@ impl RooUpscalerApp {
             adaptive_headroom: self.adaptive_headroom,
             volume_pct: self.volume_pct,
             airplay_rx_enabled: snap.airplay_rx_enabled,
+            airplay_fixed_volume: snap.airplay_fixed_volume,
             dlna_rx_enabled: snap.dlna_rx_enabled,
             openhome_rx_enabled: snap.openhome_rx_enabled,
+            peq_preset: self.peq_preset.clone(),
+            convolution_ir_path: self.convolution_ir_path.clone(),
             close_to_tray: self.close_to_tray,
             window_width: self.window_width,
             window_height: self.window_height,
@@ -562,6 +611,7 @@ impl RooUpscalerApp {
 
     fn build_routing(&self) -> Option<RoutingConfig> {
         let output_target = self.build_output_target()?;
+        let (peq_bands, peq_pre_gain_db) = peq_preset_params(&self.peq_preset);
         Some(RoutingConfig {
             target_format: self.target_format,
             dsp_enabled: self.dsp_enabled,
@@ -575,6 +625,9 @@ impl RooUpscalerApp {
             dsd_48k: self.dsd_48k,
             dither_type: self.dither_type,
             adaptive_headroom: self.adaptive_headroom,
+            peq_bands,
+            peq_pre_gain_db,
+            convolution_ir_path: self.convolution_ir_path.clone(),
             output_target,
         })
     }
@@ -666,6 +719,37 @@ impl RooUpscalerApp {
                             view.queue_index = Some(0);
                             view.play_queue_index(0, cx);
                         }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_convolution_ir_dialog(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("選擇 IR 脈衝檔 (.wav)".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let is_wav = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+                    let _ = this.update(cx, |view, cx| {
+                        if !is_wav {
+                            view.snapshot.status =
+                                PlaybackStatus::Error("僅支援載入 .wav 格式脈衝響應 (IR)".into());
+                            cx.notify();
+                            return;
+                        }
+                        view.convolution_ir_path = Some(path.to_string_lossy().to_string());
+                        view.restart_if_active(cx);
                     });
                 }
             }
@@ -1748,6 +1832,26 @@ impl Render for RooUpscalerApp {
                                     cx.notify();
                                 })),
                             )
+                            .when(snap.airplay_rx_enabled, |d| {
+                                d.child(
+                                    Self::render_pill_button(
+                                        "btn-airplay-fixed-vol",
+                                        "固定音量",
+                                        snap.airplay_fixed_volume,
+                                        false,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let next = !this.snapshot.airplay_fixed_volume;
+                                        this.engine.set_airplay_fixed_volume(next);
+                                        this.snapshot = this.engine.snapshot();
+                                        if next {
+                                            this.volume_pct = 100;
+                                        }
+                                        this.persist_settings();
+                                        cx.notify();
+                                    })),
+                                )
+                            })
                             .child(
                                 Self::render_pill_button(
                                     "btn-close-to-tray",
@@ -2274,9 +2378,9 @@ impl Render for RooUpscalerApp {
                                                 (7u8, "7階"),
                                                 (50u8, "ASDM5EC"),
                                                 (55u8, "ASDM5EC-super 512+fs"),
+                                                (78u8, "ASDM7EC-ul"),
                                                 (70u8, "ASDM7EC"),
                                                 (75u8, "ASDM7EC-super 512+fs"),
-                                                (78u8, "ASDM7EC-ul"),
                                             ].into_iter().map(|(ord, lbl)| {
                                                 Self::render_pill_button(
                                                     SharedString::from(format!("ord-{}", ord)),
@@ -2316,6 +2420,63 @@ impl Render for RooUpscalerApp {
                                                     this.restart_if_active(cx);
                                                 }))
                                             })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(div().text_base().text_color(rgb(0x475569)).child("校正:"))
+                                            .children([
+                                                ("off", "關閉"),
+                                                ("bass", "低頻 +2dB"),
+                                                ("vocal", "人聲 +1.5dB"),
+                                                ("air", "高頻延伸"),
+                                            ].into_iter().enumerate().map(|(i, (id, lbl))| {
+                                                Self::render_pill_button(
+                                                    SharedString::from(format!("peq-{}", i)),
+                                                    lbl,
+                                                    self.peq_preset == id,
+                                                    !self.dsp_enabled,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.peq_preset = id.to_string();
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            }))
+                                            .child({
+                                                let ir_lbl = self
+                                                    .convolution_ir_path
+                                                    .as_deref()
+                                                    .and_then(|p| Path::new(p).file_stem()?.to_str())
+                                                    .map(|stem| format!("IR: {}", stem))
+                                                    .unwrap_or_else(|| "載入 IR".to_string());
+                                                Self::render_pill_button(
+                                                    "btn-load-ir",
+                                                    ir_lbl,
+                                                    self.convolution_ir_path.is_some(),
+                                                    !self.dsp_enabled,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_convolution_ir_dialog(cx);
+                                                }))
+                                            })
+                                            .when(self.convolution_ir_path.is_some(), |d| {
+                                                d.child(
+                                                    Self::render_pill_button(
+                                                        "btn-clear-ir",
+                                                        "清除 IR",
+                                                        false,
+                                                        !self.dsp_enabled,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.convolution_ir_path = None;
+                                                        this.restart_if_active(cx);
+                                                    })),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -3281,6 +3442,7 @@ fn main() {
         initial_settings.dlna_rx_enabled,
         initial_settings.openhome_rx_enabled,
     );
+    engine.set_airplay_fixed_volume(initial_settings.airplay_fixed_volume);
     let tray = TrayController::new();
     tray.set_close_to_tray(initial_settings.close_to_tray);
     let engine_on_close = Arc::clone(&engine);

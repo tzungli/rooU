@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 pub use roo_dsp::StreamingHermiteResampler;
-use roo_dsp::{RealtimeDspConfig, RealtimeDspPipeline};
+use roo_dsp::{DitherType, RealtimeDspConfig, RealtimeDspPipeline, StereoPcmDitherer, StreamingSincResampler};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -122,9 +122,11 @@ fn detect_local_lan_ip() -> String {
     "127.0.0.1".to_string()
 }
 
-/// Resamples arbitrary input sample rate to 44.1 kHz interleaved `i16` stereo for AirPlay RAOP.
+/// Resamples arbitrary input sample rate to 44.1 kHz interleaved `i16` stereo for AirPlay RAOP
+/// using a 256-tap Kaiser-Sinc resampler and 16-bit Shibata 9-tap psychoacoustic noise-shaped dither.
 pub struct AirPlay44kResampler {
-    inner: StreamingHermiteResampler,
+    inner: StreamingSincResampler,
+    dither: StereoPcmDitherer,
     buf_l: Vec<f64>,
     buf_r: Vec<f64>,
 }
@@ -132,7 +134,8 @@ pub struct AirPlay44kResampler {
 impl AirPlay44kResampler {
     pub fn new(input_rate: u32) -> Self {
         Self {
-            inner: StreamingHermiteResampler::new(input_rate, 44100),
+            inner: StreamingSincResampler::new(input_rate, 44100),
+            dither: StereoPcmDitherer::with_sample_rate(44_100.0),
             buf_l: Vec::with_capacity(2048),
             buf_r: Vec::with_capacity(2048),
         }
@@ -152,8 +155,11 @@ impl AirPlay44kResampler {
         self.inner.process(&in_l[..n], &in_r[..n], &mut self.buf_l, &mut self.buf_r);
         let mut out = Vec::with_capacity(self.buf_l.len() * 2);
         for i in 0..self.buf_l.len() {
-            let l = ((self.buf_l[i] * gain).clamp(-1.0, 0.999969482421875) * 32768.0).round() as i16;
-            let r = ((self.buf_r[i] * gain).clamp(-1.0, 0.999969482421875) * 32768.0).round() as i16;
+            let (l, r) = self.dither.quantize_16bit(
+                self.buf_l[i] * gain,
+                self.buf_r[i] * gain,
+                DitherType::NoiseShaped,
+            );
             out.push(l);
             out.push(r);
         }
@@ -177,6 +183,7 @@ impl From<&AudioCaptureDspConfig> for RealtimeDspConfig {
             universr_steps: roo_dsp::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
         }
     }
 }
@@ -685,6 +692,7 @@ where
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let _mmcss_guard = crate::rt_utils::MmcssGuard::enter();
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let dev = resolve_imm_device(&enumerator, device_id, is_loopback)?;

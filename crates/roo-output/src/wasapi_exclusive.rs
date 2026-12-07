@@ -1,15 +1,19 @@
+use std::sync::{Arc, Mutex};
+#[cfg(test)]
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 #[cfg(target_os = "windows")]
 use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "windows")]
-use crate::stream_source::{ByteFeedSource, run_stream_reader_thread};
-use crate::stream_source::{StreamFifo, drain_fifo_aligned};
+use crate::rt_utils::{DeclickRamp, MmcssGuard};
+#[cfg(target_os = "windows")]
+use crate::stream_source::{
+    run_stream_reader_spsc_thread, ByteFeedSource, SpscStreamChannel,
+};
 #[cfg(test)]
-use crate::stream_source::is_riff_wav_header;
+use crate::stream_source::{drain_fifo_aligned, is_riff_wav_header};
 #[cfg(target_os = "windows")]
 use windows::Win32::Media::Audio::{
     IMMDeviceEnumerator, MMDeviceEnumerator, IAudioClient, IAudioRenderClient,
@@ -32,6 +36,8 @@ use crate::probe::KSDATAFORMAT_SUBTYPE_PCM;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WasapiSamplePacking {
+    Pcm32Native,
+    Pcm24From32,
     Pcm32From24,
     Pcm24Packed,
 }
@@ -39,8 +45,15 @@ enum WasapiSamplePacking {
 impl WasapiSamplePacking {
     fn out_bytes_per_frame(self) -> usize {
         match self {
-            Self::Pcm32From24 => 8,
-            Self::Pcm24Packed => 6,
+            Self::Pcm32Native | Self::Pcm32From24 => 8,
+            Self::Pcm24From32 | Self::Pcm24Packed => 6,
+        }
+    }
+
+    fn in_bytes_per_frame(self) -> usize {
+        match self {
+            Self::Pcm32Native | Self::Pcm24From32 => 8,
+            Self::Pcm32From24 | Self::Pcm24Packed => 6,
         }
     }
 }
@@ -62,40 +75,57 @@ fn build_exclusive_duration_candidates(default_period: i64, min_period: i64) -> 
     out
 }
 
-fn pack_pcm24_frames(
-    src_24: &[u8],
+fn pack_pcm_frames(
+    src: &[u8],
     frames_read: usize,
     total_frames: usize,
     packing: WasapiSamplePacking,
     dst: &mut [u8],
 ) {
+    let in_bpf = packing.in_bytes_per_frame();
     let out_bpf = packing.out_bytes_per_frame();
     let total_bytes = total_frames.saturating_mul(out_bpf).min(dst.len());
     let valid_frames = frames_read
         .min(total_frames)
-        .min(src_24.len() / 6)
+        .min(src.len() / in_bpf)
         .min(total_bytes / out_bpf);
 
     match packing {
+        WasapiSamplePacking::Pcm32Native => {
+            let copy_bytes = valid_frames * 8;
+            dst[..copy_bytes].copy_from_slice(&src[..copy_bytes]);
+        }
+        WasapiSamplePacking::Pcm24From32 => {
+            for f in 0..valid_frames {
+                let src_base = f * 8;
+                let dst_base = f * 6;
+                dst[dst_base] = src[src_base + 1];
+                dst[dst_base + 1] = src[src_base + 2];
+                dst[dst_base + 2] = src[src_base + 3];
+                dst[dst_base + 3] = src[src_base + 5];
+                dst[dst_base + 4] = src[src_base + 6];
+                dst[dst_base + 5] = src[src_base + 7];
+            }
+        }
         WasapiSamplePacking::Pcm32From24 => {
             for f in 0..valid_frames {
                 let src_base = f * 6;
                 let dst_base = f * 8;
 
                 dst[dst_base] = 0;
-                dst[dst_base + 1] = src_24[src_base];
-                dst[dst_base + 2] = src_24[src_base + 1];
-                dst[dst_base + 3] = src_24[src_base + 2];
+                dst[dst_base + 1] = src[src_base];
+                dst[dst_base + 2] = src[src_base + 1];
+                dst[dst_base + 3] = src[src_base + 2];
 
                 dst[dst_base + 4] = 0;
-                dst[dst_base + 5] = src_24[src_base + 3];
-                dst[dst_base + 6] = src_24[src_base + 4];
-                dst[dst_base + 7] = src_24[src_base + 5];
+                dst[dst_base + 5] = src[src_base + 3];
+                dst[dst_base + 6] = src[src_base + 4];
+                dst[dst_base + 7] = src[src_base + 5];
             }
         }
         WasapiSamplePacking::Pcm24Packed => {
             let copy_bytes = valid_frames * 6;
-            dst[..copy_bytes].copy_from_slice(&src_24[..copy_bytes]);
+            dst[..copy_bytes].copy_from_slice(&src[..copy_bytes]);
         }
     }
 
@@ -133,6 +163,8 @@ pub struct ExclusiveStartOptions {
     pub rate: u32,
     #[serde(default, rename = "startByte")]
     pub start_byte: u64,
+    #[serde(default)]
+    pub is_pcm32: bool,
     #[serde(default, rename = "deviceId")]
     pub device_id: String,
 }
@@ -149,6 +181,7 @@ pub struct ExclusiveController {
     paused: Arc<AtomicBool>,
     seek_byte: Arc<AtomicU64>,
     current_rate: Arc<Mutex<u32>>,
+    current_pcm32: Arc<AtomicBool>,
     stop_signal: Arc<AtomicBool>,
 }
 
@@ -165,6 +198,7 @@ impl ExclusiveController {
             paused: Arc::new(AtomicBool::new(false)),
             seek_byte: Arc::new(AtomicU64::new(0)),
             current_rate: Arc::new(Mutex::new(0)),
+            current_pcm32: Arc::new(AtomicBool::new(false)),
             stop_signal: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -204,8 +238,12 @@ impl ExclusiveController {
         if rate == 0 || !self.running.load(Ordering::SeqCst) {
             return false;
         }
-        // 24-bit stereo block align = 6 bytes, 44 bytes WAV header
-        let byte_pos = 44 + (stream_seconds.max(0.0) * rate as f64 * 6.0).round() as u64;
+        let bpf = if self.current_pcm32.load(Ordering::Relaxed) {
+            8.0
+        } else {
+            6.0
+        };
+        let byte_pos = 44 + (stream_seconds.max(0.0) * rate as f64 * bpf).round() as u64;
         self.seek_byte.store(byte_pos, Ordering::SeqCst);
         true
     }
@@ -214,6 +252,7 @@ impl ExclusiveController {
         self.stop_signal.store(true, Ordering::SeqCst);
         self.running.store(false, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
+        self.current_pcm32.store(false, Ordering::SeqCst);
         *self.current_rate.lock().unwrap() = 0;
     }
 
@@ -226,6 +265,7 @@ impl ExclusiveController {
         self.running.store(true, Ordering::SeqCst);
         self.paused.store(false, Ordering::SeqCst);
         self.stop_signal.store(false, Ordering::SeqCst);
+        self.current_pcm32.store(opts.is_pcm32, Ordering::SeqCst);
         *self.current_rate.lock().unwrap() = opts.rate;
 
         let running = self.running.clone();
@@ -278,6 +318,7 @@ where
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        let _mmcss_guard = MmcssGuard::enter();
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             .map_err(|e| format!("CoCreateInstance MMDeviceEnumerator failed: {}", e))?;
 
@@ -307,11 +348,19 @@ where
         drop(probe_client);
 
         let dur_candidates = build_exclusive_duration_candidates(default_period, min_period);
-        let format_candidates = [
-            (32u16, 24u16, WasapiSamplePacking::Pcm32From24),
-            (32u16, 32u16, WasapiSamplePacking::Pcm32From24),
-            (24u16, 24u16, WasapiSamplePacking::Pcm24Packed),
-        ];
+        let format_candidates = if opts.is_pcm32 {
+            [
+                (32u16, 32u16, WasapiSamplePacking::Pcm32Native),
+                (32u16, 24u16, WasapiSamplePacking::Pcm32Native),
+                (24u16, 24u16, WasapiSamplePacking::Pcm24From32),
+            ]
+        } else {
+            [
+                (32u16, 24u16, WasapiSamplePacking::Pcm32From24),
+                (32u16, 32u16, WasapiSamplePacking::Pcm32From24),
+                (24u16, 24u16, WasapiSamplePacking::Pcm24Packed),
+            ]
+        };
 
         let mut selected: Option<(IAudioClient, i64, WasapiSamplePacking)> = None;
         let mut last_code: u32 = 0;
@@ -415,7 +464,7 @@ where
             "bufferMs": buffer_duration_hns / 10000
         }));
 
-        let bytes_per_frame = 6usize; // 24-bit stereo in stream
+        let bytes_per_frame = packing.in_bytes_per_frame();
         let initial_start = if opts.start_byte == 0 {
             0
         } else {
@@ -441,29 +490,21 @@ where
             * bytes_per_frame)
             .min(prebuf_bytes);
 
-        let shared = Arc::new((
-            Mutex::new(StreamFifo {
-                buf: VecDeque::with_capacity(max_buf_bytes.min(2 * 1024 * 1024)),
-                eof: false,
-                pending_seek: None,
-                stop: false,
-            }),
-            Condvar::new(),
-        ));
+        let channel = Arc::new(SpscStreamChannel::new(max_buf_bytes.max(1024 * 1024)));
 
-        let reader_shared = shared.clone();
+        let reader_ch = Arc::clone(&channel);
         let reader_url = opts.url.clone();
         let reader_handle = thread::Builder::new()
             .name("wasapi-stream-reader".to_string())
             .spawn(move || {
-                run_stream_reader_thread(
+                run_stream_reader_spsc_thread(
                     reader_url,
                     initial_start,
                     initial_source,
                     rate,
                     bytes_per_frame,
                     max_buf_bytes,
-                    reader_shared,
+                    reader_ch,
                 );
             })
             .map_err(|e| {
@@ -473,30 +514,20 @@ where
 
         // Pre-buffer ~350ms before starting WASAPI hardware clock (or timeout at 2000ms)
         {
-            let (lock, cvar) = &*shared;
             let prebuf_deadline = Instant::now() + Duration::from_millis(2000);
-            let mut fifo = lock.lock().unwrap();
-            while fifo.buf.len() < prebuf_bytes
-                && !fifo.eof
+            while channel.ring.readable_len() < prebuf_bytes
+                && !channel.eof.load(Ordering::Acquire)
                 && !stop_signal.load(Ordering::SeqCst)
             {
-                let now = Instant::now();
-                if now >= prebuf_deadline {
+                if Instant::now() >= prebuf_deadline {
                     break;
                 }
-                let wait_dur = (prebuf_deadline - now).min(Duration::from_millis(50));
-                let (next_fifo, _) = cvar.wait_timeout(fifo, wait_dur).unwrap();
-                fifo = next_fifo;
+                thread::sleep(Duration::from_millis(4));
             }
         }
 
         if let Err(e) = client.Start() {
-            {
-                let (lock, cvar) = &*shared;
-                let mut fifo = lock.lock().unwrap();
-                fifo.stop = true;
-                cvar.notify_all();
-            }
+            channel.stop.store(true, Ordering::Release);
             let _ = reader_handle.join();
             let _ = CloseHandle(audio_event);
             return Err(format!("client.Start failed: {}", e));
@@ -507,6 +538,9 @@ where
         let mut raw_buf = vec![0u8; buffer_frame_count as usize * bytes_per_frame];
         let mut underruns: u64 = 0;
         let mut repriming = false;
+        let mut seeking = false;
+        let mut was_paused = false;
+        let mut declick = DeclickRamp::new(rate, true);
 
         while !stop_signal.load(Ordering::SeqCst) {
             // Check if seek requested
@@ -515,20 +549,28 @@ where
                 let aligned_seek = 44
                     + ((req_seek.saturating_sub(44)) / bytes_per_frame as u64)
                         * bytes_per_frame as u64;
-                let (lock, cvar) = &*shared;
-                let mut fifo = lock.lock().unwrap();
-                fifo.pending_seek = Some(aligned_seek);
-                fifo.buf.clear();
-                fifo.eof = false;
-                cvar.notify_all();
+                channel.seek_ack.store(false, Ordering::Release);
+                channel.seek_req.store(aligned_seek, Ordering::Release);
+                seeking = true;
                 repriming = false;
+                declick.trigger_fade_in();
                 total_bytes_streamed = aligned_seek;
             }
 
-            if paused.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(50));
-                continue;
+            if seeking && channel.seek_ack.load(Ordering::Acquire) {
+                channel.ring.drain_consumer();
+                channel.seek_ack.store(false, Ordering::Release);
+                channel.seek_req.store(0, Ordering::Release);
+                seeking = false;
             }
+
+            let is_paused = paused.load(Ordering::SeqCst);
+            if is_paused && !was_paused {
+                declick.trigger_fade_out();
+            } else if !is_paused && was_paused {
+                declick.trigger_fade_in();
+            }
+            was_paused = is_paused;
 
             let wait_res = WaitForSingleObject(audio_event, 2000);
             if wait_res.0 != 0 {
@@ -540,33 +582,29 @@ where
                 Err(_) => continue,
             };
 
+            if seeking || (is_paused && declick.is_muted()) {
+                let _ = render_client.ReleaseBuffer(buffer_frame_count, 0x2); // AUDCLNT_BUFFERFLAGS_SILENT
+                continue;
+            }
+
             let bytes_needed = buffer_frame_count as usize * bytes_per_frame;
             if raw_buf.len() < bytes_needed {
                 raw_buf.resize(bytes_needed, 0);
             }
 
-            let (valid_bytes, is_eof) = {
-                let (lock, cvar) = &*shared;
-                let mut fifo = lock.lock().unwrap();
-                if repriming {
-                    if fifo.buf.len() >= reprime_bytes || fifo.eof {
-                        repriming = false;
-                    }
-                }
-                let aligned = if repriming {
-                    0
-                } else {
-                    drain_fifo_aligned(&mut fifo.buf, bytes_per_frame, &mut raw_buf[..bytes_needed])
-                };
-                if aligned == 0 && !fifo.eof && fifo.buf.len() < bytes_per_frame {
-                    repriming = true;
-                }
-                let eof_now = fifo.eof && fifo.buf.len() < bytes_per_frame;
-                if aligned > 0 {
-                    cvar.notify_all();
-                }
-                (aligned, eof_now)
+            let avail_now = channel.ring.readable_len();
+            if repriming && (avail_now >= reprime_bytes || channel.eof.load(Ordering::Acquire)) {
+                repriming = false;
+            }
+            let valid_bytes = if repriming {
+                0
+            } else {
+                channel.ring.pop_aligned(bytes_per_frame, &mut raw_buf[..bytes_needed])
             };
+            if valid_bytes == 0 && !channel.eof.load(Ordering::Acquire) && channel.ring.readable_len() < bytes_per_frame {
+                repriming = true;
+            }
+            let is_eof = channel.eof.load(Ordering::Acquire) && channel.ring.readable_len() < bytes_per_frame;
 
             if valid_bytes == 0 && is_eof {
                 let _ = render_client.ReleaseBuffer(buffer_frame_count, 0x2); // AUDCLNT_BUFFERFLAGS_SILENT
@@ -582,15 +620,21 @@ where
                 }
             }
 
-            let frames_read = (valid_bytes / bytes_per_frame) as u32;
+            let frames_read = valid_bytes / bytes_per_frame;
+            if opts.is_pcm32 {
+                declick.apply_i32_le_bytes(&mut raw_buf[..valid_bytes], frames_read);
+            } else {
+                declick.apply_24le_bytes(&mut raw_buf[..valid_bytes], frames_read);
+            }
+
             let out_bpf = packing.out_bytes_per_frame();
             let dest_slice = std::slice::from_raw_parts_mut(
                 dest_buf_ptr,
                 buffer_frame_count as usize * out_bpf,
             );
-            pack_pcm24_frames(
-                &raw_buf,
-                frames_read as usize,
+            pack_pcm_frames(
+                &raw_buf[..valid_bytes],
+                frames_read,
                 buffer_frame_count as usize,
                 packing,
                 dest_slice,
@@ -611,12 +655,7 @@ where
             }
         }
 
-        {
-            let (lock, cvar) = &*shared;
-            let mut fifo = lock.lock().unwrap();
-            fifo.stop = true;
-            cvar.notify_all();
-        }
+        channel.stop.store(true, Ordering::Release);
         let _ = reader_handle.join();
         let _ = client.Stop();
         let _ = client.Reset();
@@ -707,18 +746,33 @@ mod tests {
     }
 
     #[test]
-    fn test_pack_pcm24_frames_32bit_and_24bit_modes() {
+    fn test_pack_pcm_frames_32bit_and_24bit_modes() {
         let src = [1u8, 2, 3, 4, 5, 6];
         let mut dst32 = [0xFFu8; 16];
-        pack_pcm24_frames(&src, 1, 2, WasapiSamplePacking::Pcm32From24, &mut dst32);
+        pack_pcm_frames(&src, 1, 2, WasapiSamplePacking::Pcm32From24, &mut dst32);
         assert_eq!(
             dst32,
             [0, 1, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0]
         );
 
         let mut dst24 = [0xFFu8; 12];
-        pack_pcm24_frames(&src, 1, 2, WasapiSamplePacking::Pcm24Packed, &mut dst24);
+        pack_pcm_frames(&src, 1, 2, WasapiSamplePacking::Pcm24Packed, &mut dst24);
         assert_eq!(dst24, [1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0]);
+
+        let src32 = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut dst32_native = [0xFFu8; 16];
+        pack_pcm_frames(&src32, 1, 2, WasapiSamplePacking::Pcm32Native, &mut dst32_native);
+        assert_eq!(
+            dst32_native,
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+
+        let mut dst24_from32 = [0xFFu8; 12];
+        pack_pcm_frames(&src32, 1, 2, WasapiSamplePacking::Pcm24From32, &mut dst24_from32);
+        assert_eq!(
+            dst24_from32,
+            [0x22, 0x33, 0x44, 0x66, 0x77, 0x88, 0, 0, 0, 0, 0, 0]
+        );
     }
 
     #[test]

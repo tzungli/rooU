@@ -308,43 +308,43 @@ pub fn get_asdm7ec_super512_params_for_osr(ratio: f64) -> Ciff7Coeffs {
     }
 }
 
-/// Ultra-Linear dual-band asymmetric CIFF-7 NTF coefficients dedicated to
-/// `ASDM7EC-ul` (`order = 78`, `M = 8` beam width, `L = 48` traceback depth).
-/// Targets H_inf = 1.83 at DSD256/DSD512 (with conservative H_inf = 1.80 at DSD128/DSD64)
-/// and places deeper audio/ultrasonic resonator notches (up to 40 kHz at DSD512)
-/// while preserving rock-solid stability under 0 dBFS full-scale stress.
+/// Ultra-Light dual-band CIFF-7 NTF coefficients dedicated to
+/// `ASDM7EC-ul` (`order = 78`, `M = 2` beam width, `L = 16` traceback depth).
+/// Matches HQPlayer `ASDM7EC-ul` philosophy: 7th-order extended compensation loop
+/// tuned at Lee-safe H_inf = 1.58 (DSD256/512) / 1.56 (DSD64/128) for nimble transients,
+/// rock-solid 0 dBFS stability, and high throughput across DSD64..DSD512.
 pub fn get_asdm7ec_ul_params_for_osr(ratio: f64) -> Ciff7Coeffs {
     if ratio >= 384.0 {
-        // dsd512 (H_inf = 1.83, notches: 9.5 kHz / 18.5 kHz / 40.0 kHz)
+        // dsd512 (H_inf = 1.58, notches: 9.5 kHz / 18.5 kHz / 36.0 kHz)
         Ciff7Coeffs {
             g1: 2.329530e-5,
             g2: 1.325120e-4,
-            g3: 1.238962e-3,
-            a: [1.753545, 2.137572, 2.524407, 2.210695, 2.120823, 1.384222, 0.967448],
+            g3: 1.003562e-3,
+            a: [1.498625, 1.461410, 1.340074, 0.895177, 0.645677, 0.312119, 0.157420],
         }
     } else if ratio >= 192.0 {
-        // dsd256 (H_inf = 1.83, notches: 9.2 kHz / 18.2 kHz / 32.0 kHz)
+        // dsd256 (H_inf = 1.58, notches: 9.2 kHz / 18.2 kHz / 30.0 kHz)
         Ciff7Coeffs {
             g1: 8.738886e-5,
             g2: 5.129933e-4,
-            g3: 3.171693e-3,
-            a: [1.753653, 2.137361, 2.522764, 2.207392, 2.112685, 1.376468, 0.947773],
+            g3: 2.787629e-3,
+            a: [1.498762, 1.461040, 1.338369, 0.892629, 0.641218, 0.308965, 0.151851],
         }
     } else if ratio >= 96.0 {
-        // dsd128 (H_inf = 1.80, notches: 8.5 kHz / 16.5 kHz / 24.0 kHz)
+        // dsd128 (H_inf = 1.56, notches: 8.5 kHz / 16.5 kHz / 23.0 kHz)
         Ciff7Coeffs {
             g1: 2.983843e-4,
             g2: 1.686508e-3,
-            g3: 7.136073e-3,
-            a: [1.728835, 2.061551, 2.370181, 2.014894, 1.862561, 1.174609, 0.755652],
+            g3: 6.553821e-3,
+            a: [1.473271, 1.401455, 1.247126, 0.805822, 0.556098, 0.258700, 0.115486],
         }
     } else {
-        // dsd64 (H_inf = 1.80, notches: 8.1 kHz / 14.8 kHz / 19.2 kHz)
+        // dsd64 (H_inf = 1.56, notches: 8.1 kHz / 14.8 kHz / 19.0 kHz)
         Ciff7Coeffs {
             g1: 1.083826e-3,
             g2: 5.427212e-3,
-            g3: 1.826665e-2,
-            a: [1.729643, 2.059908, 2.357398, 1.992650, 1.807458, 1.134770, 0.658335],
+            g3: 1.788813e-2,
+            a: [1.474358, 1.398462, 1.233447, 0.787586, 0.524752, 0.240994, 0.086053],
         }
     }
 }
@@ -448,8 +448,8 @@ pub fn apply_ultrasonic_filter(coeffs: &UltrasonicFilterCoeffs, left: &mut [f64]
 
 pub const EC_BEAM_WIDTH: usize = 4;
 pub const EC_TRACEBACK: u32 = 32;
-pub const EC_UL_BEAM_WIDTH: usize = 8;
-pub const EC_UL_TRACEBACK: u32 = 48;
+pub const EC_UL_BEAM_WIDTH: usize = 2;
+pub const EC_UL_TRACEBACK: u32 = 16;
 
 #[derive(Clone, Copy)]
 struct TrellisPath5 {
@@ -1516,7 +1516,7 @@ impl DsdModulator {
                 55 => 55, // ASDM5EC-super 512+fs (5th-order dual-band asymmetric 14.5k/36kHz M=4/L=32 Trellis)
                 70 => 70, // ASDM7EC (7th-order H_inf=1.78 M=4/L=32 Trellis Enhanced Correction)
                 75 => 75, // ASDM7EC-super 512+fs (7th-order dual-band asymmetric 9.5k/18.5k/38kHz M=4/L=32 Trellis)
-                78 => 78, // ASDM7EC-ul (7th-order Ultra-Linear H_inf=1.90 M=8/L=48 Trellis)
+                78 => 78, // ASDM7EC-ul (7th-order Ultra-Light H_inf=1.58/1.56 M=2/L=16 128-bit XMM Trellis)
                 _ => 5,
             },
             dither_type: dither,
@@ -2114,10 +2114,11 @@ fn trellis_step7(beam: &mut [TrellisPath7; EC_BEAM_WIDTH], u: f64, dither: f64, 
         let s7 = path.s7 * 0.999999 + c7 * s6;
         let sigma = u + a1 * s1 + a2 * s2 + a3 * s3 + a4 * s4 + a5 * s5 + a6 * s6 + a7 * s7 + dither;
 
-        let ex5 = (s5.abs() - 1.35).max(0.0);
-        let ex6 = (s6.abs() - 1.35).max(0.0);
-        let ex7 = (s7.abs() - 1.35).max(0.0);
-        let pen = 2.0 * (ex5 * ex5 + ex6 * ex6 + ex7 * ex7);
+        let ex4 = (s4.abs() - 1.20).max(0.0);
+        let ex5 = (s5.abs() - 1.20).max(0.0);
+        let ex6 = (s6.abs() - 1.20).max(0.0);
+        let ex7 = (s7.abs() - 1.20).max(0.0);
+        let pen = 3.0 * (ex4 * ex4 + ex5 * ex5 + ex6 * ex6 + ex7 * ex7);
 
         let e_pos = sigma - 1.0;
         let e_neg = sigma + 1.0;
@@ -3027,7 +3028,7 @@ unsafe fn modulate_channel7_ec_avx2(
     }
 }
 
-/// Stateful M-Algorithm (Beam-Search) scalar Trellis step for `ASDM7EC-ul` (`M = 8`, `L = 48`).
+/// Stateful M-Algorithm (Beam-Search) scalar Trellis step for `ASDM7EC-ul` (`M = 2`, `L = 16`).
 #[inline(always)]
 fn trellis_step7_ul(beam: &mut [TrellisPath7; EC_UL_BEAM_WIDTH], u: f64, dither: f64, p: &Ciff7Coeffs) -> u8 {
     let c1 = CIFFR_7_C[0]; let c2 = CIFFR_7_C[1]; let c3 = CIFFR_7_C[2]; let c4 = CIFFR_7_C[3];
@@ -3060,10 +3061,10 @@ fn trellis_step7_ul(beam: &mut [TrellisPath7; EC_UL_BEAM_WIDTH], u: f64, dither:
         let s7 = path.s7 * 0.999999 + c7 * s6;
         let sigma = u + a1 * s1 + a2 * s2 + a3 * s3 + a4 * s4 + a5 * s5 + a6 * s6 + a7 * s7 + dither;
 
-        let ex4 = (s4.abs() - 1.15).max(0.0);
-        let ex5 = (s5.abs() - 1.15).max(0.0);
-        let ex6 = (s6.abs() - 1.15).max(0.0);
-        let ex7 = (s7.abs() - 1.15).max(0.0);
+        let ex4 = (s4.abs() - 1.20).max(0.0);
+        let ex5 = (s5.abs() - 1.20).max(0.0);
+        let ex6 = (s6.abs() - 1.20).max(0.0);
+        let ex7 = (s7.abs() - 1.20).max(0.0);
         let pen = 3.0 * (ex4 * ex4 + ex5 * ex5 + ex6 * ex6 + ex7 * ex7);
 
         let e_pos = sigma - 1.0;
@@ -3272,122 +3273,7 @@ fn modulate_channel7_ec_ul(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-const HI_BLEND_LUT: [[i64; 4]; 16] = [
-    [ 0,  0,  0,  0], [-1,  0,  0,  0], [ 0, -1,  0,  0], [-1, -1,  0,  0],
-    [ 0,  0, -1,  0], [-1,  0, -1,  0], [ 0, -1, -1,  0], [-1, -1, -1,  0],
-    [ 0,  0,  0, -1], [-1,  0,  0, -1], [ 0, -1,  0, -1], [-1, -1,  0, -1],
-    [ 0,  0, -1, -1], [-1,  0, -1, -1], [ 0, -1, -1, -1], [-1, -1, -1, -1],
-];
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn cswap_arr(a: &mut [u64; 8], i: usize, j: usize) {
-    let x = a[i];
-    let y = a[j];
-    a[i] = x.min(y);
-    a[j] = x.max(y);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn sort8_u64(a: &mut [u64; 8]) {
-    cswap_arr(a, 0, 1);
-    cswap_arr(a, 3, 2);
-    cswap_arr(a, 4, 5);
-    cswap_arr(a, 7, 6);
-
-    cswap_arr(a, 0, 2);
-    cswap_arr(a, 1, 3);
-    cswap_arr(a, 0, 1);
-    cswap_arr(a, 2, 3);
-
-    cswap_arr(a, 6, 4);
-    cswap_arr(a, 7, 5);
-    cswap_arr(a, 5, 4);
-    cswap_arr(a, 7, 6);
-
-    cswap_arr(a, 0, 4);
-    cswap_arr(a, 1, 5);
-    cswap_arr(a, 2, 6);
-    cswap_arr(a, 3, 7);
-
-    cswap_arr(a, 0, 2);
-    cswap_arr(a, 1, 3);
-    cswap_arr(a, 4, 6);
-    cswap_arr(a, 5, 7);
-
-    cswap_arr(a, 0, 1);
-    cswap_arr(a, 2, 3);
-    cswap_arr(a, 4, 5);
-    cswap_arr(a, 6, 7);
-}
-
-/// Exact branchless 68-op Batcher bitonic Top-8-of-16 selector on u64-packed `(f32_bits << 4 | idx)`.
-/// Returns the 8 lowest-cost indices (0..15) in strictly ascending cost order (`result[0]` = global minimum).
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-fn select_top8_of_16_fast(
-    pos_lo: [u32; 4],
-    neg_lo: [u32; 4],
-    pos_hi: [u32; 4],
-    neg_hi: [u32; 4],
-) -> [usize; 8] {
-    let mut a = [
-        ((pos_lo[0] as u64) << 4) | 0,
-        ((pos_lo[1] as u64) << 4) | 1,
-        ((pos_lo[2] as u64) << 4) | 2,
-        ((pos_lo[3] as u64) << 4) | 3,
-        ((neg_lo[0] as u64) << 4) | 4,
-        ((neg_lo[1] as u64) << 4) | 5,
-        ((neg_lo[2] as u64) << 4) | 6,
-        ((neg_lo[3] as u64) << 4) | 7,
-    ];
-    let mut b = [
-        ((pos_hi[0] as u64) << 4) | 8,
-        ((pos_hi[1] as u64) << 4) | 9,
-        ((pos_hi[2] as u64) << 4) | 10,
-        ((pos_hi[3] as u64) << 4) | 11,
-        ((neg_hi[0] as u64) << 4) | 12,
-        ((neg_hi[1] as u64) << 4) | 13,
-        ((neg_hi[2] as u64) << 4) | 14,
-        ((neg_hi[3] as u64) << 4) | 15,
-    ];
-    sort8_u64(&mut a);
-    sort8_u64(&mut b);
-
-    let mut m = [
-        a[0].min(b[7]),
-        a[1].min(b[6]),
-        a[2].min(b[5]),
-        a[3].min(b[4]),
-        a[4].min(b[3]),
-        a[5].min(b[2]),
-        a[6].min(b[1]),
-        a[7].min(b[0]),
-    ];
-    cswap_arr(&mut m, 0, 4);
-    cswap_arr(&mut m, 1, 5);
-    cswap_arr(&mut m, 2, 6);
-    cswap_arr(&mut m, 3, 7);
-
-    cswap_arr(&mut m, 0, 2);
-    cswap_arr(&mut m, 1, 3);
-    cswap_arr(&mut m, 4, 6);
-    cswap_arr(&mut m, 5, 7);
-
-    cswap_arr(&mut m, 0, 1);
-    cswap_arr(&mut m, 2, 3);
-    cswap_arr(&mut m, 4, 5);
-    cswap_arr(&mut m, 6, 7);
-
-    [
-        (m[0] & 15) as usize, (m[1] & 15) as usize, (m[2] & 15) as usize, (m[3] & 15) as usize,
-        (m[4] & 15) as usize, (m[5] & 15) as usize, (m[6] & 15) as usize, (m[7] & 15) as usize,
-    ]
-}
-
-/// Dual-YMM AVX2+FMA `ASDM7EC-ul` kernel (`M = 8` beam width, `L = 48` lookahead depth).
+/// Ultra-Light 128-bit XMM (VEX AVX2+FMA) `ASDM7EC-ul` kernel (`M = 2` beam width, `L = 16` lookahead depth).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn modulate_channel7_ec_ul_avx2(
@@ -3419,93 +3305,43 @@ unsafe fn modulate_channel7_ec_ul_avx2(
     let use_fast_gauss = matches!(dither_type, DitherType::Gauss);
     let use_no_dither = matches!(dither_type, DitherType::None);
 
-    let mut vs1_lo = _mm256_setr_pd(beam[0].s1, beam[1].s1, beam[2].s1, beam[3].s1);
-    let mut vs2_lo = _mm256_setr_pd(beam[0].s2, beam[1].s2, beam[2].s2, beam[3].s2);
-    let mut vs3_lo = _mm256_setr_pd(beam[0].s3, beam[1].s3, beam[2].s3, beam[3].s3);
-    let mut vs4_lo = _mm256_setr_pd(beam[0].s4, beam[1].s4, beam[2].s4, beam[3].s4);
-    let mut vs5_lo = _mm256_setr_pd(beam[0].s5, beam[1].s5, beam[2].s5, beam[3].s5);
-    let mut vs6_lo = _mm256_setr_pd(beam[0].s6, beam[1].s6, beam[2].s6, beam[3].s6);
-    let mut vs7_lo = _mm256_setr_pd(beam[0].s7, beam[1].s7, beam[2].s7, beam[3].s7);
-    let mut vy_lo = _mm256_setr_pd(beam[0].y, beam[1].y, beam[2].y, beam[3].y);
-    let mut vcost_lo = _mm256_setr_pd(
-        beam[0].cost.min(1e20), beam[1].cost.min(1e20),
-        beam[2].cost.min(1e20), beam[3].cost.min(1e20),
-    );
-    let mut vbits_lo = _mm256_setr_epi64x(
-        beam[0].bits as i64, beam[1].bits as i64, beam[2].bits as i64, beam[3].bits as i64,
-    );
+    let mut vs1 = _mm_setr_pd(beam[0].s1, beam[1].s1);
+    let mut vs2 = _mm_setr_pd(beam[0].s2, beam[1].s2);
+    let mut vs3 = _mm_setr_pd(beam[0].s3, beam[1].s3);
+    let mut vs4 = _mm_setr_pd(beam[0].s4, beam[1].s4);
+    let mut vs5 = _mm_setr_pd(beam[0].s5, beam[1].s5);
+    let mut vs6 = _mm_setr_pd(beam[0].s6, beam[1].s6);
+    let mut vs7 = _mm_setr_pd(beam[0].s7, beam[1].s7);
+    let mut vy = _mm_setr_pd(beam[0].y, beam[1].y);
+    let mut vcost = _mm_setr_pd(beam[0].cost.min(1e20), beam[1].cost.min(1e20));
+    let mut bits0 = beam[0].bits;
+    let mut bits1 = beam[1].bits;
 
-    let mut vs1_hi = _mm256_setr_pd(beam[4].s1, beam[5].s1, beam[6].s1, beam[7].s1);
-    let mut vs2_hi = _mm256_setr_pd(beam[4].s2, beam[5].s2, beam[6].s2, beam[7].s2);
-    let mut vs3_hi = _mm256_setr_pd(beam[4].s3, beam[5].s3, beam[6].s3, beam[7].s3);
-    let mut vs4_hi = _mm256_setr_pd(beam[4].s4, beam[5].s4, beam[6].s4, beam[7].s4);
-    let mut vs5_hi = _mm256_setr_pd(beam[4].s5, beam[5].s5, beam[6].s5, beam[7].s5);
-    let mut vs6_hi = _mm256_setr_pd(beam[4].s6, beam[5].s6, beam[6].s6, beam[7].s6);
-    let mut vs7_hi = _mm256_setr_pd(beam[4].s7, beam[5].s7, beam[6].s7, beam[7].s7);
-    let mut vy_hi = _mm256_setr_pd(beam[4].y, beam[5].y, beam[6].y, beam[7].y);
-    let mut vcost_hi = _mm256_setr_pd(
-        beam[4].cost.min(1e20), beam[5].cost.min(1e20),
-        beam[6].cost.min(1e20), beam[7].cost.min(1e20),
-    );
-    let mut vbits_hi = _mm256_setr_epi64x(
-        beam[4].bits as i64, beam[5].bits as i64, beam[6].bits as i64, beam[7].bits as i64,
-    );
-
-    let vleak = _mm256_set1_pd(0.999999);
-    let vc1 = _mm256_set1_pd(CIFFR_7_C[0]);
-    let vc2 = _mm256_set1_pd(CIFFR_7_C[1]);
-    let vc3 = _mm256_set1_pd(CIFFR_7_C[2]);
-    let vc4 = _mm256_set1_pd(CIFFR_7_C[3]);
-    let vc5 = _mm256_set1_pd(CIFFR_7_C[4]);
-    let vc6 = _mm256_set1_pd(CIFFR_7_C[5]);
-    let vc7 = _mm256_set1_pd(CIFFR_7_C[6]);
-    let vg1 = _mm256_set1_pd(p.g1);
-    let vg2 = _mm256_set1_pd(p.g2);
-    let vg3 = _mm256_set1_pd(p.g3);
-    let va1 = _mm256_set1_pd(p.a[0]);
-    let va2 = _mm256_set1_pd(p.a[1]);
-    let va3 = _mm256_set1_pd(p.a[2]);
-    let va4 = _mm256_set1_pd(p.a[3]);
-    let va5 = _mm256_set1_pd(p.a[4]);
-    let va6 = _mm256_set1_pd(p.a[5]);
-    let va7 = _mm256_set1_pd(p.a[6]);
-    let vone = _mm256_set1_pd(1.0);
-    let vzero = _mm256_setzero_pd();
-    let vpen_w = _mm256_set1_pd(3.0);
-    let vthresh = _mm256_set1_pd(1.15);
-    let vprune_cost = _mm256_set1_pd(1e20);
-    let vsign_mask = _mm256_set1_pd(-0.0);
-    let vclamp_pos = _mm256_set1_pd(clamp);
-    let vclamp_neg = _mm256_set1_pd(-clamp);
-
-    let mut pos_lo_bits = [0u32; 4];
-    let mut neg_lo_bits = [0u32; 4];
-    let mut pos_hi_bits = [0u32; 4];
-    let mut neg_hi_bits = [0u32; 4];
-
-    #[inline(always)]
-    unsafe fn perm_blend_pd(
-        lo: __m256d,
-        hi: __m256d,
-        vperm_lo: __m256i,
-        vhi_lo: __m256d,
-        vperm_hi: __m256i,
-        vhi_hi: __m256d,
-    ) -> (__m256d, __m256d) {
-        let li = _mm256_castpd_si256(lo);
-        let hi_i = _mm256_castpd_si256(hi);
-        let out_lo = _mm256_blendv_pd(
-            _mm256_castsi256_pd(_mm256_permutevar8x32_epi32(li, vperm_lo)),
-            _mm256_castsi256_pd(_mm256_permutevar8x32_epi32(hi_i, vperm_lo)),
-            vhi_lo,
-        );
-        let out_hi = _mm256_blendv_pd(
-            _mm256_castsi256_pd(_mm256_permutevar8x32_epi32(li, vperm_hi)),
-            _mm256_castsi256_pd(_mm256_permutevar8x32_epi32(hi_i, vperm_hi)),
-            vhi_hi,
-        );
-        (out_lo, out_hi)
-    }
+    let vleak = _mm_set1_pd(0.999999);
+    let vc1 = _mm_set1_pd(CIFFR_7_C[0]);
+    let vc2 = _mm_set1_pd(CIFFR_7_C[1]);
+    let vc3 = _mm_set1_pd(CIFFR_7_C[2]);
+    let vc4 = _mm_set1_pd(CIFFR_7_C[3]);
+    let vc5 = _mm_set1_pd(CIFFR_7_C[4]);
+    let vc6 = _mm_set1_pd(CIFFR_7_C[5]);
+    let vc7 = _mm_set1_pd(CIFFR_7_C[6]);
+    let vg1 = _mm_set1_pd(p.g1);
+    let vg2 = _mm_set1_pd(p.g2);
+    let vg3 = _mm_set1_pd(p.g3);
+    let va1 = _mm_set1_pd(p.a[0]);
+    let va2 = _mm_set1_pd(p.a[1]);
+    let va3 = _mm_set1_pd(p.a[2]);
+    let va4 = _mm_set1_pd(p.a[3]);
+    let va5 = _mm_set1_pd(p.a[4]);
+    let va6 = _mm_set1_pd(p.a[5]);
+    let va7 = _mm_set1_pd(p.a[6]);
+    let vone = _mm_set1_pd(1.0);
+    let vzero = _mm_setzero_pd();
+    let vpen_w = _mm_set1_pd(3.0);
+    let vthresh = _mm_set1_pd(1.20);
+    let vsign_mask = _mm_set1_pd(-0.0);
+    let vclamp_pos = _mm_set1_pd(clamp);
+    let vclamp_neg = _mm_set1_pd(-clamp);
 
     for byte_idx in 0..total_bytes {
         let mut byte_val = 0u8;
@@ -3528,178 +3364,111 @@ unsafe fn modulate_channel7_ec_ul_avx2(
                 ditherer.next_dither(dither_type)
             };
 
-            let vu = _mm256_set1_pd(u);
-            let vud = _mm256_set1_pd(u + dither);
+            let vu = _mm_set1_pd(u);
+            let s1_base = _mm_mul_pd(vs1, vleak);
+            let s2_base = _mm_fnmadd_pd(vg1, vs3, _mm_mul_pd(vs2, vleak));
+            let s3_base = _mm_mul_pd(vs3, vleak);
+            let s4_base = _mm_fnmadd_pd(vg2, vs5, _mm_mul_pd(vs4, vleak));
+            let s5_base = _mm_mul_pd(vs5, vleak);
+            let s6_base = _mm_fnmadd_pd(vg3, vs7, _mm_mul_pd(vs6, vleak));
+            let s7_base = _mm_mul_pd(vs7, vleak);
 
-            // Parallel leaked state bases (lo + hi interleaved for dual FMA issue)
-            let s1_base_lo = _mm256_mul_pd(vs1_lo, vleak);
-            let s1_base_hi = _mm256_mul_pd(vs1_hi, vleak);
-            let s2_base_lo = _mm256_fnmadd_pd(vg1, vs3_lo, _mm256_mul_pd(vs2_lo, vleak));
-            let s2_base_hi = _mm256_fnmadd_pd(vg1, vs3_hi, _mm256_mul_pd(vs2_hi, vleak));
-            let s3_base_lo = _mm256_mul_pd(vs3_lo, vleak);
-            let s3_base_hi = _mm256_mul_pd(vs3_hi, vleak);
-            let s4_base_lo = _mm256_fnmadd_pd(vg2, vs5_lo, _mm256_mul_pd(vs4_lo, vleak));
-            let s4_base_hi = _mm256_fnmadd_pd(vg2, vs5_hi, _mm256_mul_pd(vs4_hi, vleak));
-            let s5_base_lo = _mm256_mul_pd(vs5_lo, vleak);
-            let s5_base_hi = _mm256_mul_pd(vs5_hi, vleak);
-            let s6_base_lo = _mm256_fnmadd_pd(vg3, vs7_lo, _mm256_mul_pd(vs6_lo, vleak));
-            let s6_base_hi = _mm256_fnmadd_pd(vg3, vs7_hi, _mm256_mul_pd(vs6_hi, vleak));
-            let s7_base_lo = _mm256_mul_pd(vs7_lo, vleak);
-            let s7_base_hi = _mm256_mul_pd(vs7_hi, vleak);
+            let ns1 = _mm_fmadd_pd(vc1, _mm_sub_pd(vu, vy), s1_base);
+            let ns2 = _mm_fmadd_pd(vc2, ns1, s2_base);
+            let ns3 = _mm_fmadd_pd(vc3, ns2, s3_base);
+            let ns4 = _mm_fmadd_pd(vc4, ns3, s4_base);
+            let ns5 = _mm_fmadd_pd(vc5, ns4, s5_base);
+            let ns6 = _mm_fmadd_pd(vc6, ns5, s6_base);
+            let ns7 = _mm_fmadd_pd(vc7, ns6, s7_base);
 
-            let ns1_lo = _mm256_fmadd_pd(vc1, _mm256_sub_pd(vu, vy_lo), s1_base_lo);
-            let ns1_hi = _mm256_fmadd_pd(vc1, _mm256_sub_pd(vu, vy_hi), s1_base_hi);
-            let ns2_lo = _mm256_fmadd_pd(vc2, ns1_lo, s2_base_lo);
-            let ns2_hi = _mm256_fmadd_pd(vc2, ns1_hi, s2_base_hi);
-            let ns3_lo = _mm256_fmadd_pd(vc3, ns2_lo, s3_base_lo);
-            let ns3_hi = _mm256_fmadd_pd(vc3, ns2_hi, s3_base_hi);
-            let ns4_lo = _mm256_fmadd_pd(vc4, ns3_lo, s4_base_lo);
-            let ns4_hi = _mm256_fmadd_pd(vc4, ns3_hi, s4_base_hi);
-            let ns5_lo = _mm256_fmadd_pd(vc5, ns4_lo, s5_base_lo);
-            let ns5_hi = _mm256_fmadd_pd(vc5, ns4_hi, s5_base_hi);
-            let ns6_lo = _mm256_fmadd_pd(vc6, ns5_lo, s6_base_lo);
-            let ns6_hi = _mm256_fmadd_pd(vc6, ns5_hi, s6_base_hi);
-            let ns7_lo = _mm256_fmadd_pd(vc7, ns6_lo, s7_base_lo);
-            let ns7_hi = _mm256_fmadd_pd(vc7, ns6_hi, s7_base_hi);
+            let sig_a = _mm_fmadd_pd(va5, ns5, _mm_fmadd_pd(va3, ns3, _mm_fmadd_pd(va1, ns1, _mm_set1_pd(u + dither))));
+            let sig_b = _mm_fmadd_pd(va6, ns6, _mm_fmadd_pd(va4, ns4, _mm_mul_pd(va2, ns2)));
+            let sigma = _mm_fmadd_pd(va7, ns7, _mm_add_pd(sig_a, sig_b));
 
-            let sig_a_lo = _mm256_fmadd_pd(va5, ns5_lo, _mm256_fmadd_pd(va3, ns3_lo, _mm256_fmadd_pd(va1, ns1_lo, vud)));
-            let sig_b_lo = _mm256_fmadd_pd(va6, ns6_lo, _mm256_fmadd_pd(va4, ns4_lo, _mm256_mul_pd(va2, ns2_lo)));
-            let sigma_lo = _mm256_fmadd_pd(va7, ns7_lo, _mm256_add_pd(sig_a_lo, sig_b_lo));
+            let ex4 = _mm_max_pd(_mm_sub_pd(_mm_andnot_pd(vsign_mask, ns4), vthresh), vzero);
+            let ex5 = _mm_max_pd(_mm_sub_pd(_mm_andnot_pd(vsign_mask, ns5), vthresh), vzero);
+            let ex6 = _mm_max_pd(_mm_sub_pd(_mm_andnot_pd(vsign_mask, ns6), vthresh), vzero);
+            let ex7 = _mm_max_pd(_mm_sub_pd(_mm_andnot_pd(vsign_mask, ns7), vthresh), vzero);
+            let ex_sq = _mm_fmadd_pd(ex4, ex4, _mm_fmadd_pd(ex5, ex5, _mm_fmadd_pd(ex6, ex6, _mm_mul_pd(ex7, ex7))));
+            let base = _mm_fmadd_pd(vpen_w, ex_sq, vcost);
 
-            let sig_a_hi = _mm256_fmadd_pd(va5, ns5_hi, _mm256_fmadd_pd(va3, ns3_hi, _mm256_fmadd_pd(va1, ns1_hi, vud)));
-            let sig_b_hi = _mm256_fmadd_pd(va6, ns6_hi, _mm256_fmadd_pd(va4, ns4_hi, _mm256_mul_pd(va2, ns2_hi)));
-            let sigma_hi = _mm256_fmadd_pd(va7, ns7_hi, _mm256_add_pd(sig_a_hi, sig_b_hi));
+            let e_pos = _mm_sub_pd(sigma, vone);
+            let e_neg = _mm_add_pd(sigma, vone);
+            let vc_pos = _mm_fmadd_pd(e_pos, e_pos, base);
+            let vc_neg = _mm_fmadd_pd(e_neg, e_neg, base);
 
-            // Multi-stage adaptive energy barrier (s4..s7 > 1.35) stabilizes H_inf=1.90 at 0 dBFS
-            let ex4_lo = _mm256_max_pd(_mm256_sub_pd(_mm256_andnot_pd(vsign_mask, ns4_lo), vthresh), vzero);
-            let ex5_lo = _mm256_max_pd(_mm256_sub_pd(_mm256_andnot_pd(vsign_mask, ns5_lo), vthresh), vzero);
-            let ex6_lo = _mm256_max_pd(_mm256_sub_pd(_mm256_andnot_pd(vsign_mask, ns6_lo), vthresh), vzero);
-            let ex7_lo = _mm256_max_pd(_mm256_sub_pd(_mm256_andnot_pd(vsign_mask, ns7_lo), vthresh), vzero);
-            let ex_sq_lo = _mm256_fmadd_pd(ex4_lo, ex4_lo, _mm256_fmadd_pd(ex5_lo, ex5_lo, _mm256_fmadd_pd(ex6_lo, ex6_lo, _mm256_mul_pd(ex7_lo, ex7_lo))));
-            let base_lo = _mm256_fmadd_pd(vpen_w, ex_sq_lo, vcost_lo);
+            let pos0 = _mm_cvtsd_f64(vc_pos);
+            let pos1 = _mm_cvtsd_f64(_mm_unpackhi_pd(vc_pos, vc_pos));
+            let neg0 = _mm_cvtsd_f64(vc_neg);
+            let neg1 = _mm_cvtsd_f64(_mm_unpackhi_pd(vc_neg, vc_neg));
 
-            let ex4_hi = _mm256_max_pd(_mm256_sub_pd(_mm256_andnot_pd(vsign_mask, ns4_hi), vthresh), vzero);
-            let ex5_hi = _mm256_max_pd(_mm256_sub_pd(_mm256_andnot_pd(vsign_mask, ns5_hi), vthresh), vzero);
-            let ex6_hi = _mm256_max_pd(_mm256_sub_pd(_mm256_andnot_pd(vsign_mask, ns6_hi), vthresh), vzero);
-            let ex7_hi = _mm256_max_pd(_mm256_sub_pd(_mm256_andnot_pd(vsign_mask, ns7_hi), vthresh), vzero);
-            let ex_sq_hi = _mm256_fmadd_pd(ex4_hi, ex4_hi, _mm256_fmadd_pd(ex5_hi, ex5_hi, _mm256_fmadd_pd(ex6_hi, ex6_hi, _mm256_mul_pd(ex7_hi, ex7_hi))));
-            let base_hi = _mm256_fmadd_pd(vpen_w, ex_sq_hi, vcost_hi);
+            let (b0_c, b0_pos, s0_c) = if pos0 <= neg0 {
+                (pos0, true, neg0)
+            } else {
+                (neg0, false, pos0)
+            };
+            let (b1_c, b1_pos, s1_c) = if pos1 <= neg1 {
+                (pos1, true, neg1)
+            } else {
+                (neg1, false, pos1)
+            };
+            let (p0, y0_pos, c0, p1, y1_pos, mut c1) = if b0_c <= b1_c {
+                if b1_c <= s0_c {
+                    (0usize, b0_pos, b0_c, 1usize, b1_pos, b1_c)
+                } else {
+                    (0usize, b0_pos, b0_c, 0usize, !b0_pos, s0_c)
+                }
+            } else if b0_c <= s1_c {
+                (1usize, b1_pos, b1_c, 0usize, b0_pos, b0_c)
+            } else {
+                (1usize, b1_pos, b1_c, 1usize, !b1_pos, s1_c)
+            };
 
-            let e_pos_lo = _mm256_sub_pd(sigma_lo, vone);
-            let e_neg_lo = _mm256_add_pd(sigma_lo, vone);
-            let vc_pos_lo = _mm256_fmadd_pd(e_pos_lo, e_pos_lo, base_lo);
-            let vc_neg_lo = _mm256_fmadd_pd(e_neg_lo, e_neg_lo, base_lo);
+            const XMM_PERM_MASK_LUT: [[i64; 2]; 4] = [
+                [ 0, -1], // mode 0: (p0=0, p1=0) -> [orig0, swap1] = [ns0, ns0]
+                [-1, -1], // mode 1: (p0=1, p1=0) -> [swap0, swap1] = [ns1, ns0]
+                [ 0,  0], // mode 2: (p0=0, p1=1) -> [orig0, orig1] = [ns0, ns1]
+                [-1,  0], // mode 3: (p0=1, p1=1) -> [swap0, orig1] = [ns1, ns1]
+            ];
+            let vpm = _mm_castsi128_pd(_mm_loadu_si128(
+                XMM_PERM_MASK_LUT[p0 | (p1 << 1)].as_ptr() as *const __m128i,
+            ));
+            vs1 = _mm_blendv_pd(ns1, _mm_shuffle_pd::<1>(ns1, ns1), vpm);
+            vs2 = _mm_blendv_pd(ns2, _mm_shuffle_pd::<1>(ns2, ns2), vpm);
+            vs3 = _mm_blendv_pd(ns3, _mm_shuffle_pd::<1>(ns3, ns3), vpm);
+            vs4 = _mm_blendv_pd(ns4, _mm_shuffle_pd::<1>(ns4, ns4), vpm);
+            vs5 = _mm_blendv_pd(ns5, _mm_shuffle_pd::<1>(ns5, ns5), vpm);
+            vs6 = _mm_blendv_pd(ns6, _mm_shuffle_pd::<1>(ns6, ns6), vpm);
+            vs7 = _mm_blendv_pd(ns7, _mm_shuffle_pd::<1>(ns7, ns7), vpm);
 
-            let e_pos_hi = _mm256_sub_pd(sigma_hi, vone);
-            let e_neg_hi = _mm256_add_pd(sigma_hi, vone);
-            let vc_pos_hi = _mm256_fmadd_pd(e_pos_hi, e_pos_hi, base_hi);
-            let vc_neg_hi = _mm256_fmadd_pd(e_neg_hi, e_neg_hi, base_hi);
-
-            _mm_storeu_si128(pos_lo_bits.as_mut_ptr() as *mut __m128i, _mm_castps_si128(_mm256_cvtpd_ps(vc_pos_lo)));
-            _mm_storeu_si128(neg_lo_bits.as_mut_ptr() as *mut __m128i, _mm_castps_si128(_mm256_cvtpd_ps(vc_neg_lo)));
-            _mm_storeu_si128(pos_hi_bits.as_mut_ptr() as *mut __m128i, _mm_castps_si128(_mm256_cvtpd_ps(vc_pos_hi)));
-            _mm_storeu_si128(neg_hi_bits.as_mut_ptr() as *mut __m128i, _mm_castps_si128(_mm256_cvtpd_ps(vc_neg_hi)));
-
-            let w = select_top8_of_16_fast(pos_lo_bits, neg_lo_bits, pos_hi_bits, neg_hi_bits);
-
-            let vperm_lo = _mm256_setr_epi64x(
-                LANE_PERM_64[w[0] & 3], LANE_PERM_64[w[1] & 3],
-                LANE_PERM_64[w[2] & 3], LANE_PERM_64[w[3] & 3],
-            );
-            let vperm_hi = _mm256_setr_epi64x(
-                LANE_PERM_64[w[4] & 3], LANE_PERM_64[w[5] & 3],
-                LANE_PERM_64[w[6] & 3], LANE_PERM_64[w[7] & 3],
-            );
-
-            let hi_mask_lo = (((w[0] & 8) != 0) as usize)
-                | ((((w[1] & 8) != 0) as usize) << 1)
-                | ((((w[2] & 8) != 0) as usize) << 2)
-                | ((((w[3] & 8) != 0) as usize) << 3);
-            let hi_mask_hi = (((w[4] & 8) != 0) as usize)
-                | ((((w[5] & 8) != 0) as usize) << 1)
-                | ((((w[6] & 8) != 0) as usize) << 2)
-                | ((((w[7] & 8) != 0) as usize) << 3);
-            let vhi_lo = _mm256_castsi256_pd(_mm256_loadu_si256(HI_BLEND_LUT[hi_mask_lo].as_ptr() as *const __m256i));
-            let vhi_hi = _mm256_castsi256_pd(_mm256_loadu_si256(HI_BLEND_LUT[hi_mask_hi].as_ptr() as *const __m256i));
-
-            (vs1_lo, vs1_hi) = perm_blend_pd(ns1_lo, ns1_hi, vperm_lo, vhi_lo, vperm_hi, vhi_hi);
-            (vs2_lo, vs2_hi) = perm_blend_pd(ns2_lo, ns2_hi, vperm_lo, vhi_lo, vperm_hi, vhi_hi);
-            (vs3_lo, vs3_hi) = perm_blend_pd(ns3_lo, ns3_hi, vperm_lo, vhi_lo, vperm_hi, vhi_hi);
-            (vs4_lo, vs4_hi) = perm_blend_pd(ns4_lo, ns4_hi, vperm_lo, vhi_lo, vperm_hi, vhi_hi);
-            (vs5_lo, vs5_hi) = perm_blend_pd(ns5_lo, ns5_hi, vperm_lo, vhi_lo, vperm_hi, vhi_hi);
-            (vs6_lo, vs6_hi) = perm_blend_pd(ns6_lo, ns6_hi, vperm_lo, vhi_lo, vperm_hi, vhi_hi);
-            (vs7_lo, vs7_hi) = perm_blend_pd(ns7_lo, ns7_hi, vperm_lo, vhi_lo, vperm_hi, vhi_hi);
-
-            let y_mask_lo = (((w[0] & 4) == 0) as usize)
-                | ((((w[1] & 4) == 0) as usize) << 1)
-                | ((((w[2] & 4) == 0) as usize) << 2)
-                | ((((w[3] & 4) == 0) as usize) << 3);
-            let y_mask_hi = (((w[4] & 4) == 0) as usize)
-                | ((((w[5] & 4) == 0) as usize) << 1)
-                | ((((w[6] & 4) == 0) as usize) << 2)
-                | ((((w[7] & 4) == 0) as usize) << 3);
-            vy_lo = _mm256_loadu_pd(Y_MASK_LUT[y_mask_lo].as_ptr());
-            vy_hi = _mm256_loadu_pd(Y_MASK_LUT[y_mask_hi].as_ptr());
-
-            let (vcp_lo, vcp_hi) = perm_blend_pd(vc_pos_lo, vc_pos_hi, vperm_lo, vhi_lo, vperm_hi, vhi_hi);
-            let (vcn_lo, vcn_hi) = perm_blend_pd(vc_neg_lo, vc_neg_hi, vperm_lo, vhi_lo, vperm_hi, vhi_hi);
-            let vcost_sel_lo = _mm256_blendv_pd(vcp_lo, vcn_lo, vy_lo);
-            let vcost_sel_hi = _mm256_blendv_pd(vcp_hi, vcn_hi, vy_hi);
-
-            let (vb_lo_pd, vb_hi_pd) = perm_blend_pd(
-                _mm256_castsi256_pd(vbits_lo),
-                _mm256_castsi256_pd(vbits_hi),
-                vperm_lo,
-                vhi_lo,
-                vperm_hi,
-                vhi_hi,
-            );
-            let vbits_perm_lo = _mm256_castpd_si256(vb_lo_pd);
-            let vbits_perm_hi = _mm256_castpd_si256(vb_hi_pd);
-            let vnew_bits_lo = _mm256_loadu_si256(Y_BIT_LUT[y_mask_lo].as_ptr() as *const __m256i);
-            let vnew_bits_hi = _mm256_loadu_si256(Y_BIT_LUT[y_mask_hi].as_ptr() as *const __m256i);
-            vbits_lo = _mm256_or_si256(_mm256_add_epi64(vbits_perm_lo, vbits_perm_lo), vnew_bits_lo);
-            vbits_hi = _mm256_or_si256(_mm256_add_epi64(vbits_perm_hi, vbits_perm_hi), vnew_bits_hi);
-
-            let vanc_sign_lo = _mm256_castsi256_pd(_mm256_slli_epi64(vbits_lo, (64 - EC_UL_TRACEBACK) as i32));
-            let vanc_sign_hi = _mm256_castsi256_pd(_mm256_slli_epi64(vbits_hi, (64 - EC_UL_TRACEBACK) as i32));
-            let out_bit = (_mm256_movemask_pd(vanc_sign_lo) & 1) as u8;
+            let par0 = bits0;
+            let par1 = bits1;
+            bits0 = ((if p0 == 0 { par0 } else { par1 }) << 1) | (y0_pos as u64);
+            bits1 = ((if p1 == 0 { par0 } else { par1 }) << 1) | (y1_pos as u64);
+            let out_bit = ((bits0 >> (EC_UL_TRACEBACK - 1)) & 1) as u8;
             byte_val |= out_bit << bit;
-
-            let vanc0 = _mm256_permute4x64_pd(vanc_sign_lo, 0x00);
-            vcost_lo = _mm256_blendv_pd(vcost_sel_lo, vprune_cost, _mm256_xor_pd(vanc_sign_lo, vanc0));
-            vcost_hi = _mm256_blendv_pd(vcost_sel_hi, vprune_cost, _mm256_xor_pd(vanc_sign_hi, vanc0));
+            if (((bits1 >> (EC_UL_TRACEBACK - 1)) & 1) as u8) != out_bit {
+                c1 = 1e20;
+            }
+            vy = _mm_setr_pd(if y0_pos { 1.0 } else { -1.0 }, if y1_pos { 1.0 } else { -1.0 });
+            vcost = _mm_setr_pd(c0, c1);
         }
 
-        let base_c = _mm256_broadcastsd_pd(_mm256_castpd256_pd128(vcost_lo));
-        vcost_lo = _mm256_max_pd(_mm256_sub_pd(vcost_lo, base_c), vzero);
-        vcost_hi = _mm256_max_pd(_mm256_sub_pd(vcost_hi, base_c), vzero);
+        let base_c = _mm_movedup_pd(vcost);
+        vcost = _mm_max_pd(_mm_sub_pd(vcost, base_c), vzero);
 
-        let ov = _mm256_or_pd(
-            _mm256_or_pd(
-                _mm256_cmp_pd(_mm256_andnot_pd(vsign_mask, vs1_lo), vclamp_pos, _CMP_GT_OQ),
-                _mm256_cmp_pd(_mm256_andnot_pd(vsign_mask, vs7_lo), vclamp_pos, _CMP_GT_OQ),
-            ),
-            _mm256_or_pd(
-                _mm256_cmp_pd(_mm256_andnot_pd(vsign_mask, vs1_hi), vclamp_pos, _CMP_GT_OQ),
-                _mm256_cmp_pd(_mm256_andnot_pd(vsign_mask, vs7_hi), vclamp_pos, _CMP_GT_OQ),
-            ),
+        let ov = _mm_or_pd(
+            _mm_cmpgt_pd(_mm_andnot_pd(vsign_mask, vs1), vclamp_pos),
+            _mm_cmpgt_pd(_mm_andnot_pd(vsign_mask, vs7), vclamp_pos),
         );
-        if _mm256_movemask_pd(ov) != 0 {
-            vs1_lo = _mm256_min_pd(_mm256_max_pd(vs1_lo, vclamp_neg), vclamp_pos);
-            vs2_lo = _mm256_min_pd(_mm256_max_pd(vs2_lo, vclamp_neg), vclamp_pos);
-            vs3_lo = _mm256_min_pd(_mm256_max_pd(vs3_lo, vclamp_neg), vclamp_pos);
-            vs4_lo = _mm256_min_pd(_mm256_max_pd(vs4_lo, vclamp_neg), vclamp_pos);
-            vs5_lo = _mm256_min_pd(_mm256_max_pd(vs5_lo, vclamp_neg), vclamp_pos);
-            vs6_lo = _mm256_min_pd(_mm256_max_pd(vs6_lo, vclamp_neg), vclamp_pos);
-            vs7_lo = _mm256_min_pd(_mm256_max_pd(vs7_lo, vclamp_neg), vclamp_pos);
-            vs1_hi = _mm256_min_pd(_mm256_max_pd(vs1_hi, vclamp_neg), vclamp_pos);
-            vs2_hi = _mm256_min_pd(_mm256_max_pd(vs2_hi, vclamp_neg), vclamp_pos);
-            vs3_hi = _mm256_min_pd(_mm256_max_pd(vs3_hi, vclamp_neg), vclamp_pos);
-            vs4_hi = _mm256_min_pd(_mm256_max_pd(vs4_hi, vclamp_neg), vclamp_pos);
-            vs5_hi = _mm256_min_pd(_mm256_max_pd(vs5_hi, vclamp_neg), vclamp_pos);
-            vs6_hi = _mm256_min_pd(_mm256_max_pd(vs6_hi, vclamp_neg), vclamp_pos);
-            vs7_hi = _mm256_min_pd(_mm256_max_pd(vs7_hi, vclamp_neg), vclamp_pos);
+        if _mm_movemask_pd(ov) != 0 {
+            vs1 = _mm_min_pd(_mm_max_pd(vs1, vclamp_neg), vclamp_pos);
+            vs2 = _mm_min_pd(_mm_max_pd(vs2, vclamp_neg), vclamp_pos);
+            vs3 = _mm_min_pd(_mm_max_pd(vs3, vclamp_neg), vclamp_pos);
+            vs4 = _mm_min_pd(_mm_max_pd(vs4, vclamp_neg), vclamp_pos);
+            vs5 = _mm_min_pd(_mm_max_pd(vs5, vclamp_neg), vclamp_pos);
+            vs6 = _mm_min_pd(_mm_max_pd(vs6, vclamp_neg), vclamp_pos);
+            vs7 = _mm_min_pd(_mm_max_pd(vs7, vclamp_neg), vclamp_pos);
         }
         ch_out[byte_idx] = byte_val;
     }
@@ -3708,39 +3477,28 @@ unsafe fn modulate_channel7_ec_ul_avx2(
         ditherer.prng1 = prng;
     }
 
-    #[inline(always)]
-    unsafe fn store_half(
-        s1: __m256d, s2: __m256d, s3: __m256d, s4: __m256d,
-        s5: __m256d, s6: __m256d, s7: __m256d,
-        y: __m256d, cost: __m256d, bits: __m256i,
-        dst: &mut [TrellisPath7],
-    ) {
-        let mut a1 = [0.0f64; 4]; let mut a2 = [0.0f64; 4]; let mut a3 = [0.0f64; 4];
-        let mut a4 = [0.0f64; 4]; let mut a5 = [0.0f64; 4]; let mut a6 = [0.0f64; 4];
-        let mut a7 = [0.0f64; 4]; let mut ay = [0.0f64; 4]; let mut ac = [0.0f64; 4]; let mut ab = [0u64; 4];
-        _mm256_storeu_pd(a1.as_mut_ptr(), s1);
-        _mm256_storeu_pd(a2.as_mut_ptr(), s2);
-        _mm256_storeu_pd(a3.as_mut_ptr(), s3);
-        _mm256_storeu_pd(a4.as_mut_ptr(), s4);
-        _mm256_storeu_pd(a5.as_mut_ptr(), s5);
-        _mm256_storeu_pd(a6.as_mut_ptr(), s6);
-        _mm256_storeu_pd(a7.as_mut_ptr(), s7);
-        _mm256_storeu_pd(ay.as_mut_ptr(), y);
-        _mm256_storeu_pd(ac.as_mut_ptr(), cost);
-        _mm256_storeu_si256(ab.as_mut_ptr() as *mut __m256i, bits);
-        for k in 0..4 {
-            dst[k] = TrellisPath7 {
-                s1: a1[k], s2: a2[k], s3: a3[k], s4: a4[k],
-                s5: a5[k], s6: a6[k], s7: a7[k],
-                y: ay[k],
-                cost: if ac[k] >= 1e19 { 1e30 } else { ac[k] },
-                bits: ab[k],
-            };
-        }
+    let mut a1 = [0.0f64; 2]; let mut a2 = [0.0f64; 2]; let mut a3 = [0.0f64; 2];
+    let mut a4 = [0.0f64; 2]; let mut a5 = [0.0f64; 2]; let mut a6 = [0.0f64; 2];
+    let mut a7 = [0.0f64; 2]; let mut ay = [0.0f64; 2]; let mut ac = [0.0f64; 2];
+    _mm_storeu_pd(a1.as_mut_ptr(), vs1);
+    _mm_storeu_pd(a2.as_mut_ptr(), vs2);
+    _mm_storeu_pd(a3.as_mut_ptr(), vs3);
+    _mm_storeu_pd(a4.as_mut_ptr(), vs4);
+    _mm_storeu_pd(a5.as_mut_ptr(), vs5);
+    _mm_storeu_pd(a6.as_mut_ptr(), vs6);
+    _mm_storeu_pd(a7.as_mut_ptr(), vs7);
+    _mm_storeu_pd(ay.as_mut_ptr(), vy);
+    _mm_storeu_pd(ac.as_mut_ptr(), vcost);
+    let bs = [bits0, bits1];
+    for k in 0..2 {
+        beam[k] = TrellisPath7 {
+            s1: a1[k], s2: a2[k], s3: a3[k], s4: a4[k],
+            s5: a5[k], s6: a6[k], s7: a7[k],
+            y: ay[k],
+            cost: if ac[k] >= 1e19 { 1e30 } else { ac[k] },
+            bits: bs[k],
+        };
     }
-
-    store_half(vs1_lo, vs2_lo, vs3_lo, vs4_lo, vs5_lo, vs6_lo, vs7_lo, vy_lo, vcost_lo, vbits_lo, &mut beam[..4]);
-    store_half(vs1_hi, vs2_hi, vs3_hi, vs4_hi, vs5_hi, vs6_hi, vs7_hi, vy_hi, vcost_hi, vbits_hi, &mut beam[4..]);
 }
 
 #[cfg(test)]

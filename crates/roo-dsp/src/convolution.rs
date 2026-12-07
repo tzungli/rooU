@@ -230,6 +230,20 @@ impl ConvolutionEngine {
         }
     }
 
+    pub fn reset(&mut self) {
+        for ch in [&mut self.left, &mut self.right] {
+            for r in &mut ch.ring {
+                r.fill(Complex64::new(0.0, 0.0));
+            }
+            ch.ring_pos = 0;
+            ch.window.fill(0.0);
+            ch.fill_count = 0;
+            ch.out.fill(0.0);
+            ch.out_pos = 0;
+            ch.out_len = 0;
+        }
+    }
+
     /// Convolve a full stereo buffer with exact latency compensation:
     /// flushes the 1-block (CONV_BLOCK_SIZE - 1) overlap-save pipeline delay
     /// so output sample `i` corresponds directly to linear convolution `y[i]`.
@@ -305,6 +319,119 @@ pub fn resample_ir_to_rate(ir: &[f64], src_fs: f64, dst_fs: f64) -> Vec<f64> {
     out
 }
 
+/// Load a standard RIFF WAV impulse response file (PCM 16/24/32 or IEEE float 32/64, mono or stereo),
+/// resample cleanly to `target_rate` if needed, clamp to `CONV_MAX_IR_TAPS`, and normalize gain
+/// safely to avoid digital overload (`<= 0 dBFS` spectral peak).
+pub fn load_ir_wav(path: &str, target_rate: u32) -> Result<(Vec<f64>, Vec<f64>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Failed to read IR WAV '{}': {}", path, e))?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(format!("Not a valid RIFF/WAVE file: '{}'", path));
+    }
+
+    let mut pos = 12usize;
+    let mut fmt: Option<(bool, u16, u32, u16)> = None;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(size).min(bytes.len());
+        if id == b"fmt " && payload_end - payload_start >= 16 {
+            let fmt_bytes = &bytes[payload_start..payload_end];
+            let format_tag = u16::from_le_bytes([fmt_bytes[0], fmt_bytes[1]]);
+            let channels = u16::from_le_bytes([fmt_bytes[2], fmt_bytes[3]]);
+            let sample_rate = u32::from_le_bytes([fmt_bytes[4], fmt_bytes[5], fmt_bytes[6], fmt_bytes[7]]);
+            let bits = u16::from_le_bytes([fmt_bytes[14], fmt_bytes[15]]);
+            let mut is_float = format_tag == 3;
+            if format_tag == 0xFFFE && fmt_bytes.len() >= 26 {
+                let sub_tag = u16::from_le_bytes([fmt_bytes[24], fmt_bytes[25]]);
+                is_float = sub_tag == 3;
+            }
+            fmt = Some((is_float, channels, sample_rate, bits));
+        } else if id == b"data" {
+            data_slice = Some(&bytes[payload_start..payload_end]);
+            if fmt.is_some() {
+                break;
+            }
+        }
+        pos = payload_start.saturating_add(size).saturating_add(size & 1);
+    }
+
+    let (is_float, channels, src_rate, bits) = fmt.ok_or_else(|| format!("Missing 'fmt ' chunk in IR '{}'", path))?;
+    let data = data_slice.ok_or_else(|| format!("Missing 'data' chunk in IR '{}'", path))?;
+    if channels == 0 || src_rate == 0 || !matches!(bits, 16 | 24 | 32 | 64) {
+        return Err(format!("Unsupported IR WAV format ({} ch, {} Hz, {} bit)", channels, src_rate, bits));
+    }
+    let bps = (bits / 8) as usize;
+    let frame_bytes = channels as usize * bps;
+    let frames = (data.len() / frame_bytes).min(CONV_MAX_IR_TAPS);
+    if frames == 0 {
+        return Err(format!("IR WAV contains zero samples: '{}'", path));
+    }
+
+    let parse_sample = |s: &[u8]| -> f64 {
+        if is_float {
+            if bits == 32 {
+                f32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64
+            } else if bits == 64 {
+                f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+            } else {
+                0.0
+            }
+        } else {
+            match bits {
+                16 => i16::from_le_bytes([s[0], s[1]]) as f64 / 32_768.0,
+                24 => {
+                    let raw = (s[0] as i32) | ((s[1] as i32) << 8) | ((s[2] as i8 as i32) << 16);
+                    raw as f64 / 8_388_608.0
+                }
+                32 => i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64 / 2_147_483_648.0,
+                _ => 0.0,
+            }
+        }
+    };
+
+    let mut ir_l = Vec::with_capacity(frames);
+    let mut ir_r = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let base = f * frame_bytes;
+        let l = parse_sample(&data[base..base + bps]);
+        let r = if channels >= 2 {
+            parse_sample(&data[base + bps..base + 2 * bps])
+        } else {
+            l
+        };
+        ir_l.push(l);
+        ir_r.push(r);
+    }
+
+    if target_rate > 0 && src_rate != target_rate {
+        ir_l = resample_ir_to_rate(&ir_l, src_rate as f64, target_rate as f64);
+        ir_r = resample_ir_to_rate(&ir_r, src_rate as f64, target_rate as f64);
+    }
+
+    if ir_l.len() > CONV_MAX_IR_TAPS {
+        ir_l.truncate(CONV_MAX_IR_TAPS);
+    }
+    if ir_r.len() > CONV_MAX_IR_TAPS {
+        ir_r.truncate(CONV_MAX_IR_TAPS);
+    }
+
+    let peak = ir_response_peak(&ir_l).max(ir_response_peak(&ir_r));
+    if peak > 1.0 && peak.is_finite() {
+        let scale = 1.0 / peak;
+        for v in &mut ir_l {
+            *v *= scale;
+        }
+        for v in &mut ir_r {
+            *v *= scale;
+        }
+    }
+
+    Ok((ir_l, ir_r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,5 +468,37 @@ mod tests {
         let ir_96 = resample_ir_to_rate(&ir, 48000.0, 96000.0);
         let sum_96: f64 = ir_96.iter().sum();
         assert!((sum_96 - 1.0).abs() < 1e-3, "DC gain at 96kHz = {}", sum_96);
+    }
+
+    #[test]
+    fn test_load_ir_wav_float32_and_normalize() {
+        let tmp = std::env::temp_dir().join(format!("roo_test_ir_{}.wav", std::process::id()));
+        // 48 kHz mono 32-bit float impulse of amplitude 2.0 (+6 dB) -> should normalize peak <= 1.0
+        let samples = [2.0f32, 0.0, 0.0, 0.0];
+        let data_bytes = (samples.len() * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for s in samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&tmp, &wav).unwrap();
+
+        let (ir_l, ir_r) = load_ir_wav(&tmp.to_string_lossy(), 48_000).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(ir_l.len(), 4);
+        assert_eq!(ir_l, ir_r);
+        assert!(ir_response_peak(&ir_l) <= 1.0001);
+        assert!((ir_l[0] - 1.0).abs() < 1e-6);
     }
 }

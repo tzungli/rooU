@@ -13,7 +13,7 @@ pub enum BiquadType {
     Bandpass,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeqBand {
     #[serde(rename = "type")]
     pub filter_type: BiquadType,

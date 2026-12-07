@@ -7,8 +7,10 @@ use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
 
+use crate::convolution::{load_ir_wav, ConvolutionEngine};
 use crate::dither::{DitherType, PcmChannelDither};
 use crate::dsd::{get_dsd_rate_for_family, DsdModulator};
+use crate::peq::{PeqBand, PeqChain, PeqState};
 use crate::replaygain::AdaptiveHeadroomLimiter;
 use crate::fir::{
     bessel_i0, build_fir_phases, build_gauss_filter, polyphase_dot_product, FirFilter, PolyphaseBank,
@@ -56,6 +58,12 @@ pub struct RealtimeDspConfig {
     pub ai_use_cuda: bool,
     #[serde(default = "default_true")]
     pub adaptive_headroom: bool,
+    #[serde(default)]
+    pub peq_bands: Vec<PeqBand>,
+    #[serde(default)]
+    pub peq_pre_gain_db: f64,
+    #[serde(default)]
+    pub convolution_ir_path: Option<String>,
 }
 
 fn default_universr_steps() -> u8 {
@@ -78,6 +86,9 @@ impl Default for RealtimeDspConfig {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            peq_bands: Vec::new(),
+            peq_pre_gain_db: 0.0,
+            convolution_ir_path: None,
         }
     }
 }
@@ -797,6 +808,7 @@ pub struct RealtimeDspPipeline {
     output_rate: u32,
     dsd_rate: u32,
     headroom_gain: f64,
+    dc_block_enabled: bool,
     dc_r: f64,
     dc_norm: f64,
     dc_x_l: f64,
@@ -809,6 +821,12 @@ pub struct RealtimeDspPipeline {
     pcm_dither_l: PcmChannelDither,
     pcm_dither_r: PcmChannelDither,
     adaptive_limiter: Option<AdaptiveHeadroomLimiter>,
+    peq: Option<(PeqChain, PeqState)>,
+    convolver: Option<ConvolutionEngine>,
+    scratch_peq_l: Vec<f64>,
+    scratch_peq_r: Vec<f64>,
+    scratch_conv_l: Vec<f64>,
+    scratch_conv_r: Vec<f64>,
     pre_resampler: Option<StreamingSincResampler>,
     post_resampler: Option<StreamingSincResampler>,
     drift_resampler: Option<StreamingSincResampler>,
@@ -924,8 +942,15 @@ impl RealtimeDspPipeline {
         };
         let stage1_in_rate = if need_pre_resample { 44_100 } else { base_in };
 
+        let dither_type = if cfg.enabled {
+            cfg.dither_type
+        } else {
+            DitherType::None
+        };
+        let dc_block_enabled = cfg.enabled;
+
         let (dsd_mod, dsd_stage2_ratio, dsd_samples_per_block, s1_buf_l, s1_buf_r) = if dsd_rate > 0 {
-            let mut m = DsdModulator::new(cfg.dsd_order, &cfg.filter_name, cfg.dither_type, None);
+            let mut m = DsdModulator::new(cfg.dsd_order, &cfg.filter_name, dither_type, None);
             m.set_dsd_rate(dsd_rate);
             let s2_ratio = (dsd_rate / output_rate).max(1) as usize;
             let spb = (32_768 / s2_ratio).max(1);
@@ -940,7 +965,7 @@ impl RealtimeDspPipeline {
             (None, 0, 0, Vec::new(), Vec::new())
         };
 
-        let ai_restorer = if cfg.ai_restore_enabled {
+        let ai_restorer = if cfg.enabled && cfg.ai_restore_enabled {
             crate::ai_restore::AiAudioRestorer::new_with_options(
                 base_in,
                 cfg.ai_restore_model,
@@ -957,6 +982,28 @@ impl RealtimeDspPipeline {
         } else {
             None
         };
+        let peq = if cfg.enabled && !cfg.peq_bands.is_empty() {
+            let chain = PeqChain::new(base_in as f64, cfg.peq_pre_gain_db, &cfg.peq_bands);
+            let st = chain.create_state();
+            Some((chain, st))
+        } else {
+            None
+        };
+        let convolver = if cfg.enabled {
+            cfg.convolution_ir_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .and_then(|p| match load_ir_wav(p, base_in) {
+                    Ok((ir_l, ir_r)) => ConvolutionEngine::new(base_in as f64, &ir_l, &ir_r),
+                    Err(e) => {
+                        eprintln!("[roo-dsp] Skipping convolution IR '{}': {}", p, e);
+                        None
+                    }
+                })
+        } else {
+            None
+        };
 
         let dc_r = (-2.0 * PI * 1.5 / (base_in.max(1) as f64)).exp();
         let dc_norm = 0.5 * (1.0 + dc_r);
@@ -969,18 +1016,25 @@ impl RealtimeDspPipeline {
                 output_rate,
                 dsd_rate,
                 headroom_gain,
+                dc_block_enabled,
                 dc_r,
                 dc_norm,
                 dc_x_l: 0.0,
                 dc_y_l: 0.0,
                 dc_x_r: 0.0,
                 dc_y_r: 0.0,
-                scratch_dc_l: Vec::with_capacity(2048),
-                scratch_dc_r: Vec::with_capacity(2048),
-                dither_type: cfg.dither_type,
+                scratch_dc_l: Vec::with_capacity(if dc_block_enabled { 2048 } else { 0 }),
+                scratch_dc_r: Vec::with_capacity(if dc_block_enabled { 2048 } else { 0 }),
+                dither_type,
                 pcm_dither_l,
                 pcm_dither_r,
                 adaptive_limiter,
+                peq,
+                convolver,
+                scratch_peq_l: Vec::new(),
+                scratch_peq_r: Vec::new(),
+                scratch_conv_l: Vec::new(),
+                scratch_conv_r: Vec::new(),
                 pre_resampler,
                 post_resampler,
                 drift_resampler: None,
@@ -1049,18 +1103,25 @@ impl RealtimeDspPipeline {
             output_rate,
             dsd_rate,
             headroom_gain,
+            dc_block_enabled,
             dc_r,
             dc_norm,
             dc_x_l: 0.0,
             dc_y_l: 0.0,
             dc_x_r: 0.0,
             dc_y_r: 0.0,
-            scratch_dc_l: Vec::with_capacity(2048),
-            scratch_dc_r: Vec::with_capacity(2048),
-            dither_type: cfg.dither_type,
+            scratch_dc_l: Vec::with_capacity(if dc_block_enabled { 2048 } else { 0 }),
+            scratch_dc_r: Vec::with_capacity(if dc_block_enabled { 2048 } else { 0 }),
+            dither_type,
             pcm_dither_l,
             pcm_dither_r,
             adaptive_limiter,
+            peq,
+            convolver,
+            scratch_peq_l: Vec::new(),
+            scratch_peq_r: Vec::new(),
+            scratch_conv_l: Vec::new(),
+            scratch_conv_r: Vec::new(),
             pre_resampler,
             post_resampler,
             drift_resampler: None,
@@ -1201,6 +1262,12 @@ impl RealtimeDspPipeline {
         if let Some(lim) = self.adaptive_limiter.as_mut() {
             lim.reset();
         }
+        if let Some((chain, st)) = self.peq.as_mut() {
+            *st = chain.create_state();
+        }
+        if let Some(conv) = self.convolver.as_mut() {
+            conv.reset();
+        }
         if let Some(m) = self.dsd_mod.as_mut() {
             m.reset_state();
             self.s1_buf_l.clear();
@@ -1215,57 +1282,94 @@ impl RealtimeDspPipeline {
         if n == 0 {
             return false;
         }
-        self.scratch_dc_l.clear();
-        self.scratch_dc_r.clear();
-        self.scratch_dc_l.reserve(n);
-        self.scratch_dc_r.reserve(n);
-        let dc_r = self.dc_r;
-        let dc_norm = self.dc_norm;
-        let mut xl = self.dc_x_l;
-        let mut yl = self.dc_y_l;
-        let mut xr = self.dc_x_r;
-        let mut yr = self.dc_y_r;
-        for i in 0..n {
-            let inl = in_l[i];
-            let outl = inl - xl + dc_r * yl;
-            xl = inl;
-            yl = outl;
-            self.scratch_dc_l.push(outl * dc_norm);
+        let (dc_l, dc_r_sl): (&[f64], &[f64]) = if self.dc_block_enabled {
+            self.scratch_dc_l.clear();
+            self.scratch_dc_r.clear();
+            self.scratch_dc_l.reserve(n);
+            self.scratch_dc_r.reserve(n);
+            let dc_r = self.dc_r;
+            let dc_norm = self.dc_norm;
+            let mut xl = self.dc_x_l;
+            let mut yl = self.dc_y_l;
+            let mut xr = self.dc_x_r;
+            let mut yr = self.dc_y_r;
+            for i in 0..n {
+                let inl = in_l[i];
+                let outl = inl - xl + dc_r * yl;
+                xl = inl;
+                yl = outl;
+                self.scratch_dc_l.push(outl * dc_norm);
 
-            let inr = in_r[i];
-            let outr = inr - xr + dc_r * yr;
-            xr = inr;
-            yr = outr;
-            self.scratch_dc_r.push(outr * dc_norm);
-        }
-        self.dc_x_l = xl;
-        self.dc_y_l = yl;
-        self.dc_x_r = xr;
-        self.dc_y_r = yr;
+                let inr = in_r[i];
+                let outr = inr - xr + dc_r * yr;
+                xr = inr;
+                yr = outr;
+                self.scratch_dc_r.push(outr * dc_norm);
+            }
+            self.dc_x_l = xl;
+            self.dc_y_l = yl;
+            self.dc_x_r = xr;
+            self.dc_y_r = yr;
+            (&self.scratch_dc_l[..n], &self.scratch_dc_r[..n])
+        } else {
+            (&in_l[..n], &in_r[..n])
+        };
 
         let (ai_l, ai_r): (&[f64], &[f64]) = if let Some(ai) = self.ai_restorer.as_mut() {
             self.scratch_ai_l.clear();
             self.scratch_ai_r.clear();
-            ai.process(&self.scratch_dc_l[..n], &self.scratch_dc_r[..n], &mut self.scratch_ai_l, &mut self.scratch_ai_r);
+            ai.process(dc_l, dc_r_sl, &mut self.scratch_ai_l, &mut self.scratch_ai_r);
             if self.scratch_ai_l.is_empty() {
                 return false;
             }
             (&self.scratch_ai_l, &self.scratch_ai_r)
         } else {
-            (&self.scratch_dc_l[..n], &self.scratch_dc_r[..n])
+            (dc_l, dc_r_sl)
+        };
+
+        let (peq_l, peq_r): (&[f64], &[f64]) = if let Some((chain, st)) = self.peq.as_mut() {
+            let m = ai_l.len().min(ai_r.len());
+            self.scratch_peq_l.clear();
+            self.scratch_peq_r.clear();
+            self.scratch_peq_l.reserve(m);
+            self.scratch_peq_r.reserve(m);
+            for i in 0..m {
+                let (ol, or) = chain.process_pair(st, ai_l[i], ai_r[i]);
+                self.scratch_peq_l.push(ol);
+                self.scratch_peq_r.push(or);
+            }
+            (&self.scratch_peq_l, &self.scratch_peq_r)
+        } else {
+            (ai_l, ai_r)
+        };
+
+        let (corr_l, corr_r): (&[f64], &[f64]) = if let Some(conv) = self.convolver.as_mut() {
+            let m = peq_l.len().min(peq_r.len());
+            self.scratch_conv_l.clear();
+            self.scratch_conv_r.clear();
+            self.scratch_conv_l.reserve(m);
+            self.scratch_conv_r.reserve(m);
+            for i in 0..m {
+                let (ol, or) = conv.process_pair(peq_l[i], peq_r[i]);
+                self.scratch_conv_l.push(ol);
+                self.scratch_conv_r.push(or);
+            }
+            (&self.scratch_conv_l, &self.scratch_conv_r)
+        } else {
+            (peq_l, peq_r)
         };
 
         let resampler = self.pre_resampler.as_mut().or(self.drift_resampler.as_mut());
         let (stage_l, stage_r): (&[f64], &[f64]) = if let Some(r) = resampler {
             self.scratch_pre_l.clear();
             self.scratch_pre_r.clear();
-            r.process(ai_l, ai_r, &mut self.scratch_pre_l, &mut self.scratch_pre_r);
+            r.process(corr_l, corr_r, &mut self.scratch_pre_l, &mut self.scratch_pre_r);
             if self.scratch_pre_l.is_empty() {
                 return false;
             }
             (&self.scratch_pre_l, &self.scratch_pre_r)
         } else {
-            (ai_l, ai_r)
+            (corr_l, corr_r)
         };
 
         let use_post_dsd = into_dsd_buf && self.post_resampler.is_some();
@@ -1592,6 +1696,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert_eq!(dsp.input_rate(), 44_100);
@@ -1621,6 +1726,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
         };
         let mut dsp = RealtimeDspPipeline::new(48_000, &cfg);
         assert_eq!(dsp.input_rate(), 48_000);
@@ -1647,6 +1753,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
         };
         let mut dsp = RealtimeDspPipeline::new(48_000, &cfg);
         assert_eq!(dsp.output_rate(), 352_800);
@@ -1679,6 +1786,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert_eq!(dsp.dsd_rate(), 11_289_600);
@@ -1726,6 +1834,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert!(dsp.max_taps() >= 128);
@@ -1757,6 +1866,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
         };
         let in_sig: Vec<f64> = (0..4410)
             .map(|i| 0.3 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 44_100.0).sin())
@@ -1791,6 +1901,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert_eq!(dsp.output_rate(), 176_400);
@@ -1826,6 +1937,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
         };
         let mut fft_dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert!(fft_dsp.fft_bank.is_some());
@@ -1952,6 +2064,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
             };
             let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
             let out = dsp.process_to_pcm24(&in_l, &in_l, 1.0);
@@ -2090,6 +2203,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
             };
             let (out_rate, dsd_rate, factor, need_resamp) =
                 RealtimeDspPipeline::compute_rates(in_rate, &cfg);
@@ -2199,6 +2313,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
                 };
                 let (out_rate, dsd_rate, factor, need_resamp) =
                     RealtimeDspPipeline::compute_rates(in_rate, &cfg);
@@ -2224,6 +2339,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
         };
         let (out_44k, dsd_44k, factor_44k, resamp_44k) =
             RealtimeDspPipeline::compute_rates(44_100, &cfg_44k);
@@ -2247,6 +2363,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: true,
+            ..Default::default()
         };
         let mut dsp = RealtimeDspPipeline::new(48_000, &cfg_run);
         assert_eq!(dsp.output_rate(), 384_000);
@@ -2339,6 +2456,7 @@ mod tests {
             universr_steps: crate::ai_restore::DEFAULT_UNIVERSR_STEPS,
             ai_use_cuda: false,
             adaptive_headroom: false,
+            ..Default::default()
         };
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert!(dsp.fft_bank.is_some(), "gauss-xla should use PolyphaseFftBank");
@@ -2378,5 +2496,153 @@ mod tests {
         assert!(resp(18_000.0).abs() < 0.01);
         assert!(resp(21_000.0) < -140.0, "expected pre-Nyquist apodizing <-140 dB, got {:.2}", resp(21_000.0));
         assert!(resp(22_050.0) < -160.0, "expected Nyquist <-160 dB, got {:.2}", resp(22_050.0));
+    }
+
+    #[test]
+    fn test_bit_perfect_bypass_when_dsp_disabled() {
+        let cfg = RealtimeDspConfig {
+            enabled: false,
+            target_rate: 384_000,
+            filter_name: "sinc-m".to_string(),
+            headroom_db: -6.0,
+            dsd_mode: "dsd256".to_string(),
+            dither_type: DitherType::NoiseShaped,
+            ai_restore_enabled: true,
+            adaptive_headroom: true,
+            peq_bands: vec![PeqBand {
+                filter_type: crate::peq::BiquadType::Peaking,
+                f0: 1000.0,
+                gain_db: 6.0,
+                q: 1.0,
+            }],
+            peq_pre_gain_db: -6.0,
+            ..Default::default()
+        };
+        let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
+        assert_eq!(dsp.output_rate(), 44_100);
+        assert_eq!(dsp.dsd_rate(), 0);
+        assert!(!dsp.dc_block_enabled);
+        assert_eq!(dsp.dither_type, DitherType::None);
+        assert_eq!(dsp.headroom_gain(), 1.0);
+        assert!(dsp.peq.is_none());
+        assert!(dsp.convolver.is_none());
+        assert!(dsp.ai_restorer.is_none());
+
+        // Constant +0.5 DC offset must pass through completely unaltered bit-for-bit!
+        let in_l = [0.5_f64, -0.25, 0.0, 0.125];
+        let in_r = [-0.5_f64, 0.25, 0.0, -0.125];
+
+        let mut out24 = Vec::new();
+        dsp.process_to_pcm24_into(&in_l, &in_r, 1.0, &mut out24);
+        assert_eq!(out24.len(), 4 * 6);
+        for (idx, (&l, &r)) in in_l.iter().zip(in_r.iter()).enumerate() {
+            let b = &out24[idx * 6..idx * 6 + 6];
+            let ql = ((b[2] as i8 as i32) << 16) | ((b[1] as i32) << 8) | (b[0] as i32);
+            let qr = ((b[5] as i8 as i32) << 16) | ((b[4] as i32) << 8) | (b[3] as i32);
+            assert_eq!(ql, (l * 8_388_607.0).round() as i32);
+            assert_eq!(qr, (r * 8_388_607.0).round() as i32);
+        }
+
+        let mut out32 = Vec::new();
+        dsp.process_to_pcm32_into(&in_l, &in_r, 1.0, &mut out32);
+        assert_eq!(out32.len(), 4 * 8);
+        for (idx, (&l, &r)) in in_l.iter().zip(in_r.iter()).enumerate() {
+            let b = &out32[idx * 8..idx * 8 + 8];
+            let ql = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let qr = i32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            assert_eq!(ql, (l * 2_147_483_647.0).round() as i32);
+            assert_eq!(qr, (r * 2_147_483_647.0).round() as i32);
+        }
+    }
+
+    #[test]
+    fn test_realtime_pipeline_peq_and_convolution_wired() {
+        // 1) PEQ: +6 dB peaking boost at 1 kHz vs 0 dB pre-gain
+        let cfg_peq = RealtimeDspConfig {
+            enabled: true,
+            target_rate: 48_000,
+            filter_name: "gauss".to_string(),
+            headroom_db: 0.0,
+            dither_type: DitherType::None,
+            adaptive_headroom: false,
+            peq_bands: vec![PeqBand {
+                filter_type: crate::peq::BiquadType::Peaking,
+                f0: 1000.0,
+                gain_db: 6.0,
+                q: 1.0,
+            }],
+            peq_pre_gain_db: 0.0,
+            ..Default::default()
+        };
+        let mut dsp_peq = RealtimeDspPipeline::new(48_000, &cfg_peq);
+        assert!(dsp_peq.peq.is_some());
+
+        let sig_1k: Vec<f64> = (0..16_384)
+            .map(|i| 0.2 * (2.0 * PI * 1000.0 * i as f64 / 48_000.0).sin())
+            .collect();
+        assert!(dsp_peq.run_stage1(&sig_1k, &sig_1k, 1.0, false));
+        let rms = (dsp_peq.scratch_s1_l[8192..]
+            .iter()
+            .map(|v| v * v)
+            .sum::<f64>()
+            / 8192.0)
+            .sqrt();
+        let expected_rms = (0.2 / 2.0f64.sqrt()) * 10.0f64.powf(6.0 / 20.0);
+        assert!(
+            (rms / expected_rms - 1.0).abs() < 0.03,
+            "PEQ 1kHz +6 dB gain mismatch: rms={:.5}, expected={:.5}",
+            rms,
+            expected_rms
+        );
+
+        // 2) Convolution IR WAV wired into RealtimeDspPipeline (0.5x scaling impulse)
+        let tmp = std::env::temp_dir().join(format!("roo_rt_ir_{}.wav", std::process::id()));
+        let ir = [0.5f32, 0.0, 0.0, 0.0];
+        let data_bytes = (ir.len() * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&3u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&32u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for s in ir {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&tmp, &wav).unwrap();
+
+        let cfg_conv = RealtimeDspConfig {
+            enabled: true,
+            target_rate: 48_000,
+            filter_name: "gauss".to_string(),
+            headroom_db: 0.0,
+            dither_type: DitherType::None,
+            adaptive_headroom: false,
+            convolution_ir_path: Some(tmp.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        let mut dsp_conv = RealtimeDspPipeline::new(48_000, &cfg_conv);
+        let _ = std::fs::remove_file(&tmp);
+        assert!(dsp_conv.convolver.is_some());
+        assert!(dsp_conv.run_stage1(&sig_1k, &sig_1k, 1.0, false));
+        let conv_rms = (dsp_conv.scratch_s1_l[8192..]
+            .iter()
+            .map(|v| v * v)
+            .sum::<f64>()
+            / 8192.0)
+            .sqrt();
+        let half_rms = (0.2 / 2.0f64.sqrt()) * 0.5;
+        assert!(
+            (conv_rms / half_rms - 1.0).abs() < 0.03,
+            "Convolution 0.5x IR RMS mismatch: got={:.5}, expected={:.5}",
+            conv_rms,
+            half_rms
+        );
     }
 }
