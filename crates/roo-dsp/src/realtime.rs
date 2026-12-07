@@ -1906,8 +1906,8 @@ mod tests {
         let mut dsp = RealtimeDspPipeline::new(44_100, &cfg);
         assert_eq!(dsp.output_rate(), 176_400);
         assert!(dsp.ai_restore_active());
-        assert!(!RealtimeDspPipeline::new(96_000, &cfg).ai_restore_active());
-        assert!(!RealtimeDspPipeline::new(96_000, &cfg).ai_restore_using_gpu());
+        assert!(!RealtimeDspPipeline::new(768_000, &cfg).ai_restore_active());
+        assert!(!RealtimeDspPipeline::new(768_000, &cfg).ai_restore_using_gpu());
         let in_l: Vec<f64> = (0..16_000)
             .map(|i| {
                 let t = i as f64 / 44_100.0;

@@ -475,6 +475,7 @@ pub struct EngineSnapshot {
     pub capture_device_id: String,
     pub active_queue_index: Option<usize>,
     pub adaptive_headroom_enabled: bool,
+    pub cover_art_version: u64,
 }
 
 impl Default for EngineSnapshot {
@@ -504,8 +505,23 @@ impl Default for EngineSnapshot {
             capture_device_id: String::new(),
             active_queue_index: None,
             adaptive_headroom_enabled: true,
+            cover_art_version: 0,
         }
     }
+}
+
+fn set_current_cover_art_shared(
+    current_cover: &Arc<Mutex<(u64, Option<(Vec<u8>, &'static str)>)>>,
+    snapshot: &Arc<Mutex<EngineSnapshot>>,
+    data: Option<(Vec<u8>, &'static str)>,
+) {
+    let new_ver = {
+        let mut cov = current_cover.lock().unwrap();
+        cov.0 = cov.0.wrapping_add(1).max(1);
+        cov.1 = data;
+        cov.0
+    };
+    snapshot.lock().unwrap().cover_art_version = new_ver;
 }
 
 #[derive(Default)]
@@ -525,6 +541,7 @@ pub struct AudioEngine {
     airplay_flush_epoch: Arc<AtomicU64>,
     airplay_fixed_volume: Arc<AtomicBool>,
     airplay_cover: Arc<Mutex<Option<(u64, Vec<u8>, &'static str)>>>,
+    current_cover: Arc<Mutex<(u64, Option<(Vec<u8>, &'static str)>)>>,
     upnp: UpnpClient,
     exclusive: Arc<ExclusiveController>,
     shared: Arc<SharedOutputController>,
@@ -615,6 +632,7 @@ impl AudioEngine {
             airplay_flush_epoch: Arc::new(AtomicU64::new(0)),
             airplay_fixed_volume: Arc::new(AtomicBool::new(false)),
             airplay_cover: Arc::new(Mutex::new(None)),
+            current_cover: Arc::new(Mutex::new((0, None))),
             upnp: UpnpClient::new(),
             exclusive: Arc::new(ExclusiveController::new()),
             shared: Arc::new(SharedOutputController::new()),
@@ -782,6 +800,10 @@ impl AudioEngine {
         self.snapshot.lock().unwrap().clone()
     }
 
+    pub fn current_cover_art(&self) -> (u64, Option<(Vec<u8>, &'static str)>) {
+        self.current_cover.lock().unwrap().clone()
+    }
+
     pub fn set_volume_gain(&self, gain: f64) {
         let clamped = gain.clamp(0.0, 1.0);
         self.volume_bits.store(clamped.to_bits(), Ordering::Relaxed);
@@ -832,6 +854,7 @@ impl AudioEngine {
         snap.capture_device_id.clear();
         let was_openhome = snap.source_kind == "OpenHome 接收";
         drop(snap);
+        set_current_cover_art_shared(&self.current_cover, &self.snapshot, None);
         self.dlna_rx.update_playback_progress("STOPPED", 0.0, None);
         if notify_openhome && was_openhome {
             self.openhome_rx
@@ -1092,6 +1115,7 @@ impl AudioEngine {
         let airplay_pcm_queue = self.airplay_rx.pcm_queue();
         let airplay_flush_epoch = Arc::clone(&self.airplay_flush_epoch);
         let airplay_cover = Arc::clone(&self.airplay_cover);
+        let current_cover = Arc::clone(&self.current_cover);
         let upnp = self.upnp.clone();
         let exclusive = Arc::clone(&self.exclusive);
         let shared = Arc::clone(&self.shared);
@@ -1135,6 +1159,7 @@ impl AudioEngine {
                         &airplay_pcm_queue,
                         &airplay_flush_epoch,
                         &airplay_cover,
+                        &current_cover,
                         &upnp,
                         &exclusive,
                         &shared,
@@ -1520,6 +1545,11 @@ fn run_airplay_command_loop(
                 data,
             } => {
                 *engine.airplay_cover.lock().unwrap() = Some((session_id, data.clone(), mime));
+                set_current_cover_art_shared(
+                    &engine.current_cover,
+                    &engine.snapshot,
+                    Some((data.clone(), mime)),
+                );
                 engine.stream_server.set_cover_art(Some((data, mime)));
             }
             AirPlayRxCommand::Volume(linear) => {
@@ -2389,9 +2419,23 @@ impl<'a> UpscalePump<'a> {
     }
 }
 
+fn is_supported_image_magic(bytes: &[u8]) -> bool {
+    (bytes.len() >= 4 && bytes[0..4] == [0x89, 0x50, 0x4E, 0x47])
+        || (bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF])
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || (bytes.len() >= 4 && &bytes[0..4] == b"GIF8")
+        || (bytes.len() >= 2 && &bytes[0..2] == b"BM")
+}
+
 fn infer_image_mime(bytes: &[u8]) -> &'static str {
     if bytes.len() >= 4 && bytes[0..4] == [0x89, 0x50, 0x4E, 0x47] {
         "image/png"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"GIF8" {
+        "image/gif"
+    } else if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        "image/bmp"
     } else {
         "image/jpeg"
     }
@@ -2914,6 +2958,7 @@ fn run_upscale_worker(
     airplay_pcm_queue: &Arc<AirPlayPcmQueue>,
     airplay_flush_epoch: &Arc<AtomicU64>,
     airplay_cover: &Arc<Mutex<Option<(u64, Vec<u8>, &'static str)>>>,
+    current_cover: &Arc<Mutex<(u64, Option<(Vec<u8>, &'static str)>)>>,
     upnp: &UpnpClient,
     exclusive: &Arc<ExclusiveController>,
     shared: &Arc<SharedOutputController>,
@@ -2944,6 +2989,42 @@ fn run_upscale_worker(
         ),
         AudioSource::ExternalCapture { .. } => (None, None),
     };
+
+    set_current_cover_art_shared(current_cover, snapshot, cover_art.clone());
+    if cover_art.is_none() {
+        if let Some(url) = remote_cover_url.clone() {
+            let expected_ver = current_cover.lock().unwrap().0;
+            let client = http_client.clone();
+            let cur_cov = Arc::clone(current_cover);
+            let snap_cov = Arc::clone(snapshot);
+            runtime.spawn(async move {
+                if let Ok(Ok(resp)) =
+                    tokio::time::timeout(Duration::from_secs(4), client.get(&url).send()).await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(Ok(bytes)) =
+                            tokio::time::timeout(Duration::from_secs(4), resp.bytes()).await
+                        {
+                            if !bytes.is_empty()
+                                && bytes.len() <= 4 * 1024 * 1024
+                                && is_supported_image_magic(&bytes)
+                            {
+                                let mime = infer_image_mime(&bytes);
+                                let mut guard = cur_cov.lock().unwrap();
+                                if guard.0 == expected_ver {
+                                    guard.0 = guard.0.wrapping_add(1).max(1);
+                                    let new_ver = guard.0;
+                                    guard.1 = Some((bytes.to_vec(), mime));
+                                    drop(guard);
+                                    snap_cov.lock().unwrap().cover_art_version = new_ver;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     if let AudioSource::LocalFile { path } = source {
         if is_local_dsf_source(source) {

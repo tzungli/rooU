@@ -24,8 +24,9 @@ use audio_engine::{
 };
 use dlna_client::DlnaDevice;
 use gpui::{
-    App, Application, AssetSource, Bounds, Context, PathPromptOptions, SharedString, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, svg,
+    App, Application, AssetSource, Bounds, Context, FocusHandle, Image as GpuiImage, ImageFormat,
+    KeyDownEvent, ObjectFit, PathPromptOptions, SharedString, Window, WindowBounds,
+    WindowOptions, div, img, prelude::*, px, rgb, size, svg,
 };
 use gpu_monitor::GpuMonitor;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -93,6 +94,87 @@ fn scan_audio_folder_top_level(dir: &std::path::Path) -> Vec<PathBuf> {
         a_name.cmp(&b_name).then_with(|| a.cmp(b))
     });
     files
+}
+
+fn is_playlist_file(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("m3u" | "m3u8")
+    )
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_m3u_playlist(playlist_path: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(raw_bytes) = std::fs::read(playlist_path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&raw_bytes);
+    let content = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    let base_dir = playlist_path.parent();
+    let mut tracks = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim().trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            continue;
+        }
+
+        let resolved_str = if lower.starts_with("file://") {
+            let decoded = if let Some(rest) = line.strip_prefix("file:///") {
+                percent_decode_utf8(rest)
+            } else if let Some(rest) = line.strip_prefix("file://localhost/") {
+                percent_decode_utf8(rest)
+            } else if let Some(rest) = line.strip_prefix("file://") {
+                format!("\\\\{}", percent_decode_utf8(rest).replace('/', "\\"))
+            } else {
+                line.to_string()
+            };
+            decoded
+        } else {
+            line.to_string()
+        };
+
+        let p = PathBuf::from(&resolved_str);
+        let candidate = if p.is_absolute() {
+            p
+        } else if let Some(dir) = base_dir {
+            dir.join(p)
+        } else {
+            p
+        };
+
+        if is_supported_audio_file(&candidate) && candidate.is_file() {
+            tracks.push(candidate);
+        }
+    }
+
+    tracks
 }
 
 fn peq_preset_params(preset: &str) -> (Vec<PeqBand>, f64) {
@@ -251,6 +333,9 @@ struct RooUpscalerApp {
     dlna_devices: Vec<DlnaDevice>,
     selected_dlna_udn: String,
     dlna_scanning: bool,
+    cached_cover_version: u64,
+    cached_cover_image: Option<Arc<GpuiImage>>,
+    cover_art_hovered: bool,
 
     output_mode: OutputMode,
     dsp_enabled: bool,
@@ -268,6 +353,9 @@ struct RooUpscalerApp {
     peq_preset: String,
     convolution_ir_path: Option<String>,
     volume_pct: u8,
+    muted: bool,
+    pre_mute_volume_pct: u8,
+    focus_handle: FocusHandle,
     window_width: f32,
     window_height: f32,
 
@@ -441,6 +529,19 @@ impl RooUpscalerApp {
                             750
                         };
                         let snap_changed = next != view.snapshot;
+                        let mut cover_changed = false;
+                        if next.cover_art_version != view.cached_cover_version {
+                            let (ver, cov_opt) = view.engine.current_cover_art();
+                            view.cached_cover_version = ver;
+                            view.cached_cover_image = cov_opt.map(|(bytes, mime)| {
+                                let fmt = ImageFormat::from_mime_type(mime).unwrap_or(ImageFormat::Jpeg);
+                                Arc::new(GpuiImage::from_bytes(fmt, bytes))
+                            });
+                            if view.cached_cover_image.is_none() {
+                                view.cover_art_hovered = false;
+                            }
+                            cover_changed = true;
+                        }
                         if snap_changed {
                             if let Some(q_idx) = next.active_queue_index {
                                 if q_idx < view.play_queue.len() {
@@ -463,7 +564,12 @@ impl RooUpscalerApp {
                                 }
                             }
                         }
-                        if snap_changed || dl_changed || cuda_dl_changed || upd_changed || gpu_changed
+                        if snap_changed
+                            || cover_changed
+                            || dl_changed
+                            || cuda_dl_changed
+                            || upd_changed
+                            || gpu_changed
                         {
                             cx.notify();
                         }
@@ -493,6 +599,9 @@ impl RooUpscalerApp {
             dlna_devices: Vec::new(),
             selected_dlna_udn: initial.selected_dlna_udn,
             dlna_scanning: false,
+            cached_cover_version: 0,
+            cached_cover_image: None,
+            cover_art_hovered: false,
             output_mode: initial.output_mode,
             dsp_enabled: initial.dsp_enabled,
             ai_restore_enabled: false,
@@ -518,6 +627,9 @@ impl RooUpscalerApp {
                 .convolution_ir_path
                 .filter(|p| !p.trim().is_empty() && Path::new(p).is_file()),
             volume_pct,
+            muted: false,
+            pre_mute_volume_pct: volume_pct.max(50),
+            focus_handle: cx.focus_handle(),
             window_width: initial.window_width.clamp(800.0, 3840.0),
             window_height: initial.window_height.clamp(560.0, 2160.0),
             loaded_file: None,
@@ -713,6 +825,47 @@ impl RooUpscalerApp {
                         if tracks.is_empty() {
                             view.snapshot.status =
                                 PlaybackStatus::Error("所選資料夾第一層找不到支援的音檔".into());
+                            cx.notify();
+                        } else {
+                            view.play_queue = tracks;
+                            view.queue_index = Some(0);
+                            view.play_queue_index(0, cx);
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_playlist_file(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("選擇播放清單 (.m3u / .m3u8)".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    if !is_playlist_file(&path) {
+                        let _ = this.update(cx, |view, cx| {
+                            view.snapshot.status =
+                                PlaybackStatus::Error("僅支援載入 .m3u 或 .m3u8 播放清單".into());
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    let path_bg = path.clone();
+                    let tracks = cx
+                        .background_executor()
+                        .spawn(async move { parse_m3u_playlist(&path_bg) })
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        if tracks.is_empty() {
+                            view.snapshot.status =
+                                PlaybackStatus::Error("播放清單中找不到可用的本機音檔".into());
                             cx.notify();
                         } else {
                             view.play_queue = tracks;
@@ -1257,6 +1410,33 @@ impl RooUpscalerApp {
         }
     }
 
+    fn apply_volume(&mut self, pct: u8, cx: &mut Context<Self>) {
+        let clamped = pct.min(100);
+        self.volume_pct = clamped;
+        if clamped > 0 {
+            self.muted = false;
+            self.pre_mute_volume_pct = clamped;
+        }
+        self.engine.set_volume_gain(clamped as f64 / 100.0);
+        self.persist_settings();
+        cx.notify();
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if self.muted || self.volume_pct == 0 {
+            let restore = self.pre_mute_volume_pct.clamp(10, 100);
+            self.muted = false;
+            self.volume_pct = restore;
+            self.engine.set_volume_gain(restore as f64 / 100.0);
+        } else {
+            self.pre_mute_volume_pct = self.volume_pct.max(10);
+            self.muted = true;
+            self.engine.set_volume_gain(0.0);
+        }
+        self.persist_settings();
+        cx.notify();
+    }
+
     fn render_pill_button(
         id: impl Into<gpui::ElementId>,
         label: impl Into<SharedString>,
@@ -1273,7 +1453,7 @@ impl RooUpscalerApp {
 
         div()
             .id(id)
-            .px_3()
+            .px_2p5()
             .py_1()
             .rounded_md()
             .border_1()
@@ -1281,7 +1461,7 @@ impl RooUpscalerApp {
             .bg(bg)
             .whitespace_nowrap()
             .flex_shrink_0()
-            .text_base()
+            .text_sm()
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(fg)
             .when(!disabled, |el| {
@@ -1312,8 +1492,8 @@ impl RooUpscalerApp {
 
         div()
             .id(id)
-            .w(px(36.0))
-            .h(px(36.0))
+            .w(px(34.0))
+            .h(px(34.0))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1331,7 +1511,76 @@ impl RooUpscalerApp {
                     }
                 })
             })
-            .child(svg().path(svg_path).size(px(18.0)).text_color(icon_color))
+            .child(svg().path(svg_path).size(px(16.0)).text_color(icon_color))
+    }
+
+    fn render_primary_icon_button(
+        id: impl Into<gpui::ElementId>,
+        svg_path: &'static str,
+        active: bool,
+        disabled: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (bg, border, icon_color) = if disabled {
+            (rgb(0xf1f5f9), rgb(0xe2e8f0), rgb(0x94a3b8))
+        } else if active {
+            (rgb(0x0369a1), rgb(0x0369a1), rgb(0xffffff))
+        } else {
+            (rgb(0x0284c7), rgb(0x0284c7), rgb(0xffffff))
+        };
+
+        div()
+            .id(id)
+            .w(px(36.0))
+            .h(px(34.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .when(!disabled, |el| {
+                el.cursor_pointer().hover(|s| s.bg(rgb(0x0369a1)).border_color(rgb(0x0369a1)))
+            })
+            .child(svg().path(svg_path).size(px(16.0)).text_color(icon_color))
+    }
+
+    fn render_dsp_row(
+        label: &'static str,
+        controls: gpui::Div,
+    ) -> gpui::Div {
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_2()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(0xf1f5f9))
+            .child(
+                div()
+                    .w(px(82.0))
+                    .pt_1()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x64748b))
+                    .child(label),
+            )
+            .child(
+                controls
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1p5(),
+            )
     }
 }
 
@@ -1604,35 +1853,74 @@ impl Render for RooUpscalerApp {
 
         let mins = (snap.position_sec / 60.0).floor() as u32;
         let secs = snap.position_sec % 60.0;
-        let pos_text: SharedString = format!(
-            "{:02}:{:04.1}  |  緩衝 {} ms  |  Underruns: {}",
-            mins, secs, snap.buffered_ms, snap.underruns
-        )
-        .into();
+        let pos_text: SharedString = format!("{:02}:{:04.1}", mins, secs).into();
+        let active_playing = matches!(
+            snap.status,
+            PlaybackStatus::Playing | PlaybackStatus::Decoding
+        );
+        let is_bit_perfect_active = active_playing && !self.dsp_enabled;
+        let vol_effective_pct = if self.muted { 0 } else { self.volume_pct };
 
         let stream_port = self.engine.stream_port();
 
         div()
+            .id("root-workspace")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let key = ev.keystroke.key.as_str();
+                let mods = &ev.keystroke.modifiers;
+                if key == "space" && !mods.control && !mods.alt && !mods.shift && !mods.platform {
+                    let is_active = matches!(
+                        this.snapshot.status,
+                        PlaybackStatus::Playing | PlaybackStatus::Paused | PlaybackStatus::Decoding
+                    );
+                    if is_active {
+                        this.engine.toggle_pause();
+                        this.snapshot = this.engine.snapshot();
+                        cx.notify();
+                    } else if this.snapshot.has_source
+                        || this.loaded_file.is_some()
+                        || !this.play_queue.is_empty()
+                    {
+                        if this.loaded_file.is_none() && !this.play_queue.is_empty() {
+                            this.play_queue_index(0, cx);
+                        } else if let Some(routing) = this.build_routing() {
+                            this.engine.play_or_replay_active(routing);
+                            this.snapshot = this.engine.snapshot();
+                            cx.notify();
+                        } else {
+                            this.start_loaded_file(cx);
+                        }
+                    }
+                } else if key.eq_ignore_ascii_case("m") && !mods.control && !mods.alt && !mods.platform {
+                    this.toggle_mute(cx);
+                } else if mods.control && key == "left" {
+                    this.play_prev_in_queue(cx);
+                } else if mods.control && key == "right" {
+                    this.play_next_in_queue(cx);
+                }
+            }))
             .relative()
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(0xf8fafc))
             .text_color(rgb(0x0f172a))
-            .p_5()
-            .gap_4()
+            .p_4()
+            .gap_3()
             // Top Header (Title / Status / Receiver Controls)
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_3()
                     .px_4()
-                    .py_3()
-                    .rounded_lg()
+                    .py_2p5()
+                    .rounded_xl()
                     .bg(rgb(0xffffff))
                     .border_1()
                     .border_color(rgb(0xe2e8f0))
@@ -1641,13 +1929,13 @@ impl Render for RooUpscalerApp {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_3()
+                            .gap_2p5()
                             .flex_1()
                             .min_w_0()
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_2xl()
+                                    .text_xl()
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(0x0f172a))
                                     .child("rooUpscaler"),
@@ -1655,7 +1943,7 @@ impl Render for RooUpscalerApp {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .text_base()
+                                    .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x0284c7))
                                     .child(format_display_version(env!("CARGO_PKG_VERSION"))),
@@ -1669,7 +1957,7 @@ impl Render for RooUpscalerApp {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .text_base()
+                                    .text_xs()
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(status_fg)
                                     .child(snap.status.label()),
@@ -1687,7 +1975,7 @@ impl Render for RooUpscalerApp {
                                             .py_0p5()
                                             .rounded_sm()
                                             .bg(rgb(0xe0f2fe))
-                                            .text_base()
+                                            .text_xs()
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(rgb(0x0284c7))
                                             .child("AI"),
@@ -1714,7 +2002,7 @@ impl Render for RooUpscalerApp {
                                             .py_0p5()
                                             .rounded_sm()
                                             .bg(rgb(bg_hex))
-                                            .text_base()
+                                            .text_xs()
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(rgb(fg_hex))
                                             .child(snap.ai_backend.clone()),
@@ -1738,7 +2026,7 @@ impl Render for RooUpscalerApp {
                                             .py_0p5()
                                             .rounded_sm()
                                             .bg(rgb(0xeef2ff))
-                                            .text_base()
+                                            .text_xs()
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(rgb(0x4338ca))
                                             .child(gpu_label),
@@ -1869,100 +2157,219 @@ impl Render for RooUpscalerApp {
                             ),
                     ),
             )
-            // Signal Path Banner
+            // Signal Path Banner (Audiophile Telemetry Bar)
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
-                    .flex_wrap()
                     .items_center()
-                    .gap_5()
-                    .px_4()
-                    .py_3()
-                    .rounded_lg()
+                    .justify_between()
+                    .gap_2p5()
+                    .px_3p5()
+                    .py_2()
+                    .rounded_xl()
                     .bg(rgb(0xffffff))
                     .border_1()
                     .border_color(rgb(0xe2e8f0))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
                             .min_w_0()
-                            .max_w(px(360.0))
+                            .overflow_hidden()
                             .child(
                                 div()
-                                    .text_base()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x0284c7))
-                                    .child("1. 輸入來源"),
-                            )
-                            .child(
-                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_shrink_0()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x0f172a))
-                                    .child(input_stage_text),
+                                    .max_w(px(340.0))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_lg()
+                                    .bg(rgb(0xf8fafc))
+                                    .border_1()
+                                    .border_color(rgb(0xe2e8f0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(active_playing, |d| {
+                                                d.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(0x0284c7)))
+                                            })
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0x0284c7))
+                                                    .child("1. 輸入來源"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x0f172a))
+                                            .child(input_stage_text),
+                                    ),
+                            )
+                            .child(div().flex_shrink_0().text_base().text_color(rgb(0x94a3b8)).child("→"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_lg()
+                                    .bg(rgb(0xf8fafc))
+                                    .border_1()
+                                    .border_color(rgb(0xe2e8f0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(active_playing, |d| {
+                                                d.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(0x0284c7)))
+                                            })
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0x0284c7))
+                                                    .child("2. DSP 升頻與調變"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x0f172a))
+                                            .child(dsp_stage_text),
+                                    ),
+                            )
+                            .child(div().flex_shrink_0().text_base().text_color(rgb(0x94a3b8)).child("→"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .max_w(px(320.0))
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_lg()
+                                    .bg(rgb(0xf8fafc))
+                                    .border_1()
+                                    .border_color(rgb(0xe2e8f0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(active_playing, |d| {
+                                                d.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(0x0284c7)))
+                                            })
+                                            .child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0x0284c7))
+                                                    .child("3. 輸出目標"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x0f172a))
+                                            .child(out_stage_text),
+                                    ),
                             ),
                     )
-                    .child(div().flex_shrink_0().text_xl().text_color(rgb(0x0284c7)).child("➔"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x0284c7))
-                                    .child("2. DSP 升頻與調變"),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x0f172a))
-                                    .child(dsp_stage_text),
-                            ),
-                    )
-                    .child(div().flex_shrink_0().text_xl().text_color(rgb(0x0284c7)).child("➔"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x0284c7))
-                                    .child("3. 輸出目標"),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x0f172a))
-                                    .child(out_stage_text),
-                            ),
-                    ),
+                    .when(active_playing, |bar| {
+                        bar.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .when(is_bit_perfect_active, |b| {
+                                    b.child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(0xdcfce7))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x15803d))
+                                            .child("Bit-Perfect"),
+                                    )
+                                })
+                                .child({
+                                    let low_buf = snap.buffered_ms > 0 && snap.buffered_ms < 50;
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(if low_buf { rgb(0xfef3c7) } else { rgb(0xf1f5f9) })
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(if low_buf { rgb(0xb45309) } else { rgb(0x475569) })
+                                        .child(format!("緩衝 {} ms", snap.buffered_ms))
+                                })
+                                .when(snap.underruns > 0, |b| {
+                                    b.child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(rgb(0xfee2e2))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xb91c1c))
+                                            .child(format!("Drop {}", snap.underruns)),
+                                    )
+                                }),
+                        )
+                    }),
             )
             .when(shared_dop_warning, |el| {
                 el.child(
                     div()
+                        .flex_shrink_0()
                         .px_4()
-                        .py_2()
-                        .rounded_md()
+                        .py_1p5()
+                        .rounded_lg()
                         .bg(rgb(0xfffbeb))
                         .border_1()
                         .border_color(rgb(0xf59e0b))
-                        .text_base()
+                        .text_xs()
                         .text_color(rgb(0x92400e))
                         .child("提示：WASAPI 共用模式經由 Windows 混音器，無法傳送 DoP DSD。請切換為「WASAPI 獨占」、「DLNA 音響」，或改選 PCM 升頻目標。"),
                 )
@@ -1970,13 +2377,14 @@ impl Render for RooUpscalerApp {
             .when(dlna_dop_warning, |el| {
                 el.child(
                     div()
+                        .flex_shrink_0()
                         .px_4()
-                        .py_2()
-                        .rounded_md()
+                        .py_1p5()
+                        .rounded_lg()
                         .bg(rgb(0xfffbeb))
                         .border_1()
                         .border_color(rgb(0xf59e0b))
-                        .text_base()
+                        .text_xs()
                         .text_color(rgb(0x92400e))
                         .child("提示：DLNA 音響不支援透過 audio/wav 傳送 DoP DSD（直接播放會成為沙沙雜音）；請改選 Native DSD (DSF) 或 PCM 升頻。"),
                 )
@@ -1984,13 +2392,14 @@ impl Render for RooUpscalerApp {
             .when(native_dsd_local_notice, |el| {
                 el.child(
                     div()
+                        .flex_shrink_0()
                         .px_4()
-                        .py_2()
-                        .rounded_md()
+                        .py_1p5()
+                        .rounded_lg()
                         .bg(rgb(0xfffbeb))
                         .border_1()
                         .border_color(rgb(0xf59e0b))
-                        .text_base()
+                        .text_xs()
                         .text_color(rgb(0x92400e))
                         .child("提示：Native DSD (DSF 位元流) 僅支援輸出至「ASIO」或「DLNA 音響」；若要使用本機 Windows WASAPI 輸出，請選擇 DSD64 (DoP) 或 PCM 升頻。"),
                 )
@@ -1998,13 +2407,14 @@ impl Render for RooUpscalerApp {
             .when(dlna_dsd_undeclared_notice, |el| {
                 el.child(
                     div()
+                        .flex_shrink_0()
                         .px_4()
-                        .py_2()
-                        .rounded_md()
+                        .py_1p5()
+                        .rounded_lg()
                         .bg(rgb(0xfffbeb))
                         .border_1()
                         .border_color(rgb(0xf59e0b))
-                        .text_base()
+                        .text_xs()
                         .text_color(rgb(0x92400e))
                         .child("注意：所選 DLNA 音響未於 UPnP 宣告 audio/x-dsf 支援，播放時仍會嘗試推送；若音響無聲或出現雜音請改選 PCM 升頻。"),
                 )
@@ -2022,12 +2432,12 @@ impl Render for RooUpscalerApp {
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(360.0))
+                            .w(px(300.0))
                             .h_full()
                             .min_h_0()
-                            .gap_3()
-                            .p_4()
-                            .rounded_lg()
+                            .gap_2p5()
+                            .p_3()
+                            .rounded_xl()
                             .bg(rgb(0xffffff))
                             .border_1()
                             .border_color(rgb(0xe2e8f0))
@@ -2040,10 +2450,18 @@ impl Render for RooUpscalerApp {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_lg()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(0x0284c7))
-                                            .child("輸入來源"),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(0x0284c7)))
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(0x0f172a))
+                                                    .child("輸入來源"),
+                                            ),
                                     )
                                     .child(
                                         Self::render_pill_button(
@@ -2066,9 +2484,9 @@ impl Render for RooUpscalerApp {
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_base()
+                                            .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x334155))
+                                            .text_color(rgb(0x64748b))
                                             .child(format!(
                                                 "外部擷取裝置 ({})",
                                                 self.capture_devices.len()
@@ -2094,16 +2512,16 @@ impl Render for RooUpscalerApp {
                                     .flex_1()
                                     .min_h_0()
                                     .overflow_y_scroll()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .when(self.capture_devices.is_empty(), |el| {
                                         el.child(
                                             div()
                                                 .p_3()
-                                                .rounded_md()
+                                                .rounded_lg()
                                                 .bg(rgb(0xf8fafc))
                                                 .border_1()
                                                 .border_color(rgb(0xe2e8f0))
-                                                .text_base()
+                                                .text_sm()
                                                 .text_color(rgb(0x64748b))
                                                 .child("未偵測到輸入擷取裝置"),
                                         )
@@ -2113,6 +2531,7 @@ impl Render for RooUpscalerApp {
                                             let is_active_cap = is_playing_or_paused
                                                 && snap.capture_device_id == dev.id;
                                             let is_sel = dev.id == self.selected_capture_id;
+                                            let highlighted = is_active_cap || is_sel;
                                             let dev_clone = dev.clone();
                                             let is_vb = dev
                                                 .name
@@ -2132,73 +2551,103 @@ impl Render for RooUpscalerApp {
 
                                             div()
                                                 .id(SharedString::from(format!("cap-{}", idx)))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
                                                 .p_2()
-                                                .rounded_md()
+                                                .rounded_lg()
                                                 .border_1()
-                                                .border_color(if is_active_cap || is_sel {
-                                                    rgb(0x0284c7)
+                                                .border_color(if highlighted {
+                                                    rgb(0x7dd3fc)
                                                 } else {
                                                     rgb(0xe2e8f0)
                                                 })
-                                                .bg(if is_active_cap || is_sel {
+                                                .bg(if highlighted {
                                                     rgb(0xf0f9ff)
                                                 } else {
-                                                    rgb(0xf8fafc)
+                                                    rgb(0xffffff)
                                                 })
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(rgb(0xe0f2fe)))
+                                                .hover(|s| s.bg(rgb(0xf8fafc)).border_color(rgb(0x38bdf8)))
                                                 .child(
                                                     div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .text_base()
-                                                                .font_weight(
-                                                                    gpui::FontWeight::SEMIBOLD,
-                                                                )
-                                                                .text_color(rgb(0x0f172a))
-                                                                .child(title_str),
-                                                        )
-                                                        .when(
-                                                            is_active_cap || dev.is_loopback,
-                                                            |el| {
-                                                                el.child(
-                                                                    div()
-                                                                        .px_1p5()
-                                                                        .py_0p5()
-                                                                        .rounded_sm()
-                                                                        .bg(if is_active_cap {
-                                                                            rgb(0xdcfce7)
-                                                                        } else {
-                                                                            rgb(0xf1f5f9)
-                                                                        })
-                                                                        .text_base()
-                                                                        .text_color(if is_active_cap {
-                                                                            rgb(0x15803d)
-                                                                        } else {
-                                                                            rgb(0x475569)
-                                                                        })
-                                                                        .child(if is_active_cap {
-                                                                            "擷取中"
-                                                                        } else {
-                                                                            "Loopback"
-                                                                        }),
-                                                                )
-                                                            },
-                                                        ),
+                                                        .w(px(3.0))
+                                                        .h(px(28.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(if highlighted {
+                                                            rgb(0x0284c7)
+                                                        } else {
+                                                            rgb(0xe2e8f0)
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_base()
-                                                        .text_color(rgb(0x64748b))
-                                                        .child(format!(
-                                                            "{} Hz / {}ch / {}-bit",
-                                                            dev.sample_rate, dev.channels, dev.bits
-                                                        )),
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_1p5()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .overflow_hidden()
+                                                                        .whitespace_nowrap()
+                                                                        .text_sm()
+                                                                        .font_weight(
+                                                                            gpui::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(rgb(0x0f172a))
+                                                                        .child(title_str),
+                                                                )
+                                                                .when(
+                                                                    is_active_cap || dev.is_loopback,
+                                                                    |el| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .px_1p5()
+                                                                                .py_0p5()
+                                                                                .rounded_sm()
+                                                                                .bg(if is_active_cap {
+                                                                                    rgb(0xdcfce7)
+                                                                                } else {
+                                                                                    rgb(0xf1f5f9)
+                                                                                })
+                                                                                .text_xs()
+                                                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                .text_color(if is_active_cap {
+                                                                                    rgb(0x15803d)
+                                                                                } else {
+                                                                                    rgb(0x475569)
+                                                                                })
+                                                                                .child(if is_active_cap {
+                                                                                    "擷取中"
+                                                                                } else {
+                                                                                    "Loopback"
+                                                                                }),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(0x64748b))
+                                                                .child(format!(
+                                                                    "{} Hz / {}ch / {}-bit",
+                                                                    dev.sample_rate, dev.channels, dev.bits
+                                                                )),
+                                                        ),
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.start_capture_device(&dev_clone, cx);
@@ -2218,31 +2667,41 @@ impl Render for RooUpscalerApp {
                             .min_w_0()
                             .min_h_0()
                             .overflow_y_scroll()
-                            .gap_3()
-                            .p_4()
-                            .rounded_lg()
+                            .gap_2()
+                            .p_3p5()
+                            .rounded_xl()
                             .bg(rgb(0xffffff))
                             .border_1()
                             .border_color(rgb(0xe2e8f0))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .flex_row()
                                     .justify_between()
                                     .items_center()
+                                    .gap_2()
                                     .child(
                                         div()
-                                            .text_lg()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(rgb(0x0284c7))
-                                            .child("DSP 升頻與調變"),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(0x0284c7)))
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(rgb(0x0f172a))
+                                                    .child("DSP 升頻與調變"),
+                                            ),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap_2()
+                                            .gap_1p5()
                                             .child(
                                                 Self::render_pill_button(
                                                     "btn-ai-restore-toggle",
@@ -2265,8 +2724,6 @@ impl Render for RooUpscalerApp {
                                                     self.dsp_enabled,
                                                     false,
                                                 )
-                                                .w(px(124.0))
-                                                .text_center()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.dsp_enabled = !this.dsp_enabled;
                                                     this.restart_if_active(cx);
@@ -2295,465 +2752,503 @@ impl Render for RooUpscalerApp {
                                             }),
                                     ),
                             )
-                            .child(
+                            .child(Self::render_dsp_row(
+                                "目標格式",
+                                div().children(TargetFormat::ALL.into_iter().enumerate().map(
+                                    |(i, fmt)| {
+                                        Self::render_pill_button(
+                                            SharedString::from(format!("fmt-{}", i)),
+                                            fmt.label(),
+                                            self.target_format == fmt,
+                                            !self.dsp_enabled && fmt != TargetFormat::Native,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.target_format = fmt;
+                                            if fmt != TargetFormat::Native {
+                                                this.dsp_enabled = true;
+                                            }
+                                            this.restart_if_active(cx);
+                                        }))
+                                    },
+                                )),
+                            ))
+                            .child(Self::render_dsp_row(
+                                "升頻濾波器",
+                                div().children(self.filters.iter().enumerate().map(|(idx, f)| {
+                                    let is_sel = f.id == self.selected_filter_id;
+                                    let fid = f.id.clone();
+                                    Self::render_pill_button(
+                                        SharedString::from(format!("flt-{}", idx)),
+                                        f.label.clone(),
+                                        is_sel,
+                                        !self.dsp_enabled,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_filter_id = fid.clone();
+                                        this.restart_if_active(cx);
+                                    }))
+                                })),
+                            ))
+                            .child(Self::render_dsp_row(
+                                "Headroom",
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(div().text_base().text_color(rgb(0x475569)).child("目標取樣率 / 調變格式"))
+                                    .children([0.0f64, -1.5, -3.0, -6.0].into_iter().enumerate().map(
+                                        |(i, db)| {
+                                            Self::render_pill_button(
+                                                SharedString::from(format!("hr-{}", i)),
+                                                format!("{:.1} dB", db),
+                                                (self.headroom_db - db).abs() < 0.05,
+                                                false,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.headroom_db = db;
+                                                this.restart_if_active(cx);
+                                            }))
+                                        },
+                                    ))
                                     .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .children(TargetFormat::ALL.into_iter().enumerate().map(|(i, fmt)| {
-                                                Self::render_pill_button(
-                                                    SharedString::from(format!("fmt-{}", i)),
-                                                    fmt.label(),
-                                                    self.target_format == fmt,
-                                                    !self.dsp_enabled && fmt != TargetFormat::Native,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.target_format = fmt;
-                                                    if fmt != TargetFormat::Native {
-                                                        this.dsp_enabled = true;
-                                                    }
-                                                    this.restart_if_active(cx);
-                                                }))
-                                            })),
+                                        Self::render_pill_button(
+                                            "btn-adaptive-headroom",
+                                            "智慧餘裕",
+                                            self.adaptive_headroom,
+                                            !self.dsp_enabled,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.adaptive_headroom = !this.adaptive_headroom;
+                                            this.restart_if_active(cx);
+                                        })),
                                     ),
-                            )
-                            .child(
+                            ))
+                            .child(Self::render_dsp_row(
+                                "DSD 調變器",
+                                div().children(
+                                    [
+                                        (5u8, "5階"),
+                                        (7u8, "7階"),
+                                        (50u8, "ASDM5EC"),
+                                        (55u8, "ASDM5EC-super 512+fs"),
+                                        (78u8, "ASDM7EC-ul"),
+                                        (70u8, "ASDM7EC"),
+                                        (75u8, "ASDM7EC-super 512+fs"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(ord, lbl)| {
+                                        let dsd_active =
+                                            self.dsp_enabled && self.target_format.is_dsd();
+                                        Self::render_pill_button(
+                                            SharedString::from(format!("ord-{}", ord)),
+                                            lbl,
+                                            self.dsd_order == ord,
+                                            !dsd_active,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dsd_order = ord;
+                                            this.restart_if_active(cx);
+                                        }))
+                                    }),
+                                ),
+                            ))
+                            .child(Self::render_dsp_row(
+                                "量化抖動",
+                                div().children(
+                                    [
+                                        DitherType::Gauss,
+                                        DitherType::Tpdf,
+                                        DitherType::HpTpdf,
+                                        DitherType::NoiseShaped,
+                                        DitherType::None,
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, dt)| {
+                                        Self::render_pill_button(
+                                            SharedString::from(format!("dith-{}", i)),
+                                            Self::dither_short_label(dt),
+                                            self.dither_type == dt,
+                                            !self.dsp_enabled,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dither_type = dt;
+                                            this.restart_if_active(cx);
+                                        }))
+                                    }),
+                                ),
+                            ))
+                            .child(Self::render_dsp_row(
+                                "校正",
                                 div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_4()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().text_base().text_color(rgb(0x475569)).child("Headroom:"))
-                                            .children([0.0f64, -1.5, -3.0, -6.0].into_iter().enumerate().map(|(i, db)| {
-                                                Self::render_pill_button(
-                                                    SharedString::from(format!("hr-{}", i)),
-                                                    format!("{:.1} dB", db),
-                                                    (self.headroom_db - db).abs() < 0.05,
-                                                    false,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.headroom_db = db;
-                                                    this.restart_if_active(cx);
-                                                }))
+                                    .children(
+                                        [
+                                            ("off", "關閉"),
+                                            ("bass", "低頻 +2dB"),
+                                            ("vocal", "人聲 +1.5dB"),
+                                            ("air", "高頻延伸"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, (id, lbl))| {
+                                            Self::render_pill_button(
+                                                SharedString::from(format!("peq-{}", i)),
+                                                lbl,
+                                                self.peq_preset == id,
+                                                !self.dsp_enabled,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.peq_preset = id.to_string();
+                                                this.restart_if_active(cx);
                                             }))
-                                            .child(
-                                                Self::render_pill_button(
-                                                    "btn-adaptive-headroom",
-                                                    "智慧餘裕",
-                                                    self.adaptive_headroom,
-                                                    !self.dsp_enabled,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.adaptive_headroom = !this.adaptive_headroom;
-                                                    this.restart_if_active(cx);
-                                                })),
-                                            ),
+                                        }),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().text_base().text_color(rgb(0x475569)).child("DSD 調變器:"))
-                                            .children([
-                                                (5u8, "5階"),
-                                                (7u8, "7階"),
-                                                (50u8, "ASDM5EC"),
-                                                (55u8, "ASDM5EC-super 512+fs"),
-                                                (78u8, "ASDM7EC-ul"),
-                                                (70u8, "ASDM7EC"),
-                                                (75u8, "ASDM7EC-super 512+fs"),
-                                            ].into_iter().map(|(ord, lbl)| {
-                                                Self::render_pill_button(
-                                                    SharedString::from(format!("ord-{}", ord)),
-                                                    lbl,
-                                                    self.dsd_order == ord,
-                                                    false,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.dsd_order = ord;
-                                                    this.restart_if_active(cx);
-                                                }))
+                                    .child({
+                                        let ir_lbl = self
+                                            .convolution_ir_path
+                                            .as_deref()
+                                            .and_then(|p| Path::new(p).file_stem()?.to_str())
+                                            .map(|stem| format!("IR: {}", stem))
+                                            .unwrap_or_else(|| "載入 IR".to_string());
+                                        Self::render_pill_button(
+                                            "btn-load-ir",
+                                            ir_lbl,
+                                            self.convolution_ir_path.is_some(),
+                                            !self.dsp_enabled,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_convolution_ir_dialog(cx);
+                                        }))
+                                    })
+                                    .when(self.convolution_ir_path.is_some(), |d| {
+                                        d.child(
+                                            Self::render_pill_button(
+                                                "btn-clear-ir",
+                                                "清除 IR",
+                                                false,
+                                                !self.dsp_enabled,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.convolution_ir_path = None;
+                                                this.restart_if_active(cx);
                                             })),
-                                    )
-                                    .child(
+                                        )
+                                    }),
+                            ))
+                            .when(self.ai_restore_enabled, |panel| {
+                                panel
+                                    .child(Self::render_dsp_row(
+                                        "AI 修復模型",
                                         div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().text_base().text_color(rgb(0x475569)).child("量化抖動:"))
-                                            .children([
-                                                DitherType::Gauss,
-                                                DitherType::Tpdf,
-                                                DitherType::HpTpdf,
-                                                DitherType::NoiseShaped,
-                                                DitherType::None,
-                                            ].into_iter().enumerate().map(|(i, dt)| {
-                                                Self::render_pill_button(
-                                                    SharedString::from(format!("dith-{}", i)),
-                                                    Self::dither_short_label(dt),
-                                                    self.dither_type == dt,
-                                                    !self.dsp_enabled,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.dither_type = dt;
-                                                    this.restart_if_active(cx);
-                                                }))
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().text_base().text_color(rgb(0x475569)).child("校正:"))
-                                            .children([
-                                                ("off", "關閉"),
-                                                ("bass", "低頻 +2dB"),
-                                                ("vocal", "人聲 +1.5dB"),
-                                                ("air", "高頻延伸"),
-                                            ].into_iter().enumerate().map(|(i, (id, lbl))| {
-                                                Self::render_pill_button(
-                                                    SharedString::from(format!("peq-{}", i)),
-                                                    lbl,
-                                                    self.peq_preset == id,
-                                                    !self.dsp_enabled,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.peq_preset = id.to_string();
-                                                    this.restart_if_active(cx);
-                                                }))
-                                            }))
+                                            .children(AiRestoreModel::ALL.into_iter().enumerate().map(
+                                                |(i, m)| {
+                                                    let avail = is_ai_model_available(m);
+                                                    Self::render_pill_button(
+                                                        SharedString::from(format!("aimod-{}", i)),
+                                                        m.label(),
+                                                        self.ai_restore_model == m,
+                                                        !self.dsp_enabled || !avail,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if !this.dsp_enabled
+                                                            || !is_ai_model_available(m)
+                                                        {
+                                                            return;
+                                                        }
+                                                        this.ai_restore_model = m;
+                                                        this.restart_if_active(cx);
+                                                    }))
+                                                },
+                                            ))
                                             .child({
-                                                let ir_lbl = self
-                                                    .convolution_ir_path
-                                                    .as_deref()
-                                                    .and_then(|p| Path::new(p).file_stem()?.to_str())
-                                                    .map(|stem| format!("IR: {}", stem))
-                                                    .unwrap_or_else(|| "載入 IR".to_string());
+                                                let dl_st =
+                                                    self.model_dl_state.lock().unwrap().clone();
+                                                let any_missing = AiRestoreModel::ALL
+                                                    .into_iter()
+                                                    .any(|m| !is_ai_model_available(m));
+                                                let (lbl, active, disabled) = if dl_st.downloading {
+                                                    (
+                                                        format!("下載中 {}%", dl_st.progress_pct),
+                                                        true,
+                                                        true,
+                                                    )
+                                                } else if any_missing {
+                                                    ("下載模型".to_string(), false, false)
+                                                } else {
+                                                    ("模型已下載".to_string(), false, true)
+                                                };
                                                 Self::render_pill_button(
-                                                    "btn-load-ir",
-                                                    ir_lbl,
-                                                    self.convolution_ir_path.is_some(),
-                                                    !self.dsp_enabled,
+                                                    "btn-download-models",
+                                                    lbl,
+                                                    active,
+                                                    disabled,
                                                 )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.open_convolution_ir_dialog(cx);
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !dl_st.downloading && any_missing {
+                                                        this.start_download_missing_models(cx);
+                                                    }
                                                 }))
                                             })
-                                            .when(self.convolution_ir_path.is_some(), |d| {
-                                                d.child(
-                                                    Self::render_pill_button(
-                                                        "btn-clear-ir",
-                                                        "清除 IR",
-                                                        false,
-                                                        !self.dsp_enabled,
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.convolution_ir_path = None;
-                                                        this.restart_if_active(cx);
-                                                    })),
+                                            .child({
+                                                let cuda_dl_st =
+                                                    self.cuda_dl_state.lock().unwrap().clone();
+                                                let cuda_ready = is_cuda_runtime_available();
+                                                let (lbl, active, disabled) =
+                                                    if cuda_dl_st.downloading {
+                                                        (
+                                                            format!(
+                                                                "CUDA 下載中 {}%",
+                                                                cuda_dl_st.progress_pct
+                                                            ),
+                                                            true,
+                                                            true,
+                                                        )
+                                                    } else if !cuda_ready {
+                                                        ("下載 CUDA".to_string(), false, false)
+                                                    } else {
+                                                        ("CUDA 已就緒".to_string(), false, true)
+                                                    };
+                                                Self::render_pill_button(
+                                                    "btn-download-cuda",
+                                                    lbl,
+                                                    active,
+                                                    disabled,
                                                 )
-                                            }),
-                                    )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !cuda_dl_st.downloading && !cuda_ready {
+                                                        this.start_download_cuda_runtime(cx);
+                                                    }
+                                                }))
+                                            })
+                                            .child({
+                                                let cuda_usable = is_cuda_execution_available();
+                                                Self::render_pill_button(
+                                                    "btn-ai-cuda-toggle",
+                                                    "CUDA 運算",
+                                                    self.ai_use_cuda && cuda_usable,
+                                                    !self.dsp_enabled || !cuda_usable,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.dsp_enabled
+                                                        || !is_cuda_execution_available()
+                                                    {
+                                                        return;
+                                                    }
+                                                    this.ai_use_cuda = !this.ai_use_cuda;
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            })
+                                            .children([2u8, 4].into_iter().map(|st| {
+                                                let enabled = self.dsp_enabled
+                                                    && self.ai_restore_model.uses_universr();
+                                                Self::render_pill_button(
+                                                    SharedString::from(format!("uvstep-{}", st)),
+                                                    format!("{} 步", st),
+                                                    self.universr_steps == st,
+                                                    !enabled,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !this.dsp_enabled
+                                                        || !this.ai_restore_model.uses_universr()
+                                                    {
+                                                        return;
+                                                    }
+                                                    this.universr_steps = st;
+                                                    this.restart_if_active(cx);
+                                                }))
+                                            })),
+                                    ))
                                     .child(
                                         div()
                                             .w_full()
                                             .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(div().text_base().text_color(rgb(0x475569)).child("AI 修復模型:"))
-                                                    .children(AiRestoreModel::ALL.into_iter().enumerate().map(|(i, m)| {
-                                                        let avail = is_ai_model_available(m);
-                                                        Self::render_pill_button(
-                                                            SharedString::from(format!("aimod-{}", i)),
-                                                            m.label(),
-                                                            self.ai_restore_model == m,
-                                                            !self.dsp_enabled || !avail,
-                                                        )
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if !this.dsp_enabled || !is_ai_model_available(m) {
-                                                                return;
-                                                            }
-                                                            this.ai_restore_model = m;
-                                                            this.restart_if_active(cx);
-                                                        }))
-                                                    }))
-                                                    .child({
-                                                        let dl_st = self.model_dl_state.lock().unwrap().clone();
-                                                        let any_missing = AiRestoreModel::ALL
-                                                            .into_iter()
-                                                            .any(|m| !is_ai_model_available(m));
-                                                        let (lbl, active, disabled) = if dl_st.downloading {
-                                                            (format!("下載中 {}%", dl_st.progress_pct), true, true)
-                                                        } else if any_missing {
-                                                            ("下載模型".to_string(), false, false)
-                                                        } else {
-                                                            ("模型已下載".to_string(), false, true)
-                                                        };
-                                                        Self::render_pill_button("btn-download-models", lbl, active, disabled)
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                if !dl_st.downloading && any_missing {
-                                                                    this.start_download_missing_models(cx);
-                                                                }
-                                                            }))
-                                                    })
-                                                    .child({
-                                                        let cuda_dl_st = self.cuda_dl_state.lock().unwrap().clone();
-                                                        let cuda_ready = is_cuda_runtime_available();
-                                                        let (lbl, active, disabled) = if cuda_dl_st.downloading {
-                                                            (format!("CUDA 下載中 {}%", cuda_dl_st.progress_pct), true, true)
-                                                        } else if !cuda_ready {
-                                                            ("下載 CUDA".to_string(), false, false)
-                                                        } else {
-                                                            ("CUDA 已就緒".to_string(), false, true)
-                                                        };
-                                                        Self::render_pill_button("btn-download-cuda", lbl, active, disabled)
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                if !cuda_dl_st.downloading && !cuda_ready {
-                                                                    this.start_download_cuda_runtime(cx);
-                                                                }
-                                                            }))
-                                                    })
-                                                    .child({
-                                                        let cuda_usable = is_cuda_execution_available();
-                                                        Self::render_pill_button(
-                                                            "btn-ai-cuda-toggle",
-                                                            "CUDA 運算",
-                                                            self.ai_use_cuda && cuda_usable,
-                                                            !self.dsp_enabled || !cuda_usable,
-                                                        )
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if !this.dsp_enabled || !is_cuda_execution_available() {
-                                                                return;
-                                                            }
-                                                            this.ai_use_cuda = !this.ai_use_cuda;
-                                                            this.restart_if_active(cx);
-                                                        }))
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .flex_row()
-                                                            .flex_wrap()
-                                                            .items_center()
-                                                            .gap_2()
-                                                            .child(
-                                                                div()
-                                                                    .text_base()
-                                                                    .text_color(rgb(0x475569))
-                                                                    .child("UniverSR 步數:"),
-                                                            )
-                                                            .children([2u8, 4].into_iter().map(|st| {
-                                                                let enabled = self.dsp_enabled
-                                                                    && self.ai_restore_model.uses_universr();
-                                                                Self::render_pill_button(
-                                                                    SharedString::from(format!("uvstep-{}", st)),
-                                                                    format!("{} 步", st),
-                                                                    self.universr_steps == st,
-                                                                    !enabled,
-                                                                )
-                                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                                    if !this.dsp_enabled
-                                                                        || !this.ai_restore_model.uses_universr()
-                                                                    {
-                                                                        return;
-                                                                    }
-                                                                    this.universr_steps = st;
-                                                                    this.restart_if_active(cx);
-                                                                }))
-                                                            })),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .overflow_hidden()
-                                                    .text_xs()
-                                                    .text_color(rgb(0x64748b))
-                                                    .child(format!(
-                                                        "模型路徑: {}",
-                                                        ai_model_path_display(self.ai_restore_model)
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x334155))
-                                            .child(format!("升頻濾波器 ({})", self.filters.len())),
+                                            .pl(px(90.0))
+                                            .overflow_hidden()
+                                            .text_xs()
+                                            .text_color(rgb(0x64748b))
+                                            .child(format!(
+                                                "模型路徑: {}",
+                                                ai_model_path_display(self.ai_restore_model)
+                                            )),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .children(self.filters.iter().enumerate().map(|(idx, f)| {
-                                                let is_sel = f.id == self.selected_filter_id;
-                                                let fid = f.id.clone();
-                                                Self::render_pill_button(
-                                                    SharedString::from(format!("flt-{}", idx)),
-                                                    f.label.clone(),
-                                                    is_sel,
-                                                    !self.dsp_enabled,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.selected_filter_id = fid.clone();
-                                                    this.restart_if_active(cx);
-                                                }))
-                                            })),
-                                    ),
-                            ),
+                            }),
                     )
                     // Right Column: Output Mode & Devices (WASAPI / DLNA)
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .w(px(410.0))
+                            .w(px(340.0))
                             .h_full()
                             .min_h_0()
-                            .gap_3()
-                            .p_4()
-                            .rounded_lg()
+                            .gap_2p5()
+                            .p_3()
+                            .rounded_xl()
                             .bg(rgb(0xffffff))
                             .border_1()
                             .border_color(rgb(0xe2e8f0))
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(rgb(0x0284c7))
-                                    .child("音訊輸出"),
-                            )
-                            .child(
-                                div()
                                     .flex()
                                     .flex_row()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(
-                                        Self::render_pill_button(
-                                            "mode-exclusive",
-                                            "WASAPI 獨占",
-                                            self.output_mode == OutputMode::WasapiExclusive,
-                                            false,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.output_mode = OutputMode::WasapiExclusive;
-                                            this.restart_if_active(cx);
-                                        })),
-                                    )
-                                    .child(
-                                        Self::render_pill_button(
-                                            "mode-shared",
-                                            "WASAPI 共用",
-                                            self.output_mode == OutputMode::WasapiShared,
-                                            false,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.output_mode = OutputMode::WasapiShared;
-                                            this.restart_if_active(cx);
-                                        })),
-                                    )
-                                    .child(
-                                        Self::render_pill_button(
-                                            "mode-asio",
-                                            "ASIO",
-                                            self.output_mode == OutputMode::Asio,
-                                            false,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.output_mode = OutputMode::Asio;
-                                            this.refresh_devices(cx);
-                                            this.restart_if_active(cx);
-                                        })),
-                                    )
-                                    .child(
-                                        Self::render_pill_button(
-                                            "mode-dlna",
-                                            "DLNA 音響",
-                                            self.output_mode == OutputMode::DlnaRenderer,
-                                            false,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.output_mode = OutputMode::DlnaRenderer;
-                                            if this.dlna_devices.is_empty() && !this.dlna_scanning {
-                                                this.scan_dlna(cx);
-                                            }
-                                            this.restart_if_active(cx);
-                                        })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .justify_between()
                                     .items_center()
-                                    .gap_2()
-                                    .child(div().text_base().text_color(rgb(0x475569)).child("輸出音量"))
+                                    .gap_1p5()
+                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(rgb(0x0284c7)))
                                     .child(
                                         div()
+                                            .text_base()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(0x0f172a))
+                                            .child("音訊輸出"),
+                                    ),
+                            )
+                            // Segmented Control Output Mode Switcher
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p_1()
+                                    .rounded_lg()
+                                    .bg(rgb(0xf1f5f9))
+                                    .border_1()
+                                    .border_color(rgb(0xe2e8f0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .children([
+                                        ("mode-exclusive", "WASAPI 獨占", OutputMode::WasapiExclusive),
+                                        ("mode-shared", "WASAPI 共用", OutputMode::WasapiShared),
+                                        ("mode-asio", "ASIO", OutputMode::Asio),
+                                        ("mode-dlna", "DLNA 音響", OutputMode::DlnaRenderer),
+                                    ].into_iter().map(|(id, lbl, mode)| {
+                                        let active = self.output_mode == mode;
+                                        div()
+                                            .id(id)
+                                            .flex_1()
+                                            .py_1()
+                                            .px_1p5()
+                                            .rounded_md()
+                                            .text_center()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                rgb(0xe2e8f0)
+                                            } else {
+                                                rgb(0xf1f5f9)
+                                            })
+                                            .bg(if active {
+                                                rgb(0xffffff)
+                                            } else {
+                                                rgb(0xf1f5f9)
+                                            })
+                                            .text_color(if active {
+                                                rgb(0x0284c7)
+                                            } else {
+                                                rgb(0x475569)
+                                            })
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                if active {
+                                                    s
+                                                } else {
+                                                    s.bg(rgb(0xe2e8f0)).text_color(rgb(0x0f172a))
+                                                }
+                                            })
+                                            .child(lbl)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.output_mode = mode;
+                                                match mode {
+                                                    OutputMode::Asio => this.refresh_devices(cx),
+                                                    OutputMode::DlnaRenderer => {
+                                                        if this.dlna_devices.is_empty() && !this.dlna_scanning {
+                                                            this.scan_dlna(cx);
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                                this.restart_if_active(cx);
+                                            }))
+                                    })),
+                            )
+                            // Fine Volume Control Row
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Self::render_pill_button(
+                                            "btn-mute",
+                                            "靜音",
+                                            self.muted || self.volume_pct == 0,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_mute(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        Self::render_pill_button("btn-vol-down", "-", false, self.volume_pct == 0)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = this.volume_pct.saturating_sub(5);
+                                                this.apply_volume(next, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
                                             .flex()
                                             .flex_row()
-                                            .gap_1()
-                                            .children([100u8, 80, 50, 25].into_iter().map(|pct| {
-                                                Self::render_pill_button(
-                                                    SharedString::from(format!("vol-{}", pct)),
-                                                    format!("{}%", pct),
-                                                    self.volume_pct == pct,
-                                                    false,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.volume_pct = pct;
-                                                    this.engine.set_volume_gain(pct as f64 / 100.0);
-                                                    this.persist_settings();
-                                                    cx.notify();
-                                                }))
+                                            .items_center()
+                                            .gap_0p5()
+                                            .px_1()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgb(0xf8fafc))
+                                            .border_1()
+                                            .border_color(rgb(0xe2e8f0))
+                                            .children((1u8..=10).map(|step| {
+                                                let pct = step * 10;
+                                                let filled = !self.muted && self.volume_pct >= pct;
+                                                div()
+                                                    .id(SharedString::from(format!("vol-bar-{}", pct)))
+                                                    .flex_1()
+                                                    .h(px(10.0))
+                                                    .rounded_sm()
+                                                    .bg(if filled {
+                                                        rgb(0x0284c7)
+                                                    } else {
+                                                        rgb(0xe2e8f0)
+                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(rgb(0x38bdf8)))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.apply_volume(pct, cx);
+                                                    }))
                                             })),
+                                    )
+                                    .child(
+                                        Self::render_pill_button("btn-vol-up", "+", false, self.volume_pct >= 100 && !self.muted)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let base = if this.muted { 0 } else { this.volume_pct };
+                                                let next = base.saturating_add(5).min(100);
+                                                this.apply_volume(next, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Self::render_pill_button(
+                                            "btn-vol-100",
+                                            format!("{}%", vol_effective_pct),
+                                            vol_effective_pct == 100,
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.apply_volume(100, cx);
+                                        })),
                                     ),
                             )
                             // WASAPI devices pane
@@ -2766,12 +3261,12 @@ impl Render for RooUpscalerApp {
                                         .flex_row()
                                         .justify_between()
                                         .items_center()
-                                        .pt_1()
+                                        .pt_0p5()
                                         .child(
                                             div()
-                                                .text_base()
+                                                .text_xs()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0x334155))
+                                                .text_color(rgb(0x64748b))
                                                 .child(format!("本機 WASAPI 裝置 ({})", self.devices.len())),
                                         )
                                         .child(
@@ -2789,42 +3284,64 @@ impl Render for RooUpscalerApp {
                                         .flex_1()
                                         .min_h_0()
                                         .overflow_y_scroll()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .children(self.devices.iter().enumerate().map(|(idx, dev)| {
                                             let is_sel = dev.id == self.selected_device_id;
                                             let dev_id = dev.id.clone();
                                             div()
                                                 .id(SharedString::from(format!("dev-{}", idx)))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
                                                 .p_2()
-                                                .rounded_md()
+                                                .rounded_lg()
                                                 .border_1()
                                                 .border_color(if is_sel {
-                                                    rgb(0x0284c7)
+                                                    rgb(0x7dd3fc)
                                                 } else {
                                                     rgb(0xe2e8f0)
                                                 })
-                                                .bg(if is_sel { rgb(0xf0f9ff) } else { rgb(0xf8fafc) })
+                                                .bg(if is_sel { rgb(0xf0f9ff) } else { rgb(0xffffff) })
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(rgb(0xe0f2fe)))
+                                                .hover(|s| s.bg(rgb(0xf8fafc)).border_color(rgb(0x38bdf8)))
                                                 .child(
                                                     div()
-                                                        .text_base()
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(0x0f172a))
-                                                        .child(if dev.is_default {
-                                                            format!("★ {} (系統預設)", dev.name)
-                                                        } else {
-                                                            dev.name.clone()
-                                                        }),
+                                                        .w(px(3.0))
+                                                        .h(px(28.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(if is_sel { rgb(0x0284c7) } else { rgb(0xe2e8f0) }),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_base()
-                                                        .text_color(rgb(0x64748b))
-                                                        .child(format!(
-                                                            "Mix: {} Hz / {}ch / {}-bit",
-                                                            dev.mix_rate, dev.mix_channels, dev.mix_bits
-                                                        )),
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_sm()
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(0x0f172a))
+                                                                .child(if dev.is_default {
+                                                                    format!("★ {} (系統預設)", dev.name)
+                                                                } else {
+                                                                    dev.name.clone()
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(0x64748b))
+                                                                .child(format!(
+                                                                    "Mix: {} Hz / {}ch / {}-bit",
+                                                                    dev.mix_rate, dev.mix_channels, dev.mix_bits
+                                                                )),
+                                                        ),
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.selected_device_id = dev_id.clone();
@@ -2836,20 +3353,20 @@ impl Render for RooUpscalerApp {
                                 .child(
                                     div()
                                         .p_2()
-                                        .rounded_md()
+                                        .rounded_lg()
                                         .bg(rgb(0xf8fafc))
                                         .border_1()
                                         .border_color(rgb(0xe2e8f0))
                                         .child(
                                             div()
-                                                .text_base()
+                                                .text_xs()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x0284c7))
                                                 .child("獨占支援格式"),
                                         )
                                         .child(
                                             div()
-                                                .text_base()
+                                                .text_xs()
                                                 .text_color(rgb(0x475569))
                                                 .child(supported_rates_text),
                                         ),
@@ -2863,12 +3380,12 @@ impl Render for RooUpscalerApp {
                                         .flex_row()
                                         .justify_between()
                                         .items_center()
-                                        .pt_1()
+                                        .pt_0p5()
                                         .child(
                                             div()
-                                                .text_base()
+                                                .text_xs()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0x334155))
+                                                .text_color(rgb(0x64748b))
                                                 .child(format!("本機 ASIO 裝置 ({})", self.asio_devices.len())),
                                         )
                                         .child(
@@ -2876,7 +3393,7 @@ impl Render for RooUpscalerApp {
                                                 .flex()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap_2()
+                                                .gap_1p5()
                                                 .child(
                                                     Self::render_pill_button(
                                                         "btn-asio-panel",
@@ -2922,16 +3439,16 @@ impl Render for RooUpscalerApp {
                                         .flex_1()
                                         .min_h_0()
                                         .overflow_y_scroll()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .when(self.asio_devices.is_empty(), |el| {
                                             el.child(
                                                 div()
                                                     .p_3()
-                                                    .rounded_md()
+                                                    .rounded_lg()
                                                     .bg(rgb(0xf8fafc))
                                                     .border_1()
                                                     .border_color(rgb(0xe2e8f0))
-                                                    .text_base()
+                                                    .text_sm()
                                                     .text_color(rgb(0x64748b))
                                                     .child("尚未偵測到 Windows ASIO 驅動程式"),
                                             )
@@ -2941,29 +3458,51 @@ impl Render for RooUpscalerApp {
                                             let drv_id = drv.id.clone();
                                             div()
                                                 .id(SharedString::from(format!("asio-dev-{}", idx)))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
                                                 .p_2()
-                                                .rounded_md()
+                                                .rounded_lg()
                                                 .border_1()
                                                 .border_color(if is_sel {
-                                                    rgb(0x0284c7)
+                                                    rgb(0x7dd3fc)
                                                 } else {
                                                     rgb(0xe2e8f0)
                                                 })
-                                                .bg(if is_sel { rgb(0xf0f9ff) } else { rgb(0xf8fafc) })
+                                                .bg(if is_sel { rgb(0xf0f9ff) } else { rgb(0xffffff) })
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(rgb(0xe0f2fe)))
+                                                .hover(|s| s.bg(rgb(0xf8fafc)).border_color(rgb(0x38bdf8)))
                                                 .child(
                                                     div()
-                                                        .text_base()
+                                                        .w(px(3.0))
+                                                        .h(px(20.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(if is_sel { rgb(0x0284c7) } else { rgb(0xe2e8f0) }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_sm()
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(rgb(0x0f172a))
                                                         .child(drv.name.clone()),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_sm()
-                                                        .text_color(rgb(0x64748b))
-                                                        .child(drv.id.clone()),
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded_sm()
+                                                        .bg(if is_sel { rgb(0xe0f2fe) } else { rgb(0xf1f5f9) })
+                                                        .text_xs()
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(if is_sel { rgb(0x0369a1) } else { rgb(0x475569) })
+                                                        .child("ASIO"),
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.selected_asio_id = drv_id.clone();
@@ -2980,12 +3519,12 @@ impl Render for RooUpscalerApp {
                                         .flex_row()
                                         .justify_between()
                                         .items_center()
-                                        .pt_1()
+                                        .pt_0p5()
                                         .child(
                                             div()
-                                                .text_base()
+                                                .text_xs()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0x334155))
+                                                .text_color(rgb(0x64748b))
                                                 .child(format!("區網 DLNA 音響 ({})", self.dlna_devices.len())),
                                         )
                                         .child(
@@ -2995,8 +3534,6 @@ impl Render for RooUpscalerApp {
                                                 self.dlna_scanning,
                                                 self.dlna_scanning,
                                             )
-                                            .w(px(156.0))
-                                            .text_center()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.scan_dlna(cx);
                                             })),
@@ -3010,16 +3547,16 @@ impl Render for RooUpscalerApp {
                                         .flex_1()
                                         .min_h_0()
                                         .overflow_y_scroll()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .when(self.dlna_devices.is_empty(), |el| {
                                             el.child(
                                                 div()
                                                     .p_3()
-                                                    .rounded_md()
+                                                    .rounded_lg()
                                                     .bg(rgb(0xf8fafc))
                                                     .border_1()
                                                     .border_color(rgb(0xe2e8f0))
-                                                    .text_base()
+                                                    .text_sm()
                                                     .text_color(rgb(0x64748b))
                                                     .child(if self.dlna_scanning {
                                                         "掃描中..."
@@ -3040,59 +3577,85 @@ impl Render for RooUpscalerApp {
                                             };
                                             div()
                                                 .id(SharedString::from(format!("dlna-{}", idx)))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
                                                 .p_2()
-                                                .rounded_md()
+                                                .rounded_lg()
                                                 .border_1()
                                                 .border_color(if is_sel {
-                                                    rgb(0x0284c7)
+                                                    rgb(0x7dd3fc)
                                                 } else {
                                                     rgb(0xe2e8f0)
                                                 })
-                                                .bg(if is_sel { rgb(0xf0f9ff) } else { rgb(0xf8fafc) })
+                                                .bg(if is_sel { rgb(0xf0f9ff) } else { rgb(0xffffff) })
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(rgb(0xe0f2fe)))
+                                                .hover(|s| s.bg(rgb(0xf8fafc)).border_color(rgb(0x38bdf8)))
                                                 .child(
                                                     div()
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .text_base()
-                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(0x0f172a))
-                                                                .child(dev.name.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .px_1p5()
-                                                                .py_0p5()
-                                                                .rounded_sm()
-                                                                .bg(if dev.supports_dsd {
-                                                                    rgb(0xdcfce7)
-                                                                } else {
-                                                                    rgb(0xf1f5f9)
-                                                                })
-                                                                .text_base()
-                                                                .text_color(if dev.supports_dsd {
-                                                                    rgb(0x15803d)
-                                                                } else {
-                                                                    rgb(0x475569)
-                                                                })
-                                                                .child(if dev.supports_dsd {
-                                                                    "DSD/PCM"
-                                                                } else {
-                                                                    "PCM"
-                                                                }),
-                                                        ),
+                                                        .w(px(3.0))
+                                                        .h(px(28.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(if is_sel { rgb(0x0284c7) } else { rgb(0xe2e8f0) }),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_base()
-                                                        .text_color(rgb(0x64748b))
-                                                        .child(subtitle),
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .gap_1p5()
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .overflow_hidden()
+                                                                        .whitespace_nowrap()
+                                                                        .text_sm()
+                                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                        .text_color(rgb(0x0f172a))
+                                                                        .child(dev.name.clone()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .px_1p5()
+                                                                        .py_0p5()
+                                                                        .rounded_sm()
+                                                                        .bg(if dev.supports_dsd {
+                                                                            rgb(0xdcfce7)
+                                                                        } else {
+                                                                            rgb(0xf1f5f9)
+                                                                        })
+                                                                        .text_xs()
+                                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                                        .text_color(if dev.supports_dsd {
+                                                                            rgb(0x15803d)
+                                                                        } else {
+                                                                            rgb(0x475569)
+                                                                        })
+                                                                        .child(if dev.supports_dsd {
+                                                                            "DSD/PCM"
+                                                                        } else {
+                                                                            "PCM"
+                                                                        }),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(rgb(0x64748b))
+                                                                .child(subtitle),
+                                                        ),
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.selected_dlna_udn = udn.clone();
@@ -3103,20 +3666,20 @@ impl Render for RooUpscalerApp {
                                 .child(
                                     div()
                                         .p_2()
-                                        .rounded_md()
+                                        .rounded_lg()
                                         .bg(rgb(0xf8fafc))
                                         .border_1()
                                         .border_color(rgb(0xe2e8f0))
                                         .child(
                                             div()
-                                                .text_base()
+                                                .text_xs()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(rgb(0x0284c7))
                                                 .child(format!("HTTP 串流伺服器 (Port {})", stream_port)),
                                         )
                                         .child(
                                             div()
-                                                .text_base()
+                                                .text_xs()
                                                 .text_color(rgb(0x475569))
                                                 .child(if snap.stream_url.is_empty() {
                                                     "待命".to_string()
@@ -3132,14 +3695,15 @@ impl Render for RooUpscalerApp {
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_3()
                     .px_4()
-                    .py_3()
-                    .rounded_lg()
+                    .py_2p5()
+                    .rounded_xl()
                     .bg(rgb(0xffffff))
                     .border_1()
                     .border_color(rgb(0xe2e8f0))
@@ -3147,15 +3711,75 @@ impl Render for RooUpscalerApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2p5()
+                            .when(self.cached_cover_image.is_some(), |el| {
+                                if let Some(ref cover) = self.cached_cover_image {
+                                    el.child(
+                                        div()
+                                            .id("cover-art-thumb")
+                                            .w(px(34.0))
+                                            .h(px(34.0))
+                                            .flex_shrink_0()
+                                            .rounded_md()
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(rgb(0xe2e8f0))
+                                            .bg(rgb(0xf8fafc))
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(rgb(0x0284c7)))
+                                            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                                                if this.cover_art_hovered != *hovered {
+                                                    this.cover_art_hovered = *hovered;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(img(cover.clone()).size_full().object_fit(ObjectFit::Cover)),
+                                    )
+                                } else {
+                                    el
+                                }
+                            })
                             .child(
                                 div()
-                                    .w_full()
+                                    .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
-                                    .text_base()
-                                    .text_color(rgb(0x64748b))
-                                    .child(format!("來源：{}    |    {}", snap.file_name, pos_text)),
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(0x0f172a))
+                                    .child(snap.file_name.clone()),
+                            )
+                            .when(!snap.source_kind.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0xf1f5f9))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(0x475569))
+                                        .child(snap.source_kind.clone()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgb(0xf8fafc))
+                                    .border_1()
+                                    .border_color(rgb(0xe2e8f0))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0284c7))
+                                    .child(pos_text),
                             ),
                     )
                     .child(
@@ -3185,7 +3809,7 @@ impl Render for RooUpscalerApp {
                                         })),
                                     )
                                     .child(
-                                        Self::render_icon_button(
+                                        Self::render_primary_icon_button(
                                             "btn-play",
                                             "icons/play.svg",
                                             matches!(snap.status, PlaybackStatus::Playing),
@@ -3255,14 +3879,14 @@ impl Render for RooUpscalerApp {
                                 div()
                                     .id("btn-open-file")
                                     .px_3()
-                                    .py_2()
+                                    .py_1p5()
                                     .rounded_md()
                                     .bg(rgb(0x0284c7))
                                     .hover(|s| s.bg(rgb(0x0369a1)))
                                     .cursor_pointer()
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
-                                    .text_base()
+                                    .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(rgb(0xffffff))
                                     .child("開啟音檔資料夾")
@@ -3284,6 +3908,33 @@ impl Render for RooUpscalerApp {
                             ),
                     ),
             )
+            .when(self.cover_art_hovered && self.cached_cover_image.is_some(), |el| {
+                if let Some(ref cover) = self.cached_cover_image {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom(px(82.0))
+                            .left(px(20.0))
+                            .p_2()
+                            .rounded_xl()
+                            .bg(rgb(0xffffff))
+                            .border_1()
+                            .border_color(rgb(0xcbd5e1))
+                            .shadow_lg()
+                            .child(
+                                div()
+                                    .w(px(220.0))
+                                    .h(px(220.0))
+                                    .rounded_lg()
+                                    .overflow_hidden()
+                                    .bg(rgb(0xf8fafc))
+                                    .child(img(cover.clone()).size_full().object_fit(ObjectFit::Contain)),
+                            ),
+                    )
+                } else {
+                    el
+                }
+            })
             .when(self.show_queue_panel, |el| {
                 el.child(
                     div()
@@ -3319,6 +3970,17 @@ impl Render for RooUpscalerApp {
                                         .flex_row()
                                         .items_center()
                                         .gap_1p5()
+                                        .child(
+                                            Self::render_pill_button(
+                                                "btn-queue-load-m3u",
+                                                "載入清單",
+                                                false,
+                                                false,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_playlist_file(cx);
+                                            })),
+                                        )
                                         .child(
                                             Self::render_pill_button(
                                                 "btn-queue-clear",
@@ -3615,6 +4277,61 @@ mod tests {
             b"MZ-custom"
         );
         assert!(!dest.join("README.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_parse_m3u_and_m3u8_playlists() {
+        let unique = format!(
+            "roo_upscaler_m3u_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let t1 = root.join("01 first.flac");
+        let t2 = sub.join("測試音軌.wav");
+        let t3 = root.join("03_dsd.dsf");
+        let ignored_txt = root.join("readme.txt");
+        std::fs::write(&t1, b"").unwrap();
+        std::fs::write(&t2, b"").unwrap();
+        std::fs::write(&t3, b"").unwrap();
+        std::fs::write(&ignored_txt, b"").unwrap();
+
+        let t2_uri = format!(
+            "file:///{}",
+            t2.to_string_lossy()
+                .replace('\\', "/")
+                .replace("測試音軌", "%E6%B8%AC%E8%A9%A6%E9%9F%B3%E8%BB%8C")
+        );
+
+        let m3u8_content = format!(
+            "\u{FEFF}#EXTM3U\r\n#EXTINF:240,Track 1\r\n01 first.flac\r\n\r\n# comment\r\n{}\r\n{}\r\nhttp://example.com/stream.flac\r\nmissing.flac\r\nreadme.txt\r\n",
+            t2_uri,
+            t3.to_string_lossy()
+        );
+        let m3u8_path = root.join("album.m3u8");
+        let m3u_path = root.join("album.m3u");
+        std::fs::write(&m3u8_path, m3u8_content.as_bytes()).unwrap();
+        std::fs::write(&m3u_path, m3u8_content.as_bytes()).unwrap();
+
+        assert!(is_playlist_file(&m3u8_path));
+        assert!(is_playlist_file(&m3u_path));
+        assert!(!is_playlist_file(&t1));
+
+        let parsed8 = parse_m3u_playlist(&m3u8_path);
+        let parsed = parse_m3u_playlist(&m3u_path);
+        assert_eq!(parsed8, parsed);
+        assert_eq!(parsed8.len(), 3);
+        assert_eq!(parsed8[0].file_name().unwrap(), "01 first.flac");
+        assert_eq!(parsed8[1].file_name().unwrap(), "測試音軌.wav");
+        assert_eq!(parsed8[2].file_name().unwrap(), "03_dsd.dsf");
 
         let _ = std::fs::remove_dir_all(&root);
     }

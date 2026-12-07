@@ -450,7 +450,7 @@ mod tests {
 
         // 5. Registry checks
         let list = REGISTRY.list();
-        assert_eq!(list.len(), 9);
+        assert_eq!(list.len(), 10);
         let ids: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -460,6 +460,7 @@ mod tests {
                 "smooth-linear",
                 "smooth-min",
                 "gauss-long",
+                "gauss-xla",
                 "poly-ext2",
                 "poly-ext3",
                 "sinc-m",

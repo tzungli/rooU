@@ -3845,7 +3845,8 @@ mod tests {
 
     #[test]
     fn test_ai_restorer_preserves_lowband_and_extends_highband() {
-        assert!(AiAudioRestorer::new(96_000).is_none());
+        assert!(AiAudioRestorer::new(768_000).is_none());
+        assert!(AiAudioRestorer::new(96_000).is_some());
         let mut restorer = AiAudioRestorer::new(44_100).expect("44.1kHz AI restorer");
         for j in 0..restorer.overlap {
             let sum = restorer.win[j] + restorer.win[restorer.hop_in + j];
