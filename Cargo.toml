@@ -34,6 +34,7 @@ windows = { version = "0.58", features = [
     "implement",
     "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",
@@ -53,6 +54,10 @@ raw-window-handle = "0.6"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 strip = "symbols"
+
+[profile.release.package.roo-dsp]
+opt-level = 3
+codegen-units = 1

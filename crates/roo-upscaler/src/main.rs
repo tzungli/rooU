@@ -7,12 +7,15 @@ mod dlna_client;
 mod dlna_receiver;
 mod gpu_monitor;
 mod http_source;
+mod lyrics;
 mod openhome_receiver;
 mod settings;
+mod spotify_receiver;
 mod stream_server;
 mod tray;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -41,6 +44,7 @@ use roo_output::{
     parse_process_loopback_pid, AsioDriverInfo, CaptureAudioDevice, ProbeResult, RenderAudioDevice,
 };
 use settings::{load_settings, save_settings, AppSettings};
+use spotify_receiver::find_soloist_binary;
 use tray::{activate_existing_instance, try_acquire_single_instance, TrayController};
 
 const PLAY_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000000" d="M8.5 5.14v13.72a1 1 0 0 0 1.54.84l10.29-6.86a1 1 0 0 0 0-1.68L10.04 4.3A1 1 0 0 0 8.5 5.14z"/></svg>"##;
@@ -49,6 +53,7 @@ const STOP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 const PREV_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000000" d="M6 5h2.2v14H6V5zm3.6 7 10 6.8V5.2L9.6 12z"/></svg>"##;
 const NEXT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000000" d="M15.8 5H18v14h-2.2V5zm-1.4 7-10 6.8V5.2l10 6.8z"/></svg>"##;
 const QUEUE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4" y="5.5" width="16" height="2.4" rx="1.2" fill="#000000"/><rect x="4" y="10.8" width="16" height="2.4" rx="1.2" fill="#000000"/><rect x="4" y="16.1" width="16" height="2.4" rx="1.2" fill="#000000"/></svg>"##;
+const CLOSE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#000000" d="M6.4 5 12 10.6 17.6 5 19 6.4 13.4 12 19 17.6 17.6 19 12 13.4 6.4 19 5 17.6 10.6 12 5 6.4 6.4 5z"/></svg>"##;
 
 fn is_supported_audio_file(path: &std::path::Path) -> bool {
     matches!(
@@ -224,6 +229,7 @@ impl AssetSource for EmbeddedAssets {
             "icons/prev.svg" => Some(PREV_SVG),
             "icons/next.svg" => Some(NEXT_SVG),
             "icons/queue.svg" => Some(QUEUE_SVG),
+            "icons/close.svg" => Some(CLOSE_SVG),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))
@@ -237,6 +243,7 @@ impl AssetSource for EmbeddedAssets {
             "icons/prev.svg".into(),
             "icons/next.svg".into(),
             "icons/queue.svg".into(),
+            "icons/close.svg".into(),
         ])
     }
 }
@@ -301,21 +308,28 @@ fn sanitize_release_url(url: &str) -> &str {
     }
 }
 
-fn open_release_page(url: &str) {
-    let target = sanitize_release_url(url);
+const SPOTIFY_SOLOIST_DOCS_URL: &str =
+    "https://developer.spotify.com/personal/documentation/soloist";
+
+fn open_external_url(url: &str) {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", target])
+            .args(["/C", "start", "", url])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
+}
+
+fn open_release_page(url: &str) {
+    let target = sanitize_release_url(url);
+    open_external_url(target);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,6 +361,10 @@ struct RooUpscalerApp {
     cached_cover_version: u64,
     cached_cover_image: Option<Arc<GpuiImage>>,
     cover_art_hovered: bool,
+    lyrics_query: Option<lyrics::LyricQuery>,
+    lyrics_lines: Vec<lyrics::LyricLine>,
+    lyrics_cache: HashMap<lyrics::LyricQuery, Option<Vec<lyrics::LyricLine>>>,
+    lyrics_result: Arc<Mutex<Option<(lyrics::LyricQuery, Option<Vec<lyrics::LyricLine>>)>>>,
 
     output_mode: OutputMode,
     dsp_enabled: bool,
@@ -388,6 +406,14 @@ struct RooUpscalerApp {
     gpu_monitor: GpuMonitor,
     last_gpu_pct: Option<u8>,
     last_cpu_pct: Option<u8>,
+    spotify_soloist_path: Option<String>,
+    spotify_api_key: String,
+    spotify_device_name: String,
+    mute_default_on_app_capture: bool,
+    pending_spotify_autostart: bool,
+    show_spotify_dialog: bool,
+    spotify_key_input_focused: bool,
+    spotify_dialog_error: Option<String>,
 }
 
 impl RooUpscalerApp {
@@ -574,6 +600,15 @@ impl RooUpscalerApp {
                             let finished_naturally =
                                 was_active && matches!(next.status, PlaybackStatus::Stopped);
                             view.snapshot = next;
+                            if matches!(
+                                view.snapshot.status,
+                                PlaybackStatus::Playing
+                                    | PlaybackStatus::Decoding
+                                    | PlaybackStatus::Paused
+                            ) && !view.snapshot.capture_device_id.is_empty()
+                            {
+                                view.selected_capture_id = view.snapshot.capture_device_id.clone();
+                            }
                             if finished_naturally && view.queue_auto_advance_armed {
                                 if let Some(idx) = view.queue_index {
                                     if idx + 1 < view.play_queue.len() {
@@ -586,8 +621,67 @@ impl RooUpscalerApp {
                                 }
                             }
                         }
+                        let mut lyrics_changed = false;
+                        if let Some((done_q, done_lines)) =
+                            view.lyrics_result.lock().unwrap().take()
+                        {
+                            if view.lyrics_cache.len() >= 128 {
+                                view.lyrics_cache.clear();
+                            }
+                            view.lyrics_cache.insert(done_q.clone(), done_lines.clone());
+                            if view.lyrics_query.as_ref() == Some(&done_q) {
+                                view.lyrics_lines = done_lines.unwrap_or_default();
+                                lyrics_changed = true;
+                            }
+                        }
+
+                        let desired_lyrics_query = if matches!(
+                            view.snapshot.status,
+                            PlaybackStatus::Playing
+                                | PlaybackStatus::Paused
+                                | PlaybackStatus::Decoding
+                        ) && !view.snapshot.track_title.trim().is_empty()
+                        {
+                            let local_path = if view.snapshot.source_kind == "本機檔案" {
+                                view.snapshot
+                                    .active_queue_index
+                                    .and_then(|idx| view.play_queue.get(idx).cloned())
+                                    .or_else(|| view.loaded_file.clone())
+                            } else {
+                                None
+                            };
+                            let q = lyrics::LyricQuery {
+                                title: view.snapshot.track_title.clone(),
+                                artist: view.snapshot.track_artist.clone(),
+                                album: view.snapshot.track_album.clone(),
+                                duration_sec: view.snapshot.track_duration_sec,
+                                local_path,
+                            };
+                            if q.is_valid() { Some(q) } else { None }
+                        } else {
+                            None
+                        };
+
+                        if desired_lyrics_query != view.lyrics_query {
+                            view.lyrics_query = desired_lyrics_query.clone();
+                            view.lyrics_lines.clear();
+                            lyrics_changed = true;
+                            if let Some(q) = desired_lyrics_query {
+                                if let Some(cached) = view.lyrics_cache.get(&q) {
+                                    view.lyrics_lines = cached.clone().unwrap_or_default();
+                                } else {
+                                    let out_slot = view.lyrics_result.clone();
+                                    std::thread::spawn(move || {
+                                        let fetched = lyrics::fetch_synced_lyrics(&q);
+                                        *out_slot.lock().unwrap() = Some((q, fetched));
+                                    });
+                                }
+                            }
+                        }
+
                         if snap_changed
                             || cover_changed
+                            || lyrics_changed
                             || dl_changed
                             || cuda_dl_changed
                             || upd_changed
@@ -627,13 +721,23 @@ impl RooUpscalerApp {
             cached_cover_version: 0,
             cached_cover_image: None,
             cover_art_hovered: false,
+            lyrics_query: None,
+            lyrics_lines: Vec::new(),
+            lyrics_cache: HashMap::new(),
+            lyrics_result: Arc::new(Mutex::new(None)),
             output_mode: initial.output_mode,
             dsp_enabled: initial.dsp_enabled,
             ai_restore_enabled: false,
             ai_restore_model: initial.ai_restore_model,
             universr_steps: normalize_universr_steps(initial.universr_steps),
             ai_use_cuda: initial.ai_use_cuda && is_cuda_execution_available(),
-            target_format: initial.target_format,
+            target_format: if dsd_order == 79
+                && initial.target_format == TargetFormat::Dsd512Native
+            {
+                TargetFormat::Dsd256Native
+            } else {
+                initial.target_format
+            },
             selected_filter_id,
             headroom_db,
             dsd_order,
@@ -675,8 +779,25 @@ impl RooUpscalerApp {
             gpu_monitor: GpuMonitor::start(),
             last_gpu_pct: None,
             last_cpu_pct: None,
+            spotify_soloist_path: initial
+                .spotify_soloist_path
+                .filter(|p| !p.trim().is_empty() && Path::new(p).is_file()),
+            spotify_api_key: initial.spotify_api_key,
+            spotify_device_name: if initial.spotify_device_name.trim().is_empty() {
+                "rooUpscaler".to_string()
+            } else {
+                initial.spotify_device_name
+            },
+            mute_default_on_app_capture: initial.mute_default_on_app_capture,
+            pending_spotify_autostart: initial.spotify_rx_enabled,
+            show_spotify_dialog: false,
+            spotify_key_input_focused: false,
+            spotify_dialog_error: None,
         };
         app.sync_routing();
+        if app.output_mode != OutputMode::DlnaRenderer {
+            app.maybe_autostart_spotify();
+        }
         app.scan_dlna(cx);
         app.start_check_update(true, cx);
         app
@@ -707,6 +828,11 @@ impl RooUpscalerApp {
             airplay_fixed_volume: snap.airplay_fixed_volume,
             dlna_rx_enabled: snap.dlna_rx_enabled,
             openhome_rx_enabled: snap.openhome_rx_enabled,
+            spotify_rx_enabled: snap.spotify_rx_enabled,
+            spotify_soloist_path: self.spotify_soloist_path.clone(),
+            spotify_api_key: self.spotify_api_key.clone(),
+            spotify_device_name: self.spotify_device_name.clone(),
+            mute_default_on_app_capture: self.mute_default_on_app_capture,
             peq_preset: self.peq_preset.clone(),
             convolution_ir_path: self.convolution_ir_path.clone(),
             close_to_tray: self.close_to_tray,
@@ -1337,12 +1463,18 @@ impl RooUpscalerApp {
     }
 
     fn start_capture_device(&mut self, dev: &CaptureAudioDevice, cx: &mut Context<Self>) {
+        if parse_process_loopback_pid(&dev.id).is_some() {
+            self.enforce_non_wasapi_output_mode();
+        }
         let Some(routing) = self.build_routing() else {
             self.snapshot.status =
                 PlaybackStatus::Error("尚未選擇區網 DLNA 音響，請先掃描並點選裝置".into());
             cx.notify();
             return;
         };
+        if self.is_spotify_capture_active() && self.snapshot.capture_device_id != dev.id {
+            self.engine.spotify_control("pause");
+        }
         self.selected_capture_id = dev.id.clone();
         self.queue_auto_advance_armed = false;
         self.persist_settings();
@@ -1384,6 +1516,136 @@ impl RooUpscalerApp {
         }
     }
 
+    fn is_spotify_capture_active(&self) -> bool {
+        self.snapshot
+            .spotify_rx_pid
+            .is_some_and(|p| self.snapshot.capture_device_id == format!("process:{}", p))
+    }
+
+    fn selected_capture_process(&self) -> Option<CaptureAudioDevice> {
+        if self.capture_tab != CaptureSourceTab::Processes {
+            return None;
+        }
+        self.capture_processes
+            .iter()
+            .find(|d| d.id == self.selected_capture_id)
+            .cloned()
+    }
+
+    fn is_wasapi_disallowed(&self) -> bool {
+        self.snapshot.spotify_rx_enabled
+            || parse_process_loopback_pid(&self.snapshot.capture_device_id).is_some()
+            || self.capture_tab == CaptureSourceTab::Processes
+    }
+
+    fn enforce_non_wasapi_output_mode(&mut self) {
+        if matches!(
+            self.output_mode,
+            OutputMode::WasapiExclusive | OutputMode::WasapiShared
+        ) {
+            self.output_mode = if !self.asio_devices.is_empty() {
+                OutputMode::Asio
+            } else {
+                OutputMode::DlnaRenderer
+            };
+            self.sync_routing();
+            self.persist_settings();
+        }
+    }
+
+    fn maybe_autostart_spotify(&mut self) {
+        if !self.pending_spotify_autostart {
+            return;
+        }
+        self.pending_spotify_autostart = false;
+        self.enforce_non_wasapi_output_mode();
+        if let Some(bin_path) = find_soloist_binary(self.spotify_soloist_path.as_deref()) {
+            let _ = self.engine.set_spotify_receiver_enabled(
+                true,
+                Some(&bin_path),
+                &self.spotify_api_key,
+                &self.spotify_device_name,
+            );
+            self.snapshot = self.engine.snapshot();
+        }
+    }
+
+    fn open_spotify_dialog(&mut self, cx: &mut Context<Self>) {
+        self.spotify_dialog_error = None;
+        self.show_spotify_dialog = true;
+        self.spotify_key_input_focused = false;
+        cx.notify();
+    }
+
+    fn browse_spotify_soloist_path(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("選擇 Spotify Soloist 執行檔 (soloist.exe)".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |view, cx| {
+                        if !path.is_file() {
+                            view.spotify_dialog_error =
+                                Some("所選路徑不是有效的執行檔".to_string());
+                        } else {
+                            view.spotify_soloist_path = Some(path.to_string_lossy().to_string());
+                            view.spotify_dialog_error = None;
+                            view.persist_settings();
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_spotify_from_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.spotify_rx_enabled {
+            let _ = self.engine.set_spotify_receiver_enabled(false, None, "", "");
+            self.snapshot = self.engine.snapshot();
+            self.spotify_dialog_error = None;
+            self.persist_settings();
+            cx.notify();
+            return;
+        }
+
+        let Some(bin_path) = find_soloist_binary(self.spotify_soloist_path.as_deref()) else {
+            self.spotify_dialog_error =
+                Some("請先選擇有效的 soloist.exe 執行檔位置".to_string());
+            cx.notify();
+            return;
+        };
+
+        let path_str = bin_path.to_string_lossy().to_string();
+        self.enforce_non_wasapi_output_mode();
+        match self.engine.set_spotify_receiver_enabled(
+            true,
+            Some(&bin_path),
+            &self.spotify_api_key,
+            &self.spotify_device_name,
+        ) {
+            Ok(()) => {
+                self.spotify_soloist_path = Some(path_str);
+                self.snapshot = self.engine.snapshot();
+                self.spotify_dialog_error = None;
+                self.show_spotify_dialog = false;
+                self.spotify_key_input_focused = false;
+                self.persist_settings();
+            }
+            Err(e) => {
+                self.snapshot = self.engine.snapshot();
+                self.spotify_dialog_error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
     fn scan_dlna(&mut self, cx: &mut Context<Self>) {
         if self.dlna_scanning {
             return;
@@ -1411,6 +1673,7 @@ impl RooUpscalerApp {
                 }
                 view.dlna_scanning = false;
                 view.sync_routing();
+                view.maybe_autostart_spotify();
                 cx.notify();
             });
         })
@@ -1699,17 +1962,27 @@ impl Render for RooUpscalerApp {
             _ => (rgb(0xf1f5f9), rgb(0x475569)),
         };
 
+        let source_kind_label = if self.is_spotify_capture_active() {
+            "SPOTIFY CONNECT".to_string()
+        } else {
+            snap.source_kind.clone()
+        };
+
         let input_stage_text: SharedString = if snap.input_rate > 0 {
             if !snap.file_name.is_empty() && snap.file_name != "尚未載入音檔" {
                 format!("{} @ {}", snap.file_name, Self::format_rate_khz(snap.input_rate))
             } else {
-                format!("{} @ {}", snap.source_kind, Self::format_rate_khz(snap.input_rate))
+                format!(
+                    "{} @ {}",
+                    source_kind_label,
+                    Self::format_rate_khz(snap.input_rate)
+                )
             }
         } else if snap.has_source
             && !snap.file_name.is_empty()
             && snap.file_name != "尚未載入音檔"
         {
-            format!("{}：{}", snap.source_kind, snap.file_name)
+            format!("{}：{}", source_kind_label, snap.file_name)
         } else if let Some(cap) = self
             .capture_devices
             .iter()
@@ -1730,6 +2003,9 @@ impl Render for RooUpscalerApp {
             }
             if snap.openhome_rx_enabled {
                 rx_names.push("OpenHome");
+            }
+            if snap.spotify_rx_enabled {
+                rx_names.push("Spotify");
             }
             if rx_names.is_empty() {
                 "—".to_string()
@@ -1809,8 +2085,8 @@ impl Render for RooUpscalerApp {
             OutputMode::DlnaRenderer => {
                 let target_name = selected_dlna
                     .as_ref()
-                    .map(|d| d.name.as_str())
-                    .unwrap_or("未選擇裝置");
+                    .map(|d| d.display_name())
+                    .unwrap_or_else(|| "未選擇裝置".to_string());
                 if snap.dsd_rate > 0 && self.target_format.is_native_dsd() {
                     format!(
                         "DLNA ({}) @ {} (Native DSF)",
@@ -1943,6 +2219,17 @@ impl Render for RooUpscalerApp {
             && self.target_format.is_native_dsd()
             && selected_dlna.as_ref().is_some_and(|d| !d.supports_dsd);
 
+        let active_lyric: Option<(String, Option<String>)> = if matches!(
+            snap.status,
+            PlaybackStatus::Playing | PlaybackStatus::Paused
+        ) {
+            lyrics::current_and_next_lyric(&self.lyrics_lines, snap.position_sec)
+                .map(|(cur, next)| (cur.to_string(), next.map(|s| s.to_string())))
+        } else {
+            None
+        };
+        let has_active_lyric = active_lyric.is_some();
+
         let total_secs = snap.position_sec.max(0.0).floor() as u64;
         let mins = total_secs / 60;
         let secs = total_secs % 60;
@@ -1962,6 +2249,44 @@ impl Render for RooUpscalerApp {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let key = ev.keystroke.key.as_str();
                 let mods = &ev.keystroke.modifiers;
+                if this.show_spotify_dialog {
+                    if key == "escape" {
+                        this.show_spotify_dialog = false;
+                        this.spotify_key_input_focused = false;
+                        cx.notify();
+                    } else if this.spotify_key_input_focused {
+                        if (mods.control || mods.platform) && key.eq_ignore_ascii_case("v") {
+                            if let Some(text) =
+                                cx.read_from_clipboard().and_then(|item| item.text())
+                            {
+                                let clean: String =
+                                    text.chars().filter(|c| !c.is_control()).collect();
+                                this.spotify_api_key.push_str(clean.trim());
+                                this.persist_settings();
+                                cx.notify();
+                            }
+                        } else if key == "backspace" {
+                            this.spotify_api_key.pop();
+                            this.persist_settings();
+                            cx.notify();
+                        } else if key == "enter" {
+                            if !this.snapshot.spotify_rx_enabled {
+                                this.toggle_spotify_from_dialog(cx);
+                            }
+                        } else if !mods.control && !mods.alt && !mods.platform {
+                            if let Some(ch) = ev.keystroke.key_char.as_deref() {
+                                let clean: String =
+                                    ch.chars().filter(|c| !c.is_control()).collect();
+                                if !clean.is_empty() {
+                                    this.spotify_api_key.push_str(&clean);
+                                    this.persist_settings();
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 if key == "space" && !mods.control && !mods.alt && !mods.shift && !mods.platform {
                     let is_active = matches!(
                         this.snapshot.status,
@@ -1971,6 +2296,8 @@ impl Render for RooUpscalerApp {
                         this.engine.toggle_pause();
                         this.snapshot = this.engine.snapshot();
                         cx.notify();
+                    } else if let Some(proc_dev) = this.selected_capture_process() {
+                        this.start_capture_device(&proc_dev, cx);
                     } else if this.snapshot.has_source
                         || this.loaded_file.is_some()
                         || !this.play_queue.is_empty()
@@ -2236,6 +2563,17 @@ impl Render for RooUpscalerApp {
                                     cx.notify();
                                 })),
                             )
+                            .child(
+                                Self::render_pill_button(
+                                    "btn-spotify-rx",
+                                    "SPOTIFY CONNECT",
+                                    snap.spotify_rx_enabled,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_spotify_dialog(cx);
+                                })),
+                            )
                             .when(snap.airplay_rx_enabled, |d| {
                                 d.child(
                                     Self::render_pill_button(
@@ -2304,13 +2642,8 @@ impl Render for RooUpscalerApp {
                                     .flex_col()
                                     .flex_shrink_0()
                                     .min_w_0()
-                                    .max_w(px(340.0))
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_lg()
-                                    .bg(rgb(0xf8fafc))
-                                    .border_1()
-                                    .border_color(rgb(0xe2e8f0))
+                                    .px_1()
+                                    .py_0p5()
                                     .child(
                                         div()
                                             .flex()
@@ -2332,7 +2665,6 @@ impl Render for RooUpscalerApp {
                                     .child(
                                         div()
                                             .min_w_0()
-                                            .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -2345,14 +2677,10 @@ impl Render for RooUpscalerApp {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .flex_1()
+                                    .flex_shrink_0()
                                     .min_w_0()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_lg()
-                                    .bg(rgb(0xf8fafc))
-                                    .border_1()
-                                    .border_color(rgb(0xe2e8f0))
+                                    .px_1()
+                                    .py_0p5()
                                     .child(
                                         div()
                                             .flex()
@@ -2374,7 +2702,6 @@ impl Render for RooUpscalerApp {
                                     .child(
                                         div()
                                             .min_w_0()
-                                            .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -2389,13 +2716,8 @@ impl Render for RooUpscalerApp {
                                     .flex_col()
                                     .flex_shrink_0()
                                     .min_w_0()
-                                    .max_w(px(320.0))
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_lg()
-                                    .bg(rgb(0xf8fafc))
-                                    .border_1()
-                                    .border_color(rgb(0xe2e8f0))
+                                    .px_1()
+                                    .py_0p5()
                                     .child(
                                         div()
                                             .flex()
@@ -2417,7 +2739,6 @@ impl Render for RooUpscalerApp {
                                     .child(
                                         div()
                                             .min_w_0()
-                                            .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -2599,59 +2920,188 @@ impl Render for RooUpscalerApp {
                                         })),
                                     ),
                             )
+                            // Segmented Control: Devices / Applications (matches Output Mode style)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p_1()
+                                    .rounded_lg()
+                                    .bg(rgb(0xf1f5f9))
+                                    .border_1()
+                                    .border_color(rgb(0xe2e8f0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child({
+                                        let active = self.capture_tab == CaptureSourceTab::Devices;
+                                        div()
+                                            .id("tab-cap-devices")
+                                            .flex_1()
+                                            .py_1()
+                                            .px_2()
+                                            .rounded_md()
+                                            .text_center()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                rgb(0xe2e8f0)
+                                            } else {
+                                                rgb(0xf1f5f9)
+                                            })
+                                            .bg(if active {
+                                                rgb(0xffffff)
+                                            } else {
+                                                rgb(0xf1f5f9)
+                                            })
+                                            .text_color(if active {
+                                                rgb(0x0284c7)
+                                            } else {
+                                                rgb(0x475569)
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.capture_tab = CaptureSourceTab::Devices;
+                                                cx.notify();
+                                            }))
+                                            .child(format!("裝置 ({})", self.capture_devices.len()))
+                                    })
+                                    .child({
+                                        let active =
+                                            self.capture_tab == CaptureSourceTab::Processes;
+                                        div()
+                                            .id("tab-cap-processes")
+                                            .flex_1()
+                                            .py_1()
+                                            .px_2()
+                                            .rounded_md()
+                                            .text_center()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .border_1()
+                                            .border_color(if active {
+                                                rgb(0xe2e8f0)
+                                            } else {
+                                                rgb(0xf1f5f9)
+                                            })
+                                            .bg(if active {
+                                                rgb(0xffffff)
+                                            } else {
+                                                rgb(0xf1f5f9)
+                                            })
+                                            .text_color(if active {
+                                                rgb(0x0284c7)
+                                            } else {
+                                                rgb(0x475569)
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.capture_tab = CaptureSourceTab::Processes;
+                                                this.enforce_non_wasapi_output_mode();
+                                                this.refresh_capture_devices(cx);
+                                            }))
+                                            .child(format!(
+                                                "應用程式 ({})",
+                                                self.capture_processes.len()
+                                            ))
+                                    }),
+                            )
+                            // Compact utility toolbar
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .justify_between()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .child(
                                         div()
+                                            .id("btn-mute-default-app")
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap_1()
+                                            .gap_1p5()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(if self.mute_default_on_app_capture {
+                                                rgb(0xbae6fd)
+                                            } else {
+                                                rgb(0xe2e8f0)
+                                            })
+                                            .bg(if self.mute_default_on_app_capture {
+                                                rgb(0xf0f9ff)
+                                            } else {
+                                                rgb(0xffffff)
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(rgb(0x38bdf8)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this.mute_default_on_app_capture;
+                                                this.mute_default_on_app_capture = next;
+                                                this.engine.set_mute_default_on_app_capture(next);
+                                                this.persist_settings();
+                                                cx.notify();
+                                            }))
                                             .child(
-                                                Self::render_pill_button(
-                                                    "tab-cap-devices",
-                                                    format!("裝置 ({})", self.capture_devices.len()),
-                                                    self.capture_tab == CaptureSourceTab::Devices,
-                                                    false,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.capture_tab = CaptureSourceTab::Devices;
-                                                    cx.notify();
-                                                })),
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(if self.mute_default_on_app_capture {
+                                                        rgb(0x0284c7)
+                                                    } else {
+                                                        rgb(0xcbd5e1)
+                                                    }),
                                             )
                                             .child(
-                                                Self::render_pill_button(
-                                                    "tab-cap-processes",
-                                                    format!(
-                                                        "應用程式 ({})",
-                                                        self.capture_processes.len()
-                                                    ),
-                                                    self.capture_tab
-                                                        == CaptureSourceTab::Processes,
-                                                    false,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.capture_tab =
-                                                        CaptureSourceTab::Processes;
-                                                    this.refresh_capture_devices(cx);
-                                                })),
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(
+                                                        if self.mute_default_on_app_capture {
+                                                            rgb(0x0369a1)
+                                                        } else {
+                                                            rgb(0x64748b)
+                                                        },
+                                                    )
+                                                    .child("預設裝置靜音"),
                                             ),
                                     )
                                     .child(
-                                        Self::render_pill_button(
-                                            "btn-refresh-capture",
-                                            "重新掃描",
-                                            false,
-                                            false,
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.refresh_capture_devices(cx);
-                                        })),
+                                        div()
+                                            .id("btn-refresh-capture")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(rgb(0xe2e8f0))
+                                            .bg(rgb(0xffffff))
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(0x475569))
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(rgb(0xf8fafc))
+                                                    .border_color(rgb(0x94a3b8))
+                                                    .text_color(rgb(0x0f172a))
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_capture_devices(cx);
+                                            }))
+                                            .child("重新掃描"),
                                     ),
                             )
                             .child({
@@ -2684,12 +3134,21 @@ impl Render for RooUpscalerApp {
                                                 .child(empty_text),
                                         )
                                     })
-                                    .children(active_items.iter().enumerate().map(
+                                    .children({
+                                        let has_active_cap_in_list = is_playing_or_paused
+                                            && active_items
+                                                .iter()
+                                                .any(|d| d.id == snap.capture_device_id);
+                                        active_items.iter().enumerate().map(
                                         |(idx, dev)| {
                                             let is_active_cap = is_playing_or_paused
                                                 && snap.capture_device_id == dev.id;
                                             let is_sel = dev.id == self.selected_capture_id;
-                                            let highlighted = is_active_cap || is_sel;
+                                            let highlighted = if has_active_cap_in_list {
+                                                is_active_cap
+                                            } else {
+                                                is_sel
+                                            };
                                             let dev_clone = dev.clone();
                                             let proc_pid = parse_process_loopback_pid(&dev.id);
                                             let is_vb = dev
@@ -2828,10 +3287,37 @@ impl Render for RooUpscalerApp {
                                                         ),
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.start_capture_device(&dev_clone, cx);
+                                                    if parse_process_loopback_pid(&dev_clone.id)
+                                                        .is_some()
+                                                    {
+                                                        let is_capturing_now = matches!(
+                                                            this.snapshot.status,
+                                                            PlaybackStatus::Playing
+                                                                | PlaybackStatus::Decoding
+                                                                | PlaybackStatus::Paused
+                                                        ) && !this
+                                                            .snapshot
+                                                            .capture_device_id
+                                                            .is_empty();
+                                                        if is_capturing_now
+                                                            && this.snapshot.capture_device_id
+                                                                != dev_clone.id
+                                                        {
+                                                            this.start_capture_device(
+                                                                &dev_clone, cx,
+                                                            );
+                                                        } else {
+                                                            this.selected_capture_id =
+                                                                dev_clone.id.clone();
+                                                            this.persist_settings();
+                                                            cx.notify();
+                                                        }
+                                                    } else {
+                                                        this.start_capture_device(&dev_clone, cx);
+                                                    }
                                                 }))
                                         },
-                                    ))
+                                    ).collect::<Vec<_>>()})
                             }),
                     )
                     // Middle Column: DSP Upsampling, Modulator, Filter Buttons
@@ -2934,19 +3420,26 @@ impl Render for RooUpscalerApp {
                                 "目標格式",
                                 div().children(TargetFormat::ALL.into_iter().enumerate().map(
                                     |(i, fmt)| {
+                                        let blocked_by_trellis = self.dsd_order == 79
+                                            && fmt == TargetFormat::Dsd512Native;
+                                        let is_disabled = (!self.dsp_enabled
+                                            && fmt != TargetFormat::Native)
+                                            || blocked_by_trellis;
                                         Self::render_pill_button(
                                             SharedString::from(format!("fmt-{}", i)),
                                             fmt.label(),
                                             self.target_format == fmt,
-                                            !self.dsp_enabled && fmt != TargetFormat::Native,
+                                            is_disabled,
                                         )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.target_format = fmt;
-                                            if fmt != TargetFormat::Native {
-                                                this.dsp_enabled = true;
-                                            }
-                                            this.restart_if_active(cx);
-                                        }))
+                                        .when(!blocked_by_trellis, |btn| {
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.target_format = fmt;
+                                                if fmt != TargetFormat::Native {
+                                                    this.dsp_enabled = true;
+                                                }
+                                                this.restart_if_active(cx);
+                                            }))
+                                        })
                                     },
                                 )),
                             ))
@@ -3022,6 +3515,11 @@ impl Render for RooUpscalerApp {
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dsd_order = ord;
+                                            if ord == 79
+                                                && this.target_format == TargetFormat::Dsd512Native
+                                            {
+                                                this.target_format = TargetFormat::Dsd256Native;
+                                            }
                                             this.restart_if_active(cx);
                                         }))
                                     }),
@@ -3297,6 +3795,12 @@ impl Render for RooUpscalerApp {
                                         ("mode-dlna", "DLNA 音響", OutputMode::DlnaRenderer),
                                     ].into_iter().map(|(id, lbl, mode)| {
                                         let active = self.output_mode == mode;
+                                        let disabled = self.is_wasapi_disallowed()
+                                            && matches!(
+                                                mode,
+                                                OutputMode::WasapiExclusive
+                                                    | OutputMode::WasapiShared
+                                            );
                                         div()
                                             .id(id)
                                             .flex_1()
@@ -3306,49 +3810,59 @@ impl Render for RooUpscalerApp {
                                             .text_center()
                                             .whitespace_nowrap()
                                             .text_xs()
-                                            .font_weight(if active {
+                                            .font_weight(if active && !disabled {
                                                 gpui::FontWeight::SEMIBOLD
                                             } else {
                                                 gpui::FontWeight::MEDIUM
                                             })
                                             .border_1()
-                                            .border_color(if active {
+                                            .border_color(if active && !disabled {
                                                 rgb(0xe2e8f0)
                                             } else {
                                                 rgb(0xf1f5f9)
                                             })
-                                            .bg(if active {
+                                            .bg(if active && !disabled {
                                                 rgb(0xffffff)
                                             } else {
                                                 rgb(0xf1f5f9)
                                             })
-                                            .text_color(if active {
+                                            .text_color(if disabled {
+                                                rgb(0x94a3b8)
+                                            } else if active {
                                                 rgb(0x0284c7)
                                             } else {
                                                 rgb(0x475569)
                                             })
-                                            .cursor_pointer()
-                                            .hover(move |s| {
-                                                if active {
-                                                    s
-                                                } else {
-                                                    s.bg(rgb(0xe2e8f0)).text_color(rgb(0x0f172a))
-                                                }
+                                            .when(disabled, |d| d.opacity(0.55))
+                                            .when(!disabled, |d| {
+                                                d.cursor_pointer()
+                                                    .hover(move |s| {
+                                                        if active {
+                                                            s
+                                                        } else {
+                                                            s.bg(rgb(0xe2e8f0))
+                                                                .text_color(rgb(0x0f172a))
+                                                        }
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.output_mode = mode;
+                                                        match mode {
+                                                            OutputMode::Asio => {
+                                                                this.refresh_devices(cx)
+                                                            }
+                                                            OutputMode::DlnaRenderer => {
+                                                                if this.dlna_devices.is_empty()
+                                                                    && !this.dlna_scanning
+                                                                {
+                                                                    this.scan_dlna(cx);
+                                                                }
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                        this.restart_if_active(cx);
+                                                    }))
                                             })
                                             .child(lbl)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.output_mode = mode;
-                                                match mode {
-                                                    OutputMode::Asio => this.refresh_devices(cx),
-                                                    OutputMode::DlnaRenderer => {
-                                                        if this.dlna_devices.is_empty() && !this.dlna_scanning {
-                                                            this.scan_dlna(cx);
-                                                        }
-                                                    }
-                                                    _ => {}
-                                                }
-                                                this.restart_if_active(cx);
-                                            }))
                                     })),
                             )
                             // Fine Volume Control Row
@@ -3802,7 +4316,7 @@ impl Render for RooUpscalerApp {
                                                                         .text_sm()
                                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                                         .text_color(rgb(0x0f172a))
-                                                                        .child(dev.name.clone()),
+                                                                        .child(dev.display_name()),
                                                                 )
                                                                 .child(
                                                                     div()
@@ -3938,7 +4452,8 @@ impl Render for RooUpscalerApp {
                             })
                             .child(
                                 div()
-                                    .flex_1()
+                                    .when(has_active_lyric, |el| el.max_w(px(260.0)).flex_shrink_0())
+                                    .when(!has_active_lyric, |el| el.flex_1())
                                     .min_w_0()
                                     .overflow_hidden()
                                     .whitespace_nowrap()
@@ -3947,7 +4462,45 @@ impl Render for RooUpscalerApp {
                                     .text_color(rgb(0x0f172a))
                                     .child(snap.file_name.clone()),
                             )
-                            .when(!snap.source_kind.is_empty(), |el| {
+                            .when_some(active_lyric, |el, (cur_line, next_line)| {
+                                el.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px_3()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .overflow_hidden()
+                                        .when(!cur_line.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .max_w_full()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(15.0))
+                                                    .line_height(px(18.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0x0284c7))
+                                                    .child(cur_line),
+                                            )
+                                        })
+                                        .when_some(next_line, |col, nxt| {
+                                            col.child(
+                                                div()
+                                                    .max_w_full()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(12.0))
+                                                    .line_height(px(15.0))
+                                                    .text_color(rgb(0x94a3b8))
+                                                    .child(nxt),
+                                            )
+                                        }),
+                                )
+                            })
+                            .when(!source_kind_label.is_empty(), |el| {
                                 el.child(
                                     div()
                                         .flex_shrink_0()
@@ -3958,7 +4511,7 @@ impl Render for RooUpscalerApp {
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(rgb(0x475569))
-                                        .child(snap.source_kind.clone()),
+                                        .child(source_kind_label.clone()),
                                 )
                             })
                             .child(
@@ -3996,10 +4549,15 @@ impl Render for RooUpscalerApp {
                                             "btn-prev",
                                             "icons/prev.svg",
                                             false,
-                                            self.queue_index.is_none_or(|i| i == 0),
+                                            self.queue_index.is_none_or(|i| i == 0)
+                                                && !self.is_spotify_capture_active(),
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.play_prev_in_queue(cx);
+                                            if this.is_spotify_capture_active() {
+                                                this.engine.spotify_control("prev");
+                                            } else {
+                                                this.play_prev_in_queue(cx);
+                                            }
                                         })),
                                     )
                                     .child(
@@ -4009,10 +4567,19 @@ impl Render for RooUpscalerApp {
                                             matches!(snap.status, PlaybackStatus::Playing),
                                             !snap.has_source
                                                 && self.loaded_file.is_none()
-                                                && self.play_queue.is_empty(),
+                                                && self.play_queue.is_empty()
+                                                && self.selected_capture_process().is_none(),
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.loaded_file.is_none() && !this.play_queue.is_empty() {
+                                            if this.is_spotify_capture_active() {
+                                                this.engine.spotify_control("play");
+                                            }
+                                            if let Some(proc_dev) = this.selected_capture_process()
+                                            {
+                                                this.start_capture_device(&proc_dev, cx);
+                                            } else if this.loaded_file.is_none()
+                                                && !this.play_queue.is_empty()
+                                            {
                                                 this.play_queue_index(0, cx);
                                             } else {
                                                 if let Some(idx) = this.queue_index {
@@ -4037,6 +4604,17 @@ impl Render for RooUpscalerApp {
                                             !is_playing_or_paused,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.is_spotify_capture_active() {
+                                                let cmd = if matches!(
+                                                    this.snapshot.status,
+                                                    PlaybackStatus::Paused
+                                                ) {
+                                                    "play"
+                                                } else {
+                                                    "pause"
+                                                };
+                                                this.engine.spotify_control(cmd);
+                                            }
                                             this.engine.toggle_pause();
                                             this.snapshot = this.engine.snapshot();
                                             cx.notify();
@@ -4062,10 +4640,15 @@ impl Render for RooUpscalerApp {
                                             "icons/next.svg",
                                             false,
                                             self.queue_index
-                                                .is_none_or(|i| i + 1 >= self.play_queue.len()),
+                                                .is_none_or(|i| i + 1 >= self.play_queue.len())
+                                                && !self.is_spotify_capture_active(),
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.play_next_in_queue(cx);
+                                            if this.is_spotify_capture_active() {
+                                                this.engine.spotify_control("next");
+                                            } else {
+                                                this.play_next_in_queue(cx);
+                                            }
                                         })),
                                     ),
                             )
@@ -4373,6 +4956,316 @@ impl Render for RooUpscalerApp {
                         ),
                 )
             })
+            .when(self.show_spotify_dialog, |el| {
+                let path_display = self
+                    .spotify_soloist_path
+                    .clone()
+                    .or_else(|| {
+                        find_soloist_binary(None).map(|p| p.to_string_lossy().to_string())
+                    })
+                    .unwrap_or_else(|| "未設定".to_string());
+                let key_display = if self.spotify_api_key.is_empty() {
+                    "點擊輸入或貼上 API KEY".to_string()
+                } else {
+                    self.spotify_api_key.clone()
+                };
+                el.child(
+                    div()
+                        .id("spotify-dialog-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::rgba(0x0f172a66))
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.show_spotify_dialog = false;
+                                this.spotify_key_input_focused = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("spotify-dialog-card")
+                                .w(px(480.0))
+                                .p_4()
+                                .rounded_xl()
+                                .bg(rgb(0xffffff))
+                                .border_1()
+                                .border_color(rgb(0xcbd5e1))
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .on_any_mouse_down(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(0x0284c7)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_weight(gpui::FontWeight::BOLD)
+                                                        .text_color(rgb(0x0f172a))
+                                                        .child("SPOTIFY CONNECT"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-spotify-dlg-close")
+                                                .w(px(28.0))
+                                                .h(px(28.0))
+                                                .rounded_md()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0xf1f5f9)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.show_spotify_dialog = false;
+                                                    this.spotify_key_input_focused = false;
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .path("icons/close.svg")
+                                                        .size(px(14.0))
+                                                        .text_color(rgb(0x64748b)),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x475569))
+                                                .child("soloist.exe 位置"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .rounded_md()
+                                                        .bg(rgb(0xf8fafc))
+                                                        .border_1()
+                                                        .border_color(rgb(0xe2e8f0))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x0f172a))
+                                                        .child(path_display),
+                                                )
+                                                .child(
+                                                    Self::render_pill_button(
+                                                        "btn-spotify-browse",
+                                                        "瀏覽",
+                                                        false,
+                                                        false,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.browse_spotify_soloist_path(cx);
+                                                    })),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x475569))
+                                                .child("API KEY"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .id("input-spotify-api-key")
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .rounded_md()
+                                                        .bg(rgb(0xffffff))
+                                                        .border_1()
+                                                        .border_color(
+                                                            if self.spotify_key_input_focused {
+                                                                rgb(0x0284c7)
+                                                            } else {
+                                                                rgb(0xcbd5e1)
+                                                            },
+                                                        )
+                                                        .cursor_text()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_xs()
+                                                        .text_color(if self.spotify_api_key.is_empty() {
+                                                            rgb(0x94a3b8)
+                                                        } else {
+                                                            rgb(0x0f172a)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.spotify_key_input_focused =
+                                                                    true;
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(key_display),
+                                                )
+                                                .child(
+                                                    Self::render_pill_button(
+                                                        "btn-spotify-paste-key",
+                                                        "貼上",
+                                                        false,
+                                                        false,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some(text) = cx
+                                                            .read_from_clipboard()
+                                                            .and_then(|item| item.text())
+                                                        {
+                                                            let clean: String = text
+                                                                .chars()
+                                                                .filter(|c| !c.is_control())
+                                                                .collect();
+                                                            this.spotify_api_key =
+                                                                clean.trim().to_string();
+                                                            this.spotify_key_input_focused = true;
+                                                            this.persist_settings();
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                                )
+                                                .child(
+                                                    Self::render_pill_button(
+                                                        "btn-spotify-clear-key",
+                                                        "清除",
+                                                        false,
+                                                        self.spotify_api_key.is_empty(),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.spotify_api_key.clear();
+                                                        this.persist_settings();
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        ),
+                                )
+                                .when_some(self.spotify_dialog_error.clone(), |d, err| {
+                                    d.child(
+                                        div()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(rgb(0xfef2f2))
+                                            .border_1()
+                                            .border_color(rgb(0xfecaca))
+                                            .text_xs()
+                                            .text_color(rgb(0xb91c1c))
+                                            .child(err),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded_md()
+                                        .bg(rgb(0xf8fafc))
+                                        .border_1()
+                                        .border_color(rgb(0xe2e8f0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0x475569))
+                                                .child("請至 Spotify 官方開發者頁面下載 soloist.exe 並申請個人 API KEY（需 Spotify Premium 帳號）："),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("link-spotify-soloist-docs")
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x0284c7))
+                                                .cursor_pointer()
+                                                .hover(|s| s.text_color(rgb(0x0369a1)))
+                                                .on_click(cx.listener(|_, _, _, _| {
+                                                    open_external_url(SPOTIFY_SOLOIST_DOCS_URL);
+                                                }))
+                                                .child("Spotify Soloist | Spotify for Developers ↗"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_2()
+                                        .pt_1()
+                                        .child(
+                                            Self::render_pill_button(
+                                                "btn-spotify-dlg-toggle",
+                                                if snap.spotify_rx_enabled {
+                                                    "停止"
+                                                } else {
+                                                    "啟用"
+                                                },
+                                                snap.spotify_rx_enabled,
+                                                false,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_spotify_from_dialog(cx);
+                                            })),
+                                        ),
+                                ),
+                        ),
+                )
+            })
     }
 }
 
@@ -4399,6 +5292,7 @@ fn main() {
         initial_settings.openhome_rx_enabled,
     );
     engine.set_airplay_fixed_volume(initial_settings.airplay_fixed_volume);
+    engine.set_mute_default_on_app_capture(initial_settings.mute_default_on_app_capture);
     let tray = TrayController::new();
     tray.set_close_to_tray(initial_settings.close_to_tray);
     let engine_on_close = Arc::clone(&engine);
@@ -4413,6 +5307,7 @@ fn main() {
                     engine_on_close.set_airplay_receiver_enabled(false);
                     engine_on_close.set_dlna_receiver_enabled(false);
                     engine_on_close.set_openhome_receiver_enabled(false);
+                    let _ = engine_on_close.set_spotify_receiver_enabled(false, None, "", "");
                     engine_on_close.stop();
                     tray_on_close.shutdown();
                     cx.quit();

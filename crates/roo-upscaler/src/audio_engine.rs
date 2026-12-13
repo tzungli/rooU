@@ -1,5 +1,5 @@
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -18,10 +18,11 @@ use roo_dsp::{
     RealtimeDspConfig, RealtimeDspPipeline, REGISTRY,
 };
 use roo_output::{
-    list_asio_drivers, list_capture_devices, list_capture_processes, list_render_devices,
-    probe_exclusive_device, stream_wasapi_capture_f64, AsioController, AsioDriverInfo,
-    AsioStartOptions, CaptureAudioDevice, ExclusiveController, ExclusiveStartOptions, ProbeResult,
-    RenderAudioDevice, SharedOutputController, SharedStartOptions,
+    is_process_loopback_id, list_asio_drivers, list_capture_devices, list_capture_processes,
+    list_render_devices, probe_exclusive_device, stream_wasapi_capture_f64, AsioController,
+    AsioDriverInfo, AsioStartOptions, CaptureAudioDevice, DefaultRenderMuteGuard,
+    ExclusiveController, ExclusiveStartOptions, ProbeResult, RenderAudioDevice,
+    SharedOutputController, SharedStartOptions,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -33,6 +34,7 @@ use crate::dlna_client::{
 use crate::dlna_receiver::{DlnaReceiverController, DlnaRxCommand};
 use crate::openhome_receiver::{OpenHomeReceiverController, OpenHomeRxCommand};
 use crate::http_source::{open_http_audio_stream_ex, HttpPrefetchSlot};
+use crate::spotify_receiver::{SpotifyReceiverController, SpotifyRxCommand};
 use crate::stream_server::{LiveHttpStream, StreamKind, StreamServer};
 
 #[cfg(target_os = "windows")]
@@ -183,6 +185,9 @@ pub enum AudioSource {
         device_id: String,
         device_name: String,
         is_loopback: bool,
+        artist: String,
+        album: String,
+        cover_url: Option<String>,
     },
 }
 
@@ -235,11 +240,19 @@ impl AudioSource {
                 }
             }
             Self::ExternalCapture {
+                device_id,
                 device_name,
                 is_loopback,
+                artist,
                 ..
             } => {
-                if *is_loopback {
+                if is_process_loopback_id(device_id) {
+                    if artist.is_empty() {
+                        device_name.clone()
+                    } else {
+                        format!("{} — {}", device_name, artist)
+                    }
+                } else if *is_loopback {
                     format!("{} (Loopback)", device_name)
                 } else {
                     device_name.clone()
@@ -255,6 +268,46 @@ impl AudioSource {
             Self::OpenHomeUrl { .. } => "OpenHome 接收",
             Self::AirPlayStream { .. } => "AirPlay 接收",
             Self::ExternalCapture { .. } => "外部音訊擷取",
+        }
+    }
+
+    pub fn track_metadata(&self) -> (String, String, String) {
+        match self {
+            Self::LocalFile { path } => (
+                crate::lyrics::title_from_local_filename(path),
+                String::new(),
+                String::new(),
+            ),
+            Self::DlnaUrl {
+                title,
+                artist,
+                album,
+                ..
+            }
+            | Self::OpenHomeUrl {
+                title,
+                artist,
+                album,
+                ..
+            }
+            | Self::AirPlayStream {
+                title,
+                artist,
+                album,
+                ..
+            } => (title.clone(), artist.clone(), album.clone()),
+            Self::ExternalCapture {
+                device_name,
+                artist,
+                album,
+                ..
+            } => {
+                if !artist.is_empty() || !album.is_empty() {
+                    (device_name.clone(), artist.clone(), album.clone())
+                } else {
+                    (String::new(), String::new(), String::new())
+                }
+            }
         }
     }
 }
@@ -476,10 +529,16 @@ pub struct EngineSnapshot {
     pub openhome_rx_enabled: bool,
     pub airplay_rx_enabled: bool,
     pub airplay_fixed_volume: bool,
+    pub spotify_rx_enabled: bool,
+    pub spotify_rx_pid: Option<u32>,
     pub capture_device_id: String,
     pub active_queue_index: Option<usize>,
     pub adaptive_headroom_enabled: bool,
     pub cover_art_version: u64,
+    pub track_title: String,
+    pub track_artist: String,
+    pub track_album: String,
+    pub track_duration_sec: Option<u32>,
 }
 
 impl Default for EngineSnapshot {
@@ -506,10 +565,16 @@ impl Default for EngineSnapshot {
             openhome_rx_enabled: false,
             airplay_rx_enabled: false,
             airplay_fixed_volume: false,
+            spotify_rx_enabled: false,
+            spotify_rx_pid: None,
             capture_device_id: String::new(),
             active_queue_index: None,
             adaptive_headroom_enabled: true,
             cover_art_version: 0,
+            track_title: String::new(),
+            track_artist: String::new(),
+            track_album: String::new(),
+            track_duration_sec: None,
         }
     }
 }
@@ -545,6 +610,10 @@ pub struct AudioEngine {
     airplay_flush_epoch: Arc<AtomicU64>,
     airplay_fixed_volume: Arc<AtomicBool>,
     airplay_cover: Arc<Mutex<Option<(u64, Vec<u8>, &'static str)>>>,
+    spotify_rx: Arc<SpotifyReceiverController>,
+    spotify_cmd_tx: std_mpsc::Sender<SpotifyRxCommand>,
+    mute_default_on_app_capture: Arc<AtomicBool>,
+    app_capture_mute_guard: Arc<Mutex<Option<DefaultRenderMuteGuard>>>,
     current_cover: Arc<Mutex<(u64, Option<(Vec<u8>, &'static str)>)>>,
     upnp: UpnpClient,
     exclusive: Arc<ExclusiveController>,
@@ -587,6 +656,8 @@ impl AudioEngine {
 
         let airplay_rx = Arc::new(AirPlayReceiverController::new());
         let (airplay_cmd_tx, airplay_cmd_rx) = std_mpsc::channel::<AirPlayRxCommand>();
+        let spotify_rx = Arc::new(SpotifyReceiverController::new());
+        let (spotify_cmd_tx, spotify_cmd_rx) = std_mpsc::channel::<SpotifyRxCommand>();
 
         let feed = LiveAudioRingFeed::new(44_100, 1024 * 1024);
         let feed_ref = Arc::clone(&feed);
@@ -636,6 +707,10 @@ impl AudioEngine {
             airplay_flush_epoch: Arc::new(AtomicU64::new(0)),
             airplay_fixed_volume: Arc::new(AtomicBool::new(false)),
             airplay_cover: Arc::new(Mutex::new(None)),
+            spotify_rx,
+            spotify_cmd_tx,
+            mute_default_on_app_capture: Arc::new(AtomicBool::new(true)),
+            app_capture_mute_guard: Arc::new(Mutex::new(None)),
             current_cover: Arc::new(Mutex::new((0, None))),
             upnp: UpnpClient::new(),
             exclusive: Arc::new(ExclusiveController::new()),
@@ -681,6 +756,14 @@ impl AudioEngine {
             })
             .expect("spawn airplay rx command loop");
 
+        let engine_spotify = Arc::clone(&engine);
+        thread::Builder::new()
+            .name("roo-spotify-rx-cmd".to_string())
+            .spawn(move || {
+                run_spotify_command_loop(engine_spotify, spotify_cmd_rx);
+            })
+            .expect("spawn spotify rx command loop");
+
         engine
     }
 
@@ -725,6 +808,86 @@ impl AudioEngine {
         if fixed {
             self.set_volume_gain(1.0);
         }
+    }
+
+    pub fn set_spotify_receiver_enabled(
+        &self,
+        enabled: bool,
+        soloist_path: Option<&Path>,
+        api_key: &str,
+        device_name: &str,
+    ) -> Result<(), String> {
+        if enabled {
+            let Some(bin_path) = soloist_path else {
+                self.snapshot.lock().unwrap().spotify_rx_enabled = false;
+                self.snapshot.lock().unwrap().spotify_rx_pid = None;
+                return Err("找不到 soloist.exe，請先選擇 Soloist 執行檔".to_string());
+            };
+            match self.spotify_rx.start(
+                bin_path,
+                device_name,
+                api_key,
+                self.spotify_cmd_tx.clone(),
+            ) {
+                Ok(pid) => {
+                    let mut snap = self.snapshot.lock().unwrap();
+                    snap.spotify_rx_enabled = true;
+                    snap.spotify_rx_pid = Some(pid);
+                    Ok(())
+                }
+                Err(e) => {
+                    let mut snap = self.snapshot.lock().unwrap();
+                    snap.spotify_rx_enabled = false;
+                    snap.spotify_rx_pid = None;
+                    Err(e)
+                }
+            }
+        } else {
+            let active_pid = self.spotify_rx.active_pid();
+            self.spotify_rx.stop();
+            let stop_playback = {
+                let mut snap = self.snapshot.lock().unwrap();
+                snap.spotify_rx_enabled = false;
+                snap.spotify_rx_pid = None;
+                active_pid
+                    .map(|p| snap.capture_device_id == format!("process:{}", p))
+                    .unwrap_or(false)
+            };
+            if stop_playback {
+                self.stop();
+            }
+            Ok(())
+        }
+    }
+
+    pub fn spotify_control(&self, command: &str) {
+        self.spotify_rx.send_command(command);
+    }
+
+    fn sync_app_capture_mute(&self, active_process_capture: bool) {
+        let should_mute =
+            active_process_capture && self.mute_default_on_app_capture.load(Ordering::SeqCst);
+        let mut guard = self.app_capture_mute_guard.lock().unwrap();
+        if should_mute {
+            if guard.is_none() {
+                *guard = DefaultRenderMuteGuard::acquire();
+            }
+        } else {
+            *guard = None;
+        }
+    }
+
+    pub fn set_mute_default_on_app_capture(&self, enabled: bool) {
+        self.mute_default_on_app_capture
+            .store(enabled, Ordering::SeqCst);
+        let active_proc = {
+            let snap = self.snapshot.lock().unwrap();
+            matches!(
+                snap.status,
+                PlaybackStatus::Playing | PlaybackStatus::Decoding | PlaybackStatus::Paused
+            ) && is_process_loopback_id(&snap.capture_device_id)
+        };
+        self.sync_app_capture_mute(active_proc);
     }
 
     pub fn update_routing(&self, routing: RoutingConfig) {
@@ -783,10 +946,35 @@ impl AudioEngine {
         is_loopback: bool,
         routing: RoutingConfig,
     ) {
+        self.start_external_capture_with_meta(
+            device_id,
+            device_name,
+            is_loopback,
+            String::new(),
+            String::new(),
+            None,
+            routing,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_external_capture_with_meta(
+        &self,
+        device_id: String,
+        device_name: String,
+        is_loopback: bool,
+        artist: String,
+        album: String,
+        cover_url: Option<String>,
+        routing: RoutingConfig,
+    ) {
         let source = AudioSource::ExternalCapture {
             device_id,
             device_name,
             is_loopback,
+            artist,
+            album,
+            cover_url,
         };
         self.play_source(source, 0.0, routing);
     }
@@ -805,7 +993,15 @@ impl AudioEngine {
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
-        self.snapshot.lock().unwrap().clone()
+        let mut snap = self.snapshot.lock().unwrap().clone();
+        if let Some(pid) = snap.spotify_rx_pid {
+            if snap.capture_device_id == format!("process:{}", pid) {
+                if let Some(pos_sec) = self.spotify_rx.current_position_sec() {
+                    snap.position_sec = pos_sec;
+                }
+            }
+        }
+        snap
     }
 
     pub fn current_cover_art(&self) -> (u64, Option<(Vec<u8>, &'static str)>) {
@@ -880,6 +1076,7 @@ impl AudioEngine {
         snap.capture_device_id.clear();
         let was_openhome = snap.source_kind == "OpenHome 接收";
         drop(snap);
+        self.sync_app_capture_mute(false);
         set_current_cover_art_shared(&self.current_cover, &self.snapshot, None);
         self.dlna_rx.update_playback_progress("STOPPED", 0.0, None);
         if notify_openhome && was_openhome {
@@ -1018,7 +1215,7 @@ impl AudioEngine {
             OutputTarget::WasapiExclusive { .. } => (OutputMode::WasapiExclusive, String::new()),
             OutputTarget::WasapiShared { .. } => (OutputMode::WasapiShared, String::new()),
             OutputTarget::Asio { .. } => (OutputMode::Asio, String::new()),
-            OutputTarget::Dlna(dev) => (OutputMode::DlnaRenderer, dev.name.clone()),
+            OutputTarget::Dlna(dev) => (OutputMode::DlnaRenderer, dev.display_name()),
         };
 
         let display_name = source.display_title();
@@ -1099,11 +1296,16 @@ impl AudioEngine {
             }
         }
 
+        let (meta_title, meta_artist, meta_album) = source.track_metadata();
         {
             let mut snap = self.snapshot.lock().unwrap();
             snap.status = PlaybackStatus::Decoding;
             snap.source_kind = kind_label;
             snap.file_name = display_name.clone();
+            snap.track_title = meta_title;
+            snap.track_artist = meta_artist;
+            snap.track_album = meta_album;
+            snap.track_duration_sec = None;
             snap.has_source = true;
             snap.input_rate = 0;
             snap.output_rate = 0;
@@ -1155,6 +1357,13 @@ impl AudioEngine {
         let local_queue = Arc::clone(&self.local_queue);
         let routing_arc = Arc::clone(&self.routing);
         let active_source_arc = Arc::clone(&self.active_source);
+        let app_capture_mute_guard = Arc::clone(&self.app_capture_mute_guard);
+
+        let is_app_capture = matches!(
+            &source,
+            AudioSource::ExternalCapture { device_id, .. } if is_process_loopback_id(device_id)
+        );
+        self.sync_app_capture_mute(is_app_capture);
 
         let handle = thread::Builder::new()
             .name("roo-upscaler-dsp".to_string())
@@ -1285,10 +1494,18 @@ impl AudioEngine {
                         snap.active_queue_index = next_q_idx;
                     }
                 }
+                *app_capture_mute_guard.lock().unwrap() = None;
             })
             .expect("spawn audio engine worker");
 
         *self.worker.lock().unwrap() = Some(handle);
+    }
+}
+
+impl Drop for AudioEngine {
+    fn drop(&mut self) {
+        self.spotify_rx.stop();
+        *self.app_capture_mute_guard.lock().unwrap() = None;
     }
 }
 
@@ -1604,6 +1821,153 @@ fn run_airplay_command_loop(
     }
 }
 
+fn fetch_spotify_cover_async(engine: &Arc<AudioEngine>, url: String) {
+    let client = engine.http_client.clone();
+    let current_cover = Arc::clone(&engine.current_cover);
+    let snapshot = Arc::clone(&engine.snapshot);
+    let stream_server = Arc::clone(&engine.stream_server);
+    engine.runtime.spawn(async move {
+        if let Ok(resp) = client.get(&url).send().await {
+            if let Ok(bytes) = resp.bytes().await {
+                if !bytes.is_empty() {
+                    let mime = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+                        "image/png"
+                    } else {
+                        "image/jpeg"
+                    };
+                    let data = bytes.to_vec();
+                    set_current_cover_art_shared(
+                        &current_cover,
+                        &snapshot,
+                        Some((data.clone(), mime)),
+                    );
+                    stream_server.set_cover_art(Some((data, mime)));
+                }
+            }
+        }
+    });
+}
+
+fn run_spotify_command_loop(
+    engine: Arc<AudioEngine>,
+    cmd_rx: std_mpsc::Receiver<SpotifyRxCommand>,
+) {
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            SpotifyRxCommand::Started {
+                pid,
+                title,
+                artist,
+                album,
+                cover_url,
+                duration_sec,
+            } => {
+                let dev_id = format!("process:{}", pid);
+                let routing = engine.routing.lock().unwrap().clone();
+                let meta_title = if title.eq_ignore_ascii_case("Spotify Connect") {
+                    String::new()
+                } else {
+                    title.clone()
+                };
+                let meta_artist = artist.clone();
+                let meta_album = album.clone();
+                engine.start_external_capture_with_meta(
+                    dev_id,
+                    title,
+                    true,
+                    artist,
+                    album,
+                    cover_url,
+                    routing,
+                );
+                {
+                    let mut snap = engine.snapshot.lock().unwrap();
+                    snap.track_title = meta_title;
+                    snap.track_artist = meta_artist;
+                    snap.track_album = meta_album;
+                    snap.track_duration_sec = duration_sec;
+                }
+            }
+            SpotifyRxCommand::Metadata {
+                pid,
+                title,
+                artist,
+                album,
+                cover_url,
+                duration_sec,
+            } => {
+                let dev_id = format!("process:{}", pid);
+                let still_capturing_spotify = {
+                    let snap = engine.snapshot.lock().unwrap();
+                    snap.capture_device_id == dev_id
+                };
+                if !still_capturing_spotify {
+                    continue;
+                }
+                let routing = engine.routing.lock().unwrap().clone();
+                let is_dlna = matches!(routing.output_target, OutputTarget::Dlna(_));
+                let meta_title = if title.eq_ignore_ascii_case("Spotify Connect") {
+                    String::new()
+                } else {
+                    title.clone()
+                };
+                let meta_artist = artist.clone();
+                let meta_album = album.clone();
+                if is_dlna {
+                    engine.start_external_capture_with_meta(
+                        dev_id,
+                        title,
+                        true,
+                        artist,
+                        album,
+                        cover_url,
+                        routing,
+                    );
+                    let mut snap = engine.snapshot.lock().unwrap();
+                    snap.track_title = meta_title;
+                    snap.track_artist = meta_artist;
+                    snap.track_album = meta_album;
+                    snap.track_duration_sec = duration_sec;
+                } else {
+                    if let Some(url) = cover_url {
+                        fetch_spotify_cover_async(&engine, url);
+                    }
+                    let display = if artist.is_empty() {
+                        title
+                    } else {
+                        format!("{} — {}", title, artist)
+                    };
+                    let mut snap = engine.snapshot.lock().unwrap();
+                    snap.file_name = display;
+                    snap.track_title = meta_title;
+                    snap.track_artist = meta_artist;
+                    snap.track_album = meta_album;
+                    snap.track_duration_sec = duration_sec;
+                }
+            }
+            SpotifyRxCommand::Paused => {}
+            SpotifyRxCommand::Exited { reason } => {
+                let stop_playback = {
+                    let mut snap = engine.snapshot.lock().unwrap();
+                    let was_capturing = snap
+                        .spotify_rx_pid
+                        .map(|p| snap.capture_device_id == format!("process:{}", p))
+                        .unwrap_or(false);
+                    snap.spotify_rx_enabled = false;
+                    snap.spotify_rx_pid = None;
+                    was_capturing
+                };
+                if stop_playback {
+                    engine.stop();
+                }
+                if let Some(err) = reason {
+                    engine.snapshot.lock().unwrap().status = PlaybackStatus::Error(err);
+                }
+            }
+        }
+    }
+}
+
 fn calc_stream_rate(pipeline: &RealtimeDspPipeline) -> u32 {
     if pipeline.dsd_rate() > 0 {
         (pipeline.dsd_rate() / 16).max(176_400)
@@ -1842,6 +2206,8 @@ fn build_aligned_silence_bytes(
 struct UpscalePump<'a> {
     start_sec: f64,
     track_title: &'a str,
+    track_artist: Option<String>,
+    track_album: Option<String>,
     cover_art: Option<(Vec<u8>, &'static str)>,
     remote_cover_url: Option<String>,
     target_format: TargetFormat,
@@ -1880,6 +2246,8 @@ impl<'a> UpscalePump<'a> {
     fn new(
         start_sec: f64,
         track_title: &'a str,
+        track_artist: Option<String>,
+        track_album: Option<String>,
         cover_art: Option<(Vec<u8>, &'static str)>,
         remote_cover_url: Option<String>,
         target_format: TargetFormat,
@@ -1908,6 +2276,8 @@ impl<'a> UpscalePump<'a> {
         Self {
             start_sec,
             track_title,
+            track_artist,
+            track_album,
             cover_art,
             remote_cover_url,
             target_format,
@@ -2428,13 +2798,17 @@ impl<'a> UpscalePump<'a> {
                         let upnp_clone = self.upnp.clone();
                         let proto = stream_kind.protocol_info();
                         let title = self.track_title.to_string();
+                        let artist = self.track_artist.clone();
+                        let album = self.track_album.clone();
                         let push_res = self.runtime.block_on(async move {
                             let _ = upnp_clone.stop(&dev_clone).await;
                             upnp_clone
-                                .set_av_transport_uri(
+                                .set_av_transport_uri_with_meta(
                                     &dev_clone,
                                     &url,
                                     &title,
+                                    artist.as_deref(),
+                                    album.as_deref(),
                                     &proto,
                                     Some(cover_uri.as_str()),
                                 )
@@ -3214,7 +3588,22 @@ fn run_upscale_worker(
                 .clone()
                 .filter(|u| u.starts_with("http://") || u.starts_with("https://")),
         ),
-        AudioSource::ExternalCapture { .. } => (None, None),
+        AudioSource::ExternalCapture { cover_url, .. } => (
+            None,
+            cover_url
+                .clone()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://")),
+        ),
+    };
+    let (track_artist, track_album) = match source {
+        AudioSource::DlnaUrl { artist, album, .. }
+        | AudioSource::OpenHomeUrl { artist, album, .. }
+        | AudioSource::AirPlayStream { artist, album, .. }
+        | AudioSource::ExternalCapture { artist, album, .. } => (
+            (!artist.trim().is_empty()).then(|| artist.clone()),
+            (!album.trim().is_empty()).then(|| album.clone()),
+        ),
+        AudioSource::LocalFile { .. } => (None, None),
     };
 
     set_current_cover_art_shared(current_cover, snapshot, cover_art.clone());
@@ -3299,6 +3688,8 @@ fn run_upscale_worker(
     let mut pump = UpscalePump::new(
         start_sec,
         track_title,
+        track_artist,
+        track_album,
         cover_art,
         remote_cover_url,
         target_format,
@@ -3508,6 +3899,7 @@ fn run_upscale_worker(
             device_id,
             device_name,
             is_loopback,
+            ..
         } => {
             let is_dlna_out = matches!(target, OutputTarget::Dlna(_));
             let mut total_input_frames: u64 = 0;
@@ -3740,6 +4132,9 @@ mod tests {
             device_id: "vb-1".to_string(),
             device_name: "CABLE Output (VB-Audio Virtual Cable)".to_string(),
             is_loopback: false,
+            artist: String::new(),
+            album: String::new(),
+            cover_url: None,
         };
         assert_eq!(cable.kind_label(), "外部音訊擷取");
         assert_eq!(
@@ -3751,6 +4146,9 @@ mod tests {
             device_id: "spk-1".to_string(),
             device_name: "Speakers (Realtek)".to_string(),
             is_loopback: true,
+            artist: String::new(),
+            album: String::new(),
+            cover_url: None,
         };
         assert_eq!(loopback.kind_label(), "外部音訊擷取");
         assert_eq!(loopback.display_title(), "Speakers (Realtek) (Loopback)");

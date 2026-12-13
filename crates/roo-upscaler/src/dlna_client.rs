@@ -30,6 +30,90 @@ pub struct DlnaDevice {
     pub supports_dsd: bool,
 }
 
+fn normalize_manufacturer_brand(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    const GENERIC_MANUFACTURERS: &[&str] = &[
+        "generic",
+        "unknown",
+        "default",
+        "none",
+        "n/a",
+        "linux",
+        "android",
+        "windows",
+        "upnp",
+        "dlna",
+        "gstreamer",
+        "openhome",
+        "localhost",
+        "av renderer",
+        "media renderer",
+    ];
+    if GENERIC_MANUFACTURERS
+        .iter()
+        .any(|g| low == *g || low.starts_with(&format!("{} ", g)))
+    {
+        return None;
+    }
+    if low.contains("eversolo") {
+        if !trimmed.contains(' ') && !trimmed.contains('.') && !trimmed.contains('/') {
+            return Some(trimmed.to_string());
+        }
+        return Some("EVERSOLO".to_string());
+    }
+    if low.contains("http://") || low.contains("https://") || low.contains("www.") {
+        return None;
+    }
+    let mut cleaned = trimmed.to_string();
+    for suffix in [
+        " Co., Ltd.",
+        " Co.,Ltd.",
+        " Co. Ltd.",
+        " Corporation",
+        " Corp.",
+        " Inc.",
+        " Ltd.",
+        " LLC",
+        " GmbH",
+    ] {
+        if cleaned
+            .to_ascii_lowercase()
+            .ends_with(&suffix.to_ascii_lowercase())
+        {
+            let new_len = cleaned.len().saturating_sub(suffix.len());
+            cleaned.truncate(new_len);
+            cleaned = cleaned.trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == '.').to_string();
+        }
+    }
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned.chars().count() > 24 {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+impl DlnaDevice {
+    pub fn display_name(&self) -> String {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return self.ip.clone();
+        }
+        if let Some(brand) = normalize_manufacturer_brand(&self.manufacturer) {
+            if !name
+                .to_ascii_lowercase()
+                .contains(&brand.to_ascii_lowercase())
+            {
+                return format!("{} {}", brand, name);
+            }
+        }
+        name.to_string()
+    }
+}
+
 fn push_unique_ipv4(ips: &mut Vec<Ipv4Addr>, ip: Ipv4Addr) {
     if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_link_local() {
         return;
@@ -210,6 +294,8 @@ pub fn parse_device_description(location: &str, xml: &str) -> Option<DlnaDevice>
     let mut friendly_name = String::new();
     let mut model = String::new();
     let mut manufacturer = String::new();
+    let mut manufacturer_url = String::new();
+    let mut model_description = String::new();
     let mut udn = String::new();
     let mut is_renderer = false;
 
@@ -235,6 +321,16 @@ pub fn parse_device_description(location: &str, xml: &str) -> Option<DlnaDevice>
             "manufacturer" if manufacturer.is_empty() => {
                 if let Some(t) = node.text() {
                     manufacturer = t.trim().to_string();
+                }
+            }
+            "manufacturerURL" if manufacturer_url.is_empty() => {
+                if let Some(t) = node.text() {
+                    manufacturer_url = t.trim().to_string();
+                }
+            }
+            "modelDescription" if model_description.is_empty() => {
+                if let Some(t) = node.text() {
+                    model_description = t.trim().to_string();
                 }
             }
             "UDN" if udn.is_empty() => {
@@ -291,6 +387,12 @@ pub fn parse_device_description(location: &str, xml: &str) -> Option<DlnaDevice>
     }
     if friendly_name.is_empty() {
         friendly_name = format!("DLNA Renderer ({})", ip);
+    }
+    if normalize_manufacturer_brand(&manufacturer).is_none()
+        && (manufacturer_url.to_ascii_lowercase().contains("eversolo")
+            || model_description.to_ascii_lowercase().contains("eversolo"))
+    {
+        manufacturer = "EVERSOLO".to_string();
     }
 
     Some(DlnaDevice {
@@ -471,7 +573,11 @@ pub async fn discover_dlna_renderers_with_client(
     }
 
     let mut devices: Vec<DlnaDevice> = by_udn.into_values().collect();
-    devices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    devices.sort_by(|a, b| {
+        a.display_name()
+            .to_lowercase()
+            .cmp(&b.display_name().to_lowercase())
+    });
     devices
 }
 
@@ -575,9 +681,44 @@ impl UpnpClient {
         protocol_info: &str,
         cover_url: Option<&str>,
     ) -> Result<()> {
+        self.set_av_transport_uri_with_meta(
+            dev,
+            stream_url,
+            title,
+            None,
+            None,
+            protocol_info,
+            cover_url,
+        )
+        .await
+    }
+
+    pub async fn set_av_transport_uri_with_meta(
+        &self,
+        dev: &DlnaDevice,
+        stream_url: &str,
+        title: &str,
+        artist: Option<&str>,
+        album: Option<&str>,
+        protocol_info: &str,
+        cover_url: Option<&str>,
+    ) -> Result<()> {
         let escaped_url = xml_escape(stream_url);
         let escaped_title = xml_escape(title);
         let escaped_proto = xml_escape(protocol_info);
+        let artist_tag = artist
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(|a| {
+                let ea = xml_escape(a);
+                format!("<upnp:artist>{}</upnp:artist><dc:creator>{}</dc:creator>", ea, ea)
+            })
+            .unwrap_or_default();
+        let album_tag = album
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(|a| format!("<upnp:album>{}</upnp:album>", xml_escape(a)))
+            .unwrap_or_default();
         let cover_tag = cover_url
             .map(str::trim)
             .filter(|u| !u.is_empty())
@@ -587,8 +728,8 @@ impl UpnpClient {
             })
             .unwrap_or_default();
         let didl = format!(
-            r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/"><item id="0" parentID="-1" restricted="1"><dc:title>{}</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class>{}<res protocolInfo="{}">{}</res></item></DIDL-Lite>"#,
-            escaped_title, cover_tag, escaped_proto, escaped_url
+            r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/"><item id="0" parentID="-1" restricted="1"><dc:title>{}</dc:title>{}{}<upnp:class>object.item.audioItem.musicTrack</upnp:class>{}<res protocolInfo="{}">{}</res></item></DIDL-Lite>"#,
+            escaped_title, artist_tag, album_tag, cover_tag, escaped_proto, escaped_url
         );
         let args = format!(
             "<InstanceID>0</InstanceID><CurrentURI>{}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",
@@ -819,5 +960,58 @@ mod tests {
             ..t8
         };
         assert!(!device_known_dsd_capable(&generic));
+    }
+
+    #[test]
+    fn test_dlna_display_name_includes_manufacturer_brand() {
+        let xml_t8 = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+    <friendlyName>T8</friendlyName>
+    <manufacturer>EVERSOLO</manufacturer>
+    <modelName>AV Renderer Device</modelName>
+    <UDN>uuid:eversolo-t8</UDN>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+        <controlURL>/upnp/control/AVTransport1</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>"#;
+        let dev = parse_device_description("http://192.168.50.111:49152/desc.xml", xml_t8)
+            .expect("should parse T8");
+        assert_eq!(dev.display_name(), "EVERSOLO T8");
+
+        let mut already_prefixed = dev.clone();
+        already_prefixed.name = "EVERSOLO T8".to_string();
+        assert_eq!(already_prefixed.display_name(), "EVERSOLO T8");
+
+        let xml_url_fallback = r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+    <friendlyName>T8</friendlyName>
+    <manufacturerURL>https://www.eversolo.com</manufacturerURL>
+    <modelName>AV Renderer Device</modelName>
+    <UDN>uuid:eversolo-t8-url</UDN>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+        <controlURL>/upnp/control/AVTransport1</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>"#;
+        let dev_url =
+            parse_device_description("http://192.168.50.111:49152/desc.xml", xml_url_fallback)
+                .expect("should parse T8 with manufacturerURL");
+        assert_eq!(dev_url.display_name(), "EVERSOLO T8");
+
+        let mut generic = dev;
+        generic.name = "Living Room Speaker".to_string();
+        generic.manufacturer = "Generic".to_string();
+        assert_eq!(generic.display_name(), "Living Room Speaker");
     }
 }

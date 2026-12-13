@@ -30,6 +30,11 @@ pub struct AppSettings {
     pub airplay_fixed_volume: bool,
     pub dlna_rx_enabled: bool,
     pub openhome_rx_enabled: bool,
+    pub spotify_rx_enabled: bool,
+    pub spotify_soloist_path: Option<String>,
+    pub spotify_api_key: String,
+    pub spotify_device_name: String,
+    pub mute_default_on_app_capture: bool,
     pub peq_preset: String,
     pub convolution_ir_path: Option<String>,
     pub close_to_tray: bool,
@@ -62,6 +67,11 @@ impl Default for AppSettings {
             airplay_fixed_volume: false,
             dlna_rx_enabled: true,
             openhome_rx_enabled: true,
+            spotify_rx_enabled: false,
+            spotify_soloist_path: None,
+            spotify_api_key: String::new(),
+            spotify_device_name: "rooUpscaler".to_string(),
+            mute_default_on_app_capture: true,
             peq_preset: "off".to_string(),
             convolution_ir_path: None,
             close_to_tray: false,
@@ -159,6 +169,11 @@ mod tests {
             airplay_fixed_volume: true,
             dlna_rx_enabled: true,
             openhome_rx_enabled: false,
+            spotify_rx_enabled: true,
+            spotify_soloist_path: Some("C:\\tools\\soloist.exe".to_string()),
+            spotify_api_key: "test-key".to_string(),
+            spotify_device_name: "LivingRoom".to_string(),
+            mute_default_on_app_capture: false,
             peq_preset: "vocal".to_string(),
             convolution_ir_path: Some("C:\\ir\\room.wav".to_string()),
             close_to_tray: true,
@@ -185,6 +200,11 @@ mod tests {
         assert_eq!(partial.peq_preset, "off");
         assert!(partial.convolution_ir_path.is_none());
         assert!(partial.openhome_rx_enabled);
+        assert!(!partial.spotify_rx_enabled);
+        assert!(partial.spotify_soloist_path.is_none());
+        assert_eq!(partial.spotify_api_key, "");
+        assert_eq!(partial.spotify_device_name, "rooUpscaler");
+        assert!(partial.mute_default_on_app_capture);
         assert!((partial.window_width - 1400.0).abs() < 0.01);
         assert!((partial.window_height - 820.0).abs() < 0.01);
 

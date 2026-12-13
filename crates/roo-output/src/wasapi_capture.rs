@@ -16,7 +16,9 @@ use windows::core::{Interface, PROPVARIANT};
 #[cfg(target_os = "windows")]
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, TRUE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(target_os = "windows")]
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 #[cfg(target_os = "windows")]
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
@@ -49,10 +51,6 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::VT_BLOB;
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
-#[cfg(target_os = "windows")]
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-};
 
 #[cfg(target_os = "windows")]
 use crate::probe::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM};
@@ -406,22 +404,6 @@ pub fn list_capture_devices() -> Vec<CaptureAudioDevice> {
 }
 
 #[cfg(target_os = "windows")]
-unsafe extern "system" fn enum_visible_window_pids_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    if IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 {
-        let mut title_buf = [0u16; 8];
-        if GetWindowTextW(hwnd, &mut title_buf) > 0 {
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != 0 {
-                let set = &mut *(lparam.0 as *mut HashSet<u32>);
-                set.insert(pid);
-            }
-        }
-    }
-    TRUE
-}
-
-#[cfg(target_os = "windows")]
 pub fn list_capture_processes() -> Vec<CaptureAudioDevice> {
     let mut out = Vec::new();
     unsafe {
@@ -458,15 +440,7 @@ pub fn list_capture_processes() -> Vec<CaptureAudioDevice> {
             }
         }
 
-        // 2. Visible top-level desktop window PIDs
-        let mut window_pids: HashSet<u32> = HashSet::new();
-        let ptr = (&mut window_pids as *mut HashSet<u32>) as isize;
-        let _ = EnumWindows(Some(enum_visible_window_pids_cb), LPARAM(ptr));
-        window_pids.remove(&0);
-        window_pids.remove(&4);
-        window_pids.remove(&self_pid);
-
-        // 3. ToolHelp snapshot to map pid -> (ppid, exe_name) for root PID resolution
+        // 2. ToolHelp snapshot to map pid -> (ppid, exe_name) for root PID resolution
         let mut proc_map: HashMap<u32, (u32, String)> = HashMap::new();
         if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
             let mut pe = PROCESSENTRY32W {
@@ -490,23 +464,17 @@ pub fn list_capture_processes() -> Vec<CaptureAudioDevice> {
             let _ = CloseHandle(snap);
         }
 
-        // 4. Merge active audio sessions & visible apps by root process tree
+        // 3. Keep only active audio-session apps mapped to their root process tree
         let self_root = resolve_root_pid(self_pid, &proc_map);
-        let mut root_has_audio: HashMap<u32, bool> = HashMap::new();
+        let mut root_pids: HashSet<u32> = HashSet::new();
         for &pid in &audio_pids {
             let root = resolve_root_pid(pid, &proc_map);
             if root != 0 && root != 4 && root != self_pid && root != self_root {
-                root_has_audio.insert(root, true);
-            }
-        }
-        for &pid in &window_pids {
-            let root = resolve_root_pid(pid, &proc_map);
-            if root != 0 && root != 4 && root != self_pid && root != self_root {
-                root_has_audio.entry(root).or_insert(false);
+                root_pids.insert(root);
             }
         }
 
-        for (root_pid, is_audio_active) in root_has_audio {
+        for root_pid in root_pids {
             let raw_name = proc_map
                 .get(&root_pid)
                 .map(|(_, n)| n.as_str())
@@ -519,7 +487,7 @@ pub fn list_capture_processes() -> Vec<CaptureAudioDevice> {
             out.push(CaptureAudioDevice {
                 id: format!("{}{}", PROCESS_LOOPBACK_PREFIX, root_pid),
                 name: display,
-                is_default: is_audio_active,
+                is_default: true,
                 is_loopback: true,
                 sample_rate: default_rate,
                 channels: 2,
@@ -527,11 +495,7 @@ pub fn list_capture_processes() -> Vec<CaptureAudioDevice> {
             });
         }
 
-        out.sort_by(|a, b| {
-            b.is_default
-                .cmp(&a.is_default)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-        });
+        out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     }
     out
 }
@@ -539,6 +503,69 @@ pub fn list_capture_processes() -> Vec<CaptureAudioDevice> {
 #[cfg(not(target_os = "windows"))]
 pub fn list_capture_processes() -> Vec<CaptureAudioDevice> {
     Vec::new()
+}
+
+/// RAII guard that mutes the Windows default render endpoint when Process Loopback
+/// captures an application, and restores unmuted state on drop/restore (only if we
+/// were the ones who muted it).
+#[derive(Debug)]
+pub struct DefaultRenderMuteGuard {
+    should_unmute: bool,
+}
+
+impl DefaultRenderMuteGuard {
+    #[cfg(target_os = "windows")]
+    pub fn acquire() -> Option<Self> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let dev = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+            let vol: IAudioEndpointVolume = dev.Activate(CLSCTX_ALL, None).ok()?;
+            let already_muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            if already_muted {
+                return None;
+            }
+            if vol.SetMute(true, std::ptr::null()).is_ok() {
+                Some(Self {
+                    should_unmute: true,
+                })
+            } else {
+                None
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub fn acquire() -> Option<Self> {
+        None
+    }
+
+    pub fn restore(&mut self) {
+        if !self.should_unmute {
+            return;
+        }
+        self.should_unmute = false;
+        #[cfg(target_os = "windows")]
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            if let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            {
+                if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                    if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                        let _ = vol.SetMute(false, std::ptr::null());
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DefaultRenderMuteGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
 }
 
 #[derive(Clone)]
