@@ -430,12 +430,16 @@ pub struct AdaptiveHeadroomLimiter {
 
 impl AdaptiveHeadroomLimiter {
     pub fn new(sample_rate: f64) -> Self {
+        Self::with_target_db(sample_rate, -0.5)
+    }
+
+    pub fn with_target_db(sample_rate: f64, target_db: f64) -> Self {
         let sr = if sample_rate.is_finite() && sample_rate >= 8000.0 {
             sample_rate
         } else {
             44100.0
         };
-        let target_tp = 10.0f64.powf(-0.5 / 20.0); // -0.5 dBTP ≈ 0.94406
+        let target_tp = 10.0f64.powf(target_db.clamp(-12.0, -0.1) / 20.0);
         let attack_coeff = (-1.0 / (0.0005 * sr).max(1.0)).exp();
         let release_coeff = (-1.0 / (1.500 * sr).max(1.0)).exp();
         Self {
@@ -662,6 +666,39 @@ mod tests {
         assert!(
             quiet_lim.current_attenuation_db().abs() < 1e-9,
             "quiet signal must keep 0.0 dB gain"
+        );
+    }
+
+    #[test]
+    fn test_adaptive_limiter_dsd_ceiling_minus_3_75_db() {
+        const SR: f64 = 44_100.0;
+        let mut dsd_lim = AdaptiveHeadroomLimiter::with_target_db(SR, -3.75);
+        let mut l: Vec<f64> = (0..4096)
+            .map(|i| (2.0 * PI * 1000.0 * i as f64 / SR).sin())
+            .collect();
+        let mut r = l.clone();
+        dsd_lim.process_stereo(&mut l, &mut r);
+        assert!(
+            dsd_lim.current_attenuation_db() < -3.5,
+            "expected > 3.5 dB attenuation for 0 dBFS DSD input, got {:.2} dB",
+            dsd_lim.current_attenuation_db()
+        );
+        let post_max = l[512..].iter().fold(0.0_f64, |acc, &x| acc.max(x.abs()));
+        assert!(
+            post_max <= 0.65,
+            "post-limiter peak should stay within 0.65 DSD linear region, got {:.4}",
+            post_max
+        );
+
+        let mut quiet_dsd = AdaptiveHeadroomLimiter::with_target_db(SR, -3.75);
+        let mut ql: Vec<f64> = (0..1024)
+            .map(|i| 0.5 * (2.0 * PI * 1000.0 * i as f64 / SR).sin())
+            .collect();
+        let mut qr = ql.clone();
+        quiet_dsd.process_stereo(&mut ql, &mut qr);
+        assert!(
+            quiet_dsd.current_attenuation_db().abs() < 1e-9,
+            "-6 dBFS signal must keep 0.0 dB gain"
         );
     }
 }

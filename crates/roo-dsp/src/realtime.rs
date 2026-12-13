@@ -732,7 +732,9 @@ pub fn resolve_realtime_filter_id(filter_name: &str) -> &str {
         "precise-min" | "minimum" => "precise-min",
         "smooth-linear" | "intermediate" => "smooth-linear",
         "smooth-min" | "gauss-min" => "smooth-min",
+        "gauss-short" | "poly-sinc-gauss-short" => "gauss-short",
         "gauss-long" | "poly-sinc-gauss-long" => "gauss-long",
+        "gauss-mp" | "poly-sinc-gauss-mp" => "gauss-mp",
         "gauss-xla" | "poly-sinc-gauss-xla" => "gauss-xla",
         "poly-ext2" | "hqp-ps-ext2" => "poly-ext2",
         "poly-ext3" | "poly-sinc-ext3" | "hqp-ps-ext3" => "poly-ext3",
@@ -744,6 +746,8 @@ pub fn resolve_realtime_filter_id(filter_name: &str) -> &str {
         s if s.contains("ext3") => "poly-ext3",
         s if s.contains("ext2") => "poly-ext2",
         s if s.contains("gauss-xla") => "gauss-xla",
+        s if s.contains("gauss-short") => "gauss-short",
+        s if s.contains("gauss-mp") => "gauss-mp",
         s if s.contains("gauss-long") => "gauss-long",
         s if s.contains("smooth") && s.contains("linear") => "smooth-linear",
         s if s.contains("smooth") => "smooth-min",
@@ -901,12 +905,12 @@ impl RealtimeDspPipeline {
             return (base_in, 0, 1, false);
         }
 
-        let target = cfg.target_rate.min(384_000);
+        let target = cfg.target_rate.min(768_000);
         let raw_factor = ((target as f64) / (base_in as f64)).round() as u32;
-        let candidates = [8u32, 4, 2, 1];
+        let candidates = [16u32, 8, 4, 2, 1];
         let mut chosen = 1u32;
         for f in candidates {
-            if raw_factor >= f && base_in.saturating_mul(f) <= 384_000 {
+            if raw_factor >= f && base_in.saturating_mul(f) <= 768_000 {
                 chosen = f;
                 break;
             }
@@ -978,7 +982,8 @@ impl RealtimeDspPipeline {
         let pcm_dither_l = PcmChannelDither::with_sample_rate(0x5a17_1932_74a8_b3c1, 0x3f98_2c41_d7e0_95a2, output_rate as f64);
         let pcm_dither_r = PcmChannelDither::with_sample_rate(0x8e24_61ab_903f_47d3, 0xc4b1_0875_29e6_114a, output_rate as f64);
         let adaptive_limiter = if cfg.enabled && cfg.adaptive_headroom {
-            Some(AdaptiveHeadroomLimiter::new(output_rate as f64))
+            let target_db = if dsd_rate > 0 { -3.75 } else { -0.5 };
+            Some(AdaptiveHeadroomLimiter::with_target_db(output_rate as f64, target_db))
         } else {
             None
         };
@@ -1809,8 +1814,12 @@ mod tests {
         assert_eq!(resolve_realtime_filter_id("smooth-min"), "smooth-min");
         assert_eq!(resolve_realtime_filter_id("precise-min"), "precise-min");
         assert_eq!(resolve_realtime_filter_id("precise-linear"), "precise-linear");
+        assert_eq!(resolve_realtime_filter_id("gauss-short"), "gauss-short");
+        assert_eq!(resolve_realtime_filter_id("poly-sinc-gauss-short"), "gauss-short");
         assert_eq!(resolve_realtime_filter_id("gauss-long"), "gauss-long");
         assert_eq!(resolve_realtime_filter_id("poly-sinc-gauss-long"), "gauss-long");
+        assert_eq!(resolve_realtime_filter_id("gauss-mp"), "gauss-mp");
+        assert_eq!(resolve_realtime_filter_id("poly-sinc-gauss-mp"), "gauss-mp");
         assert_eq!(resolve_realtime_filter_id("poly-ext3"), "poly-ext3");
         assert_eq!(resolve_realtime_filter_id("sinc-m"), "sinc-m");
         assert_eq!(resolve_realtime_filter_id("sinc-l"), "sinc-l");
@@ -2644,5 +2653,50 @@ mod tests {
             conv_rms,
             half_rms
         );
+    }
+
+    #[test]
+    fn test_pcm_768k_16x_compute_rates_and_32bit_output() {
+        let cfg = RealtimeDspConfig {
+            enabled: true,
+            target_rate: 768_000,
+            filter_name: "gauss-short".to_string(),
+            headroom_db: -1.5,
+            dither_type: DitherType::NoiseShaped,
+            adaptive_headroom: false,
+            ..Default::default()
+        };
+
+        assert_eq!(RealtimeDspPipeline::compute_rates(44_100, &cfg), (705_600, 0, 16, false));
+        assert_eq!(RealtimeDspPipeline::compute_rates(48_000, &cfg), (768_000, 0, 16, false));
+        assert_eq!(RealtimeDspPipeline::compute_rates(96_000, &cfg), (768_000, 0, 8, false));
+        assert_eq!(RealtimeDspPipeline::compute_rates(384_000, &cfg), (768_000, 0, 2, false));
+
+        let mut dsp = RealtimeDspPipeline::new(48_000, &cfg);
+        assert_eq!(dsp.output_rate(), 768_000);
+        assert_eq!(dsp.factor, 16);
+
+        let n_in = 1024;
+        let mut in_l = Vec::with_capacity(n_in);
+        let mut in_r = Vec::with_capacity(n_in);
+        for i in 0..n_in {
+            let phase = 2.0 * PI * 1000.0 * (i as f64) / 48_000.0;
+            in_l.push(0.4 * phase.sin());
+            in_r.push(0.4 * phase.cos());
+        }
+
+        let mut out_bytes = Vec::new();
+        dsp.process_to_pcm32_into(&in_l, &in_r, 1.0, &mut out_bytes);
+        assert_eq!(out_bytes.len(), n_in * 16 * 8);
+
+        let mut non_zero = 0usize;
+        for frame in out_bytes.chunks_exact(8) {
+            let l = i32::from_le_bytes(frame[0..4].try_into().unwrap());
+            let r = i32::from_le_bytes(frame[4..8].try_into().unwrap());
+            if l != 0 || r != 0 {
+                non_zero += 1;
+            }
+        }
+        assert!(non_zero > n_in * 12, "expected populated 768k 32-bit stereo frames, got {}", non_zero);
     }
 }

@@ -552,6 +552,7 @@ impl UpnpClient {
             .http
             .post(url)
             .header("Content-Type", "text/xml; charset=\"utf-8\"")
+            .header("Connection", "close")
             .header("SOAPAction", format!("\"{}#{}\"", service_type, action))
             .body(body)
             .send()
@@ -642,14 +643,29 @@ impl UpnpClient {
         } else {
             &dev.av_transport_service_type
         };
-        self.send_soap(
-            &dev.av_transport_url,
-            svc,
-            "Stop",
-            "<InstanceID>0</InstanceID>",
-        )
-        .await?;
-        Ok(())
+        match self
+            .send_soap(
+                &dev.av_transport_url,
+                svc,
+                "Stop",
+                "<InstanceID>0</InstanceID>",
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(first_err) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                self.send_soap(
+                    &dev.av_transport_url,
+                    svc,
+                    "Stop",
+                    "<InstanceID>0</InstanceID>",
+                )
+                .await
+                .map(|_| ())
+                .or(Err(first_err))
+            }
+        }
     }
 
     pub async fn set_volume(&self, dev: &DlnaDevice, volume_pct: u8) -> Result<()> {

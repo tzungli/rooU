@@ -25,8 +25,9 @@ use audio_engine::{
 use dlna_client::DlnaDevice;
 use gpui::{
     App, Application, AssetSource, Bounds, Context, FocusHandle, Image as GpuiImage, ImageFormat,
-    KeyDownEvent, ObjectFit, PathPromptOptions, SharedString, Window, WindowBounds,
-    WindowOptions, div, img, prelude::*, px, rgb, size, svg,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    PathPromptOptions, ScrollHandle, SharedString, Window, WindowBounds, WindowOptions, div, img,
+    point, prelude::*, px, rgb, size, svg,
 };
 use gpu_monitor::GpuMonitor;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -36,7 +37,9 @@ use roo_dsp::{
     is_cuda_runtime_available, normalize_universr_steps, AiRestoreModel, BiquadType, DitherType,
     FilterDescriptor, PeqBand, CUDA_RUNTIME_ARCHIVES,
 };
-use roo_output::{AsioDriverInfo, CaptureAudioDevice, ProbeResult, RenderAudioDevice};
+use roo_output::{
+    parse_process_loopback_pid, AsioDriverInfo, CaptureAudioDevice, ProbeResult, RenderAudioDevice,
+};
 use settings::{load_settings, save_settings, AppSettings};
 use tray::{activate_existing_instance, try_acquire_single_instance, TrayController};
 
@@ -315,6 +318,12 @@ fn open_release_page(url: &str) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureSourceTab {
+    Devices,
+    Processes,
+}
+
 struct RooUpscalerApp {
     engine: Arc<AudioEngine>,
     tray: TrayController,
@@ -322,7 +331,9 @@ struct RooUpscalerApp {
     close_to_tray: bool,
 
     filters: Vec<FilterDescriptor>,
+    capture_tab: CaptureSourceTab,
     capture_devices: Vec<CaptureAudioDevice>,
+    capture_processes: Vec<CaptureAudioDevice>,
     selected_capture_id: String,
     devices: Vec<RenderAudioDevice>,
     selected_device_id: String,
@@ -363,6 +374,10 @@ struct RooUpscalerApp {
     play_queue: Vec<PathBuf>,
     queue_index: Option<usize>,
     show_queue_panel: bool,
+    queue_scroll_handle: ScrollHandle,
+    queue_scrollbar_dragging: bool,
+    queue_scrollbar_drag_start_y: f32,
+    queue_scrollbar_drag_start_scroll: f32,
     queue_auto_advance_armed: bool,
     model_dl_state: Arc<Mutex<ModelDownloadState>>,
     last_dl_view: ModelDownloadState,
@@ -372,6 +387,7 @@ struct RooUpscalerApp {
     last_update_view: UpdateCheckState,
     gpu_monitor: GpuMonitor,
     last_gpu_pct: Option<u8>,
+    last_cpu_pct: Option<u8>,
 }
 
 impl RooUpscalerApp {
@@ -408,6 +424,7 @@ impl RooUpscalerApp {
         };
 
         let capture_devices = AudioEngine::list_capture_devices();
+        let capture_processes = AudioEngine::list_capture_processes();
         let selected_capture_id = if !initial.selected_capture_id.is_empty()
             && capture_devices
                 .iter()
@@ -456,7 +473,7 @@ impl RooUpscalerApp {
             -3.0
         };
         let dsd_order = match initial.dsd_order {
-            7 | 50 | 55 | 70 | 75 | 78 => initial.dsd_order,
+            7 | 50 | 55 | 70 | 75 | 78 | 79 => initial.dsd_order,
             _ => 5,
         };
         let volume_pct = initial.volume_pct.min(100);
@@ -509,6 +526,11 @@ impl RooUpscalerApp {
                         let gpu_changed = gpu_now != view.last_gpu_pct;
                         if gpu_changed {
                             view.last_gpu_pct = gpu_now;
+                        }
+                        let cpu_now = view.gpu_monitor.current_cpu_utilization_pct();
+                        let cpu_changed = cpu_now != view.last_cpu_pct;
+                        if cpu_changed {
+                            view.last_cpu_pct = cpu_now;
                         }
                         let was_active = matches!(
                             view.snapshot.status,
@@ -570,6 +592,7 @@ impl RooUpscalerApp {
                             || cuda_dl_changed
                             || upd_changed
                             || gpu_changed
+                            || cpu_changed
                         {
                             cx.notify();
                         }
@@ -589,7 +612,9 @@ impl RooUpscalerApp {
             snapshot,
             close_to_tray,
             filters,
+            capture_tab: CaptureSourceTab::Devices,
             capture_devices,
+            capture_processes,
             selected_capture_id,
             devices,
             selected_device_id,
@@ -636,6 +661,10 @@ impl RooUpscalerApp {
             play_queue: Vec::new(),
             queue_index: None,
             show_queue_panel: false,
+            queue_scroll_handle: ScrollHandle::new(),
+            queue_scrollbar_dragging: false,
+            queue_scrollbar_drag_start_y: 0.0,
+            queue_scrollbar_drag_start_scroll: 0.0,
             queue_auto_advance_armed: false,
             model_dl_state: Arc::new(Mutex::new(ModelDownloadState::default())),
             last_dl_view: ModelDownloadState::default(),
@@ -645,6 +674,7 @@ impl RooUpscalerApp {
             last_update_view: UpdateCheckState::Idle,
             gpu_monitor: GpuMonitor::start(),
             last_gpu_pct: None,
+            last_cpu_pct: None,
         };
         app.sync_routing();
         app.scan_dlna(cx);
@@ -939,10 +969,15 @@ impl RooUpscalerApp {
 
     fn refresh_capture_devices(&mut self, cx: &mut Context<Self>) {
         self.capture_devices = AudioEngine::list_capture_devices();
+        self.capture_processes = AudioEngine::list_capture_processes();
         if !self
             .capture_devices
             .iter()
             .any(|d| d.id == self.selected_capture_id)
+            && !self
+                .capture_processes
+                .iter()
+                .any(|d| d.id == self.selected_capture_id)
         {
             self.selected_capture_id = Self::pick_default_capture_id(&self.capture_devices);
         }
@@ -1334,10 +1369,14 @@ impl RooUpscalerApp {
             return;
         }
 
-        if let Some(dev) = self
-            .capture_devices
+        let active_list = match self.capture_tab {
+            CaptureSourceTab::Devices => &self.capture_devices,
+            CaptureSourceTab::Processes => &self.capture_processes,
+        };
+        if let Some(dev) = active_list
             .iter()
             .find(|d| d.id == self.selected_capture_id)
+            .or_else(|| active_list.first())
             .or_else(|| self.capture_devices.first())
             .cloned()
         {
@@ -1386,6 +1425,7 @@ impl RooUpscalerApp {
             70 => "ASDM7EC",
             75 => "ASDM7EC-super 512+fs",
             78 => "ASDM7EC-ul",
+            79 => "Trellis7-M8",
             _ => "5階",
         }
     }
@@ -1395,7 +1435,7 @@ impl RooUpscalerApp {
             DitherType::Gauss => "Gauss",
             DitherType::Tpdf => "TPDF",
             DitherType::HpTpdf => "HP-TPDF",
-            DitherType::NoiseShaped => "LNS9",
+            DitherType::NoiseShaped => "LNS15",
             DitherType::None => "關閉",
         }
     }
@@ -1581,6 +1621,58 @@ impl RooUpscalerApp {
                     .items_center()
                     .gap_1p5(),
             )
+    }
+
+    fn queue_scrollbar_metrics(&self) -> (f32, f32, f32, f32, f32) {
+        let bounds = self.queue_scroll_handle.bounds();
+        let track_top = f32::from(bounds.origin.y);
+        let vp_h = f32::from(bounds.size.height).max(1.0);
+        let max_y = f32::from(self.queue_scroll_handle.max_offset().height).max(0.0);
+        let content_h = (vp_h + max_y).max(1.0);
+        let thumb_h = ((vp_h / content_h) * vp_h).clamp(28.0, vp_h);
+        let scroll_y = (-f32::from(self.queue_scroll_handle.offset().y)).clamp(0.0, max_y);
+        let thumb_top = if max_y > 0.0 {
+            (scroll_y / max_y) * (vp_h - thumb_h)
+        } else {
+            0.0
+        };
+        (track_top, vp_h, max_y, thumb_h, thumb_top)
+    }
+
+    fn start_queue_scrollbar_drag(&mut self, pointer_y: f32) {
+        let (track_top, vp_h, max_y, thumb_h, thumb_top) = self.queue_scrollbar_metrics();
+        if max_y <= 0.0 {
+            return;
+        }
+        let rel_y = pointer_y - track_top;
+        let current_scroll = (-f32::from(self.queue_scroll_handle.offset().y)).clamp(0.0, max_y);
+        if rel_y >= thumb_top && rel_y <= thumb_top + thumb_h {
+            self.queue_scrollbar_drag_start_y = pointer_y;
+            self.queue_scrollbar_drag_start_scroll = current_scroll;
+        } else {
+            let scrollable_track = (vp_h - thumb_h).max(1.0);
+            let target_thumb_top = (rel_y - thumb_h * 0.5).clamp(0.0, scrollable_track);
+            let new_scroll = (target_thumb_top / scrollable_track) * max_y;
+            self.queue_scroll_handle
+                .set_offset(point(px(0.0), px(-new_scroll)));
+            self.queue_scrollbar_drag_start_y = pointer_y;
+            self.queue_scrollbar_drag_start_scroll = new_scroll;
+        }
+        self.queue_scrollbar_dragging = true;
+    }
+
+    fn drag_queue_scrollbar_to(&self, pointer_y: f32) {
+        let (_track_top, vp_h, max_y, thumb_h, _thumb_top) = self.queue_scrollbar_metrics();
+        if max_y <= 0.0 {
+            return;
+        }
+        let scrollable_track = (vp_h - thumb_h).max(1.0);
+        let delta_y = pointer_y - self.queue_scrollbar_drag_start_y;
+        let new_scroll = (self.queue_scrollbar_drag_start_scroll
+            + (delta_y / scrollable_track) * max_y)
+            .clamp(0.0, max_y);
+        self.queue_scroll_handle
+            .set_offset(point(px(0.0), px(-new_scroll)));
     }
 }
 
@@ -1851,9 +1943,10 @@ impl Render for RooUpscalerApp {
             && self.target_format.is_native_dsd()
             && selected_dlna.as_ref().is_some_and(|d| !d.supports_dsd);
 
-        let mins = (snap.position_sec / 60.0).floor() as u32;
-        let secs = snap.position_sec % 60.0;
-        let pos_text: SharedString = format!("{:02}:{:04.1}", mins, secs).into();
+        let total_secs = snap.position_sec.max(0.0).floor() as u64;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        let pos_text: SharedString = format!("{:02}:{:02}", mins, secs).into();
         let active_playing = matches!(
             snap.status,
             PlaybackStatus::Playing | PlaybackStatus::Decoding
@@ -1971,6 +2064,20 @@ impl Render for RooUpscalerApp {
                                     .text_color(status_fg)
                                     .child(snap.status.label()),
                             )
+                            .when_some(self.last_cpu_pct, |d, cpu_pct| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0xf1f5f9))
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(0x475569))
+                                        .child(format!("CPU {}%", cpu_pct)),
+                                )
+                            })
                             .when(
                                 matches!(
                                     snap.status,
@@ -2478,7 +2585,14 @@ impl Render for RooUpscalerApp {
                                             "外部音訊擷取",
                                             is_playing_or_paused
                                                 && !snap.capture_device_id.is_empty(),
-                                            self.capture_devices.is_empty(),
+                                            match self.capture_tab {
+                                                CaptureSourceTab::Devices => {
+                                                    self.capture_devices.is_empty()
+                                                }
+                                                CaptureSourceTab::Processes => {
+                                                    self.capture_processes.is_empty()
+                                                }
+                                            },
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toggle_external_capture(cx);
@@ -2491,15 +2605,42 @@ impl Render for RooUpscalerApp {
                                     .flex_row()
                                     .justify_between()
                                     .items_center()
+                                    .gap_1p5()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x64748b))
-                                            .child(format!(
-                                                "外部擷取裝置 ({})",
-                                                self.capture_devices.len()
-                                            )),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Self::render_pill_button(
+                                                    "tab-cap-devices",
+                                                    format!("裝置 ({})", self.capture_devices.len()),
+                                                    self.capture_tab == CaptureSourceTab::Devices,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.capture_tab = CaptureSourceTab::Devices;
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                Self::render_pill_button(
+                                                    "tab-cap-processes",
+                                                    format!(
+                                                        "應用程式 ({})",
+                                                        self.capture_processes.len()
+                                                    ),
+                                                    self.capture_tab
+                                                        == CaptureSourceTab::Processes,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.capture_tab =
+                                                        CaptureSourceTab::Processes;
+                                                    this.refresh_capture_devices(cx);
+                                                })),
+                                            ),
                                     )
                                     .child(
                                         Self::render_pill_button(
@@ -2513,7 +2654,15 @@ impl Render for RooUpscalerApp {
                                         })),
                                     ),
                             )
-                            .child(
+                            .child({
+                                let active_items = match self.capture_tab {
+                                    CaptureSourceTab::Devices => &self.capture_devices,
+                                    CaptureSourceTab::Processes => &self.capture_processes,
+                                };
+                                let empty_text = match self.capture_tab {
+                                    CaptureSourceTab::Devices => "未偵測到輸入擷取裝置",
+                                    CaptureSourceTab::Processes => "未偵測到可擷取應用程式",
+                                };
                                 div()
                                     .id("capture-device-list")
                                     .flex()
@@ -2522,7 +2671,7 @@ impl Render for RooUpscalerApp {
                                     .min_h_0()
                                     .overflow_y_scroll()
                                     .gap_1p5()
-                                    .when(self.capture_devices.is_empty(), |el| {
+                                    .when(active_items.is_empty(), |el| {
                                         el.child(
                                             div()
                                                 .p_3()
@@ -2532,16 +2681,17 @@ impl Render for RooUpscalerApp {
                                                 .border_color(rgb(0xe2e8f0))
                                                 .text_sm()
                                                 .text_color(rgb(0x64748b))
-                                                .child("未偵測到輸入擷取裝置"),
+                                                .child(empty_text),
                                         )
                                     })
-                                    .children(self.capture_devices.iter().enumerate().map(
+                                    .children(active_items.iter().enumerate().map(
                                         |(idx, dev)| {
                                             let is_active_cap = is_playing_or_paused
                                                 && snap.capture_device_id == dev.id;
                                             let is_sel = dev.id == self.selected_capture_id;
                                             let highlighted = is_active_cap || is_sel;
                                             let dev_clone = dev.clone();
+                                            let proc_pid = parse_process_loopback_pid(&dev.id);
                                             let is_vb = dev
                                                 .name
                                                 .to_ascii_lowercase()
@@ -2550,12 +2700,38 @@ impl Render for RooUpscalerApp {
                                                     .name
                                                     .to_ascii_lowercase()
                                                     .contains("vb-audio");
-                                            let title_str = if dev.is_default && !dev.is_loopback {
-                                                format!("★ {}", dev.name)
-                                            } else if is_vb {
+                                            let title_str = if proc_pid.is_some() {
+                                                if dev.is_default {
+                                                    format!("★ {}", dev.name)
+                                                } else {
+                                                    dev.name.clone()
+                                                }
+                                            } else if (dev.is_default && !dev.is_loopback) || is_vb {
                                                 format!("★ {}", dev.name)
                                             } else {
                                                 dev.name.clone()
+                                            };
+                                            let badge_text = if is_active_cap {
+                                                "擷取中"
+                                            } else if proc_pid.is_some() {
+                                                if dev.is_default {
+                                                    "音訊中"
+                                                } else {
+                                                    "App"
+                                                }
+                                            } else {
+                                                "Loopback"
+                                            };
+                                            let subtitle_text = if let Some(pid) = proc_pid {
+                                                format!(
+                                                    "PID {} · {} Hz / {}ch / {}-bit",
+                                                    pid, dev.sample_rate, dev.channels, dev.bits
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{} Hz / {}ch / {}-bit",
+                                                    dev.sample_rate, dev.channels, dev.bits
+                                                )
                                             };
 
                                             div()
@@ -2639,11 +2815,7 @@ impl Render for RooUpscalerApp {
                                                                                 } else {
                                                                                     rgb(0x475569)
                                                                                 })
-                                                                                .child(if is_active_cap {
-                                                                                    "擷取中"
-                                                                                } else {
-                                                                                    "Loopback"
-                                                                                }),
+                                                                                .child(badge_text),
                                                                         )
                                                                     },
                                                                 ),
@@ -2652,18 +2824,15 @@ impl Render for RooUpscalerApp {
                                                             div()
                                                                 .text_xs()
                                                                 .text_color(rgb(0x64748b))
-                                                                .child(format!(
-                                                                    "{} Hz / {}ch / {}-bit",
-                                                                    dev.sample_rate, dev.channels, dev.bits
-                                                                )),
+                                                                .child(subtitle_text),
                                                         ),
                                                 )
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.start_capture_device(&dev_clone, cx);
                                                 }))
                                         },
-                                    )),
-                            ),
+                                    ))
+                            }),
                     )
                     // Middle Column: DSP Upsampling, Modulator, Filter Buttons
                     .child(
@@ -2839,6 +3008,7 @@ impl Render for RooUpscalerApp {
                                         (78u8, "ASDM7EC-ul"),
                                         (70u8, "ASDM7EC"),
                                         (75u8, "ASDM7EC-super 512+fs"),
+                                        (79u8, "Trellis7-M8"),
                                     ]
                                     .into_iter()
                                     .map(|(ord, lbl)| {
@@ -3927,6 +4097,7 @@ impl Render for RooUpscalerApp {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_queue_panel = !this.show_queue_panel;
+                                    this.queue_scrollbar_dragging = false;
                                     cx.notify();
                                 })),
                             ),
@@ -3960,6 +4131,27 @@ impl Render for RooUpscalerApp {
                 }
             })
             .when(self.show_queue_panel, |el| {
+                let sb_bounds = self.queue_scroll_handle.bounds();
+                let measured_vp_h = f32::from(sb_bounds.size.height);
+                let max_y = f32::from(self.queue_scroll_handle.max_offset().height).max(0.0);
+                let est_content_h = (self.play_queue.len() as f32 * 44.0).max(0.0);
+                let (vp_h, eff_max_y) = if measured_vp_h > 1.0 {
+                    (measured_vp_h, max_y)
+                } else {
+                    (
+                        340.0f32.min(est_content_h.max(44.0)),
+                        (est_content_h - 340.0).max(0.0),
+                    )
+                };
+                let show_scrollbar = eff_max_y > 1.0;
+                let scroll_y = (-f32::from(self.queue_scroll_handle.offset().y)).clamp(0.0, eff_max_y);
+                let content_h = (vp_h + eff_max_y).max(1.0);
+                let thumb_h = ((vp_h / content_h) * vp_h).clamp(28.0, vp_h);
+                let thumb_top = if eff_max_y > 0.0 {
+                    (scroll_y / eff_max_y) * (vp_h - thumb_h)
+                } else {
+                    0.0
+                };
                 el.child(
                     div()
                         .id("queue-panel-card")
@@ -4022,89 +4214,162 @@ impl Render for RooUpscalerApp {
                                                     this.play_queue.clear();
                                                     this.queue_index = None;
                                                     this.queue_auto_advance_armed = false;
+                                                    this.queue_scrollbar_dragging = false;
+                                                    this.queue_scroll_handle.set_offset(point(px(0.0), px(0.0)));
                                                     this.engine.clear_local_queue();
                                                     cx.notify();
                                                 }))
                                             }),
-                                        )
-                                        .child(
-                                            Self::render_pill_button(
-                                                "btn-queue-close",
-                                                "關閉",
-                                                false,
-                                                false,
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_queue_panel = false;
-                                                cx.notify();
-                                            })),
                                         ),
                                 ),
                         )
                         .child(
                             div()
-                                .id("queue-list-scroll")
                                 .flex()
-                                .flex_col()
-                                .gap_1()
-                                .max_h(px(340.0))
-                                .overflow_y_scroll()
-                                .when(self.play_queue.is_empty(), |list| {
-                                    list.child(
-                                        div()
-                                            .py_4()
-                                            .text_base()
-                                            .text_color(rgb(0x64748b))
-                                            .child("佇列為空"),
-                                    )
-                                })
-                                .children(self.play_queue.iter().enumerate().map(|(idx, path)| {
-                                    let is_cur = self.queue_index == Some(idx);
-                                    let file_name = path
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("未知音檔");
+                                .flex_row()
+                                .gap_2()
+                                .w_full()
+                                .child(
                                     div()
-                                        .id(SharedString::from(format!("queue-item-{}", idx)))
-                                        .px_3()
-                                        .py_2()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(if is_cur {
-                                            rgb(0x0284c7)
-                                        } else {
-                                            rgb(0xe2e8f0)
-                                        })
-                                        .bg(if is_cur {
-                                            rgb(0xe0f2fe)
-                                        } else {
-                                            rgb(0xf8fafc)
-                                        })
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(0xf0f9ff)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.play_queue_index(idx, cx);
+                                        .id("queue-list-scroll")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .max_h(px(340.0))
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.queue_scroll_handle)
+                                        .on_scroll_wheel(cx.listener(|_this, _, _, cx| {
+                                            cx.notify();
                                         }))
-                                        .child(
+                                        .when(self.play_queue.is_empty(), |list| {
+                                            list.child(
+                                                div()
+                                                    .py_4()
+                                                    .text_base()
+                                                    .text_color(rgb(0x64748b))
+                                                    .child("佇列為空"),
+                                            )
+                                        })
+                                        .children(self.play_queue.iter().enumerate().map(|(idx, path)| {
+                                            let is_cur = self.queue_index == Some(idx);
+                                            let file_name = path
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("未知音檔");
                                             div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_base()
-                                                .font_weight(if is_cur {
-                                                    gpui::FontWeight::SEMIBOLD
+                                                .id(SharedString::from(format!("queue-item-{}", idx)))
+                                                .px_3()
+                                                .py_2()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(if is_cur {
+                                                    rgb(0x0284c7)
                                                 } else {
-                                                    gpui::FontWeight::NORMAL
+                                                    rgb(0xe2e8f0)
                                                 })
-                                                .text_color(if is_cur {
-                                                    rgb(0x0369a1)
+                                                .bg(if is_cur {
+                                                    rgb(0xe0f2fe)
                                                 } else {
-                                                    rgb(0x0f172a)
+                                                    rgb(0xf8fafc)
                                                 })
-                                                .child(format!("{:02}. {}", idx + 1, file_name)),
-                                        )
-                                })),
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(rgb(0xf0f9ff)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.play_queue_index(idx, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_base()
+                                                        .font_weight(if is_cur {
+                                                            gpui::FontWeight::SEMIBOLD
+                                                        } else {
+                                                            gpui::FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if is_cur {
+                                                            rgb(0x0369a1)
+                                                        } else {
+                                                            rgb(0x0f172a)
+                                                        })
+                                                        .child(format!("{:02}. {}", idx + 1, file_name)),
+                                                )
+                                        })),
+                                )
+                                .when(show_scrollbar, |row| {
+                                    row.child(
+                                        div()
+                                            .id("queue-scrollbar-track")
+                                            .w(px(12.0))
+                                            .h(px(vp_h))
+                                            .flex_shrink_0()
+                                            .relative()
+                                            .rounded_full()
+                                            .bg(rgb(0xf1f5f9))
+                                            .border_1()
+                                            .border_color(rgb(0xe2e8f0))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.start_queue_scrollbar_drag(f32::from(ev.position.y));
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(1.0))
+                                                    .right(px(1.0))
+                                                    .top(px(thumb_top))
+                                                    .h(px(thumb_h))
+                                                    .rounded_full()
+                                                    .bg(if self.queue_scrollbar_dragging {
+                                                        rgb(0x0284c7)
+                                                    } else {
+                                                        rgb(0x94a3b8)
+                                                    })
+                                                    .hover(|s| s.bg(rgb(0x0284c7))),
+                                            ),
+                                    )
+                                }),
+                        ),
+                )
+            })
+            .when(self.queue_scrollbar_dragging, |el| {
+                el.child(
+                    div()
+                        .id("queue-scrollbar-drag-overlay")
+                        .absolute()
+                        .inset_0()
+                        .cursor_pointer()
+                        .occlude()
+                        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                            if ev.pressed_button == Some(MouseButton::Left) {
+                                this.drag_queue_scrollbar_to(f32::from(ev.position.y));
+                            } else {
+                                this.queue_scrollbar_dragging = false;
+                            }
+                            cx.notify();
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                this.queue_scrollbar_dragging = false;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                                this.queue_scrollbar_dragging = false;
+                                cx.notify();
+                            }),
                         ),
                 )
             })
@@ -4137,6 +4402,7 @@ fn main() {
     let tray = TrayController::new();
     tray.set_close_to_tray(initial_settings.close_to_tray);
     let engine_on_close = Arc::clone(&engine);
+    let engine_after_run = Arc::clone(&engine);
     let tray_on_close = tray.clone();
 
     Application::new()
@@ -4198,6 +4464,7 @@ fn main() {
             .expect("open main window");
             cx.activate(true);
         });
+    engine_after_run.stop();
 }
 
 #[cfg(test)]

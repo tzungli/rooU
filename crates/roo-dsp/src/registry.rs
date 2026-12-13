@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use crate::fir::{
-    build_hq_poly_sinc_gauss_long_filter, build_hq_poly_sinc_gauss_xla_filter,
+    build_hq_poly_sinc_gauss_long_filter, build_hq_poly_sinc_gauss_mp_filter,
+    build_hq_poly_sinc_gauss_short_filter, build_hq_poly_sinc_gauss_xla_filter,
     build_poly_ext2_filter, build_poly_ext3_filter, build_precise_linear_filter,
     build_precise_min_filter, build_smooth_linear_filter, build_smooth_min_filter,
     windowed_sinc_fir_ext, FirFilter,
@@ -104,9 +105,23 @@ impl FilterRegistry {
                 dsd_safe: true,
             },
             FilterDescriptor {
+                id: "gauss-short".to_string(),
+                label: "poly-sinc-gauss-short".to_string(),
+                sound: "短階純高斯窗線性相位濾波：193 階緊湊時域衝激響應，振鈴極短、瞬態明快有彈性，適合人聲、爵士與流行音樂".to_string(),
+                kind: "fir".to_string(),
+                dsd_safe: true,
+            },
+            FilterDescriptor {
                 id: "gauss-long".to_string(),
                 label: "poly-sinc-gauss-long".to_string(),
                 sound: "仿 HQPlayer poly-sinc-gauss-long：20kHz 內極致平坦、奈奎斯特 -140dB 深度阻帶，純高斯包絡極低自然響鈴，音場寬鬆立體".to_string(),
+                kind: "fir".to_string(),
+                dsd_safe: true,
+            },
+            FilterDescriptor {
+                id: "gauss-mp".to_string(),
+                label: "poly-sinc-gauss-mp".to_string(),
+                sound: "高斯長階最小相位版：保留 20kHz 平坦頻響與 -140dB 深度抑鏡，同時預振鈴完全歸零，減少高頻數位冷硬感、聽感更自然溫潤".to_string(),
                 kind: "fir".to_string(),
                 dsd_safe: true,
             },
@@ -166,12 +181,14 @@ impl FilterRegistry {
     }
 
     pub fn list(&self) -> Vec<FilterDescriptor> {
-        const CORE_ORDER: [&str; 10] = [
+        const CORE_ORDER: [&str; 12] = [
             "precise-linear",
             "precise-min",
             "smooth-linear",
             "smooth-min",
+            "gauss-short",
             "gauss-long",
+            "gauss-mp",
             "gauss-xla",
             "poly-ext2",
             "poly-ext3",
@@ -219,7 +236,9 @@ impl FilterRegistry {
         match phase_id {
             "precise-linear" => Some(build_precise_linear_filter(fs_out, src_rate)),
             "precise-min" => Some(build_precise_min_filter(fs_out, src_rate)),
+            "gauss-short" | "poly-sinc-gauss-short" => Some(build_hq_poly_sinc_gauss_short_filter(fs_out, src_rate)),
             "gauss-long" | "poly-sinc-gauss-long" => Some(build_hq_poly_sinc_gauss_long_filter(fs_out, src_rate)),
+            "gauss-mp" | "poly-sinc-gauss-mp" => Some(build_hq_poly_sinc_gauss_mp_filter(fs_out, src_rate)),
             "gauss-xla" | "poly-sinc-gauss-xla" => Some(build_hq_poly_sinc_gauss_xla_filter(fs_out, src_rate)),
             "poly-ext2" | "hqp-ps-ext2" => Some(build_poly_ext2_filter(fs_out, src_rate)),
             "poly-ext3" | "poly-sinc-ext3" | "hqp-ps-ext3" => Some(build_poly_ext3_filter(fs_out, src_rate)),

@@ -18,10 +18,10 @@ use roo_dsp::{
     RealtimeDspConfig, RealtimeDspPipeline, REGISTRY,
 };
 use roo_output::{
-    list_asio_drivers, list_capture_devices, list_render_devices, probe_exclusive_device,
-    stream_wasapi_capture_f64, AsioController, AsioDriverInfo, AsioStartOptions, CaptureAudioDevice,
-    ExclusiveController, ExclusiveStartOptions, ProbeResult, RenderAudioDevice,
-    SharedOutputController, SharedStartOptions,
+    list_asio_drivers, list_capture_devices, list_capture_processes, list_render_devices,
+    probe_exclusive_device, stream_wasapi_capture_f64, AsioController, AsioDriverInfo,
+    AsioStartOptions, CaptureAudioDevice, ExclusiveController, ExclusiveStartOptions, ProbeResult,
+    RenderAudioDevice, SharedOutputController, SharedStartOptions,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -307,6 +307,7 @@ pub enum TargetFormat {
     Pcm96k,
     Pcm192k,
     Pcm384k,
+    Pcm768k,
     Dsd64Dop,
     Dsd64Native,
     Dsd128Native,
@@ -315,11 +316,12 @@ pub enum TargetFormat {
 }
 
 impl TargetFormat {
-    pub const ALL: [TargetFormat; 9] = [
+    pub const ALL: [TargetFormat; 10] = [
         TargetFormat::Native,
         TargetFormat::Pcm96k,
         TargetFormat::Pcm192k,
         TargetFormat::Pcm384k,
+        TargetFormat::Pcm768k,
         TargetFormat::Dsd64Dop,
         TargetFormat::Dsd64Native,
         TargetFormat::Dsd128Native,
@@ -333,6 +335,7 @@ impl TargetFormat {
             Self::Pcm96k => "PCM 2x (88.2 / 96 kHz)",
             Self::Pcm192k => "PCM 4x (176.4 / 192 kHz)",
             Self::Pcm384k => "PCM 8x (352.8 / 384 kHz)",
+            Self::Pcm768k => "PCM 16x (705.6 / 768 kHz)",
             Self::Dsd64Dop => "DSD64 (DoP)",
             Self::Dsd64Native => "DSD64",
             Self::Dsd128Native => "DSD128",
@@ -398,6 +401,7 @@ impl TargetFormat {
                 Self::Pcm96k => (true, 96_000, String::new()),
                 Self::Pcm192k => (true, 192_000, String::new()),
                 Self::Pcm384k => (true, 384_000, String::new()),
+                Self::Pcm768k => (true, 768_000, String::new()),
                 Self::Dsd64Dop | Self::Dsd64Native => (true, 352_800, "dsd64".to_string()),
                 Self::Dsd128Native => (true, 352_800, "dsd128".to_string()),
                 Self::Dsd256Native => (true, 352_800, "dsd256".to_string()),
@@ -768,6 +772,10 @@ impl AudioEngine {
             .collect()
     }
 
+    pub fn list_capture_processes() -> Vec<CaptureAudioDevice> {
+        list_capture_processes()
+    }
+
     pub fn start_external_capture(
         &self,
         device_id: String,
@@ -821,21 +829,39 @@ impl AudioEngine {
     }
 
     fn stop_internal(&self, notify_openhome: bool) {
-        let dlna_dev = self.active_dlna.lock().unwrap().take();
-        self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(dev) = dlna_dev {
-            let upnp = self.upnp.clone();
-            let _ = self.runtime.block_on(async move {
-                let _ = tokio::time::timeout(Duration::from_millis(2000), upnp.stop(&dev)).await;
-            });
+        let mut dlna_dev = self.active_dlna.lock().unwrap().take();
+        if dlna_dev.is_none() {
+            let st_active = matches!(
+                self.snapshot.lock().unwrap().status,
+                PlaybackStatus::Playing | PlaybackStatus::Paused | PlaybackStatus::Decoding
+            );
+            if st_active {
+                if let OutputTarget::Dlna(dev) = &self.routing.lock().unwrap().output_target {
+                    dlna_dev = Some(dev.clone());
+                }
+            }
         }
+        self.stop_flag.store(true, Ordering::SeqCst);
         self.feed.close_stream();
         self.stream_server.close_active();
         self.exclusive.stop();
         self.shared.stop();
         self.asio.stop();
+        if let Some(dev) = dlna_dev {
+            let upnp = self.upnp.clone();
+            let _ = self.runtime.block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_millis(2500), upnp.stop(&dev)).await;
+            });
+        }
         if let Some(handle) = self.worker.lock().unwrap().take() {
             let _ = handle.join();
+        }
+        if let Some(late_dev) = self.active_dlna.lock().unwrap().take() {
+            let upnp = self.upnp.clone();
+            let _ = self.runtime.block_on(async move {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(2500), upnp.stop(&late_dev)).await;
+            });
         }
         let mut snap = self.snapshot.lock().unwrap();
         if !matches!(snap.status, PlaybackStatus::Error(_)) {
@@ -1843,6 +1869,10 @@ struct UpscalePump<'a> {
     is_dlna: bool,
     is_live_input: bool,
     native_dsd_stream: bool,
+    dlna_play_elapsed_sec: f64,
+    dlna_last_tick: Instant,
+    dlna_last_pos_report: Instant,
+    dlna_preroll_sec: f64,
 }
 
 impl<'a> UpscalePump<'a> {
@@ -1905,6 +1935,43 @@ impl<'a> UpscalePump<'a> {
             is_dlna,
             is_live_input,
             native_dsd_stream,
+            dlna_play_elapsed_sec: 0.0,
+            dlna_last_tick: Instant::now(),
+            dlna_last_pos_report: Instant::now(),
+            dlna_preroll_sec: 0.0,
+        }
+    }
+
+    fn tick_dlna_position(&mut self) {
+        if !self.is_dlna || self.is_live_input {
+            return;
+        }
+        let dt = self.dlna_last_tick.elapsed().as_secs_f64();
+        self.dlna_last_tick = Instant::now();
+        let is_paused = matches!(self.snapshot.lock().unwrap().status, PlaybackStatus::Paused);
+        if !is_paused {
+            self.dlna_play_elapsed_sec += dt;
+        }
+        if self.dlna_last_pos_report.elapsed() >= Duration::from_millis(250) {
+            self.dlna_last_pos_report = Instant::now();
+            let pos = (self.start_sec.max(0.0) + self.dlna_play_elapsed_sec - self.dlna_preroll_sec)
+                .max(0.0);
+            let sr_in = {
+                let mut snap = self.snapshot.lock().unwrap();
+                snap.position_sec = pos;
+                snap.input_rate
+            };
+            let st_str = if is_paused {
+                "PAUSED_PLAYBACK"
+            } else {
+                "PLAYING"
+            };
+            self.dlna_rx.update_playback_progress(st_str, pos, None);
+            if self.is_openhome {
+                let oh_st = if is_paused { "Paused" } else { "Playing" };
+                self.openhome_rx
+                    .update_playback_progress(oh_st, pos, None, Some(sr_in), Some(24));
+            }
         }
     }
 
@@ -2045,6 +2112,10 @@ impl<'a> UpscalePump<'a> {
                     .store(next_offset.to_bits(), Ordering::Relaxed);
                 s.is_openhome_flag.store(self.is_openhome, Ordering::Relaxed);
                 if s.http_stream.is_some() {
+                    self.dlna_preroll_sec = 0.0;
+                    self.dlna_play_elapsed_sec = 0.0;
+                    self.dlna_last_tick = Instant::now();
+                    self.dlna_last_pos_report = Instant::now();
                     self.stream_server.set_cover_art(self.cover_art.clone());
                     self.dlna_rx.update_playback_progress("PLAYING", 0.0, None);
                     if self.is_openhome {
@@ -2303,6 +2374,7 @@ impl<'a> UpscalePump<'a> {
                         let high_water_bytes =
                             (stream_bps as usize).saturating_mul(3).max(512 * 1024);
                         let live = self.stream_server.create_stream(stream_kind, ring_cap);
+                        let mut dlna_preroll_sec = 0.0;
                         if !self.is_live_input {
                             let preroll = build_aligned_silence_bytes(
                                 stream_bps,
@@ -2314,9 +2386,18 @@ impl<'a> UpscalePump<'a> {
                                 &mut dop_frame_idx,
                             );
                             if !preroll.is_empty() {
+                                dlna_preroll_sec = preroll.len() as f64 / stream_bps.max(1) as f64;
                                 live.push_bytes(&preroll);
                             }
                         }
+                        self.dlna_preroll_sec = dlna_preroll_sec;
+                        self.dlna_play_elapsed_sec = 0.0;
+                        self.dlna_last_tick = Instant::now();
+                        self.dlna_last_pos_report = Instant::now();
+                        pos_offset_bits.store(
+                            (self.start_sec.max(0.0) - dlna_preroll_sec).to_bits(),
+                            Ordering::Relaxed,
+                        );
                         self.stream_server.set_cover_art(self.cover_art.clone());
 
                         let lan_ip = detect_lan_ipv4_for_target(&dev.ip);
@@ -2419,6 +2500,7 @@ impl<'a> UpscalePump<'a> {
             if self.stop_flag.load(Ordering::SeqCst) {
                 return false;
             }
+            self.tick_dlna_position();
             let buffered = self.buffered_bytes();
             self.snapshot.lock().unwrap().buffered_ms =
                 ((buffered as u64 * 1000) / stream_bps.max(1)) as u32;
@@ -2466,6 +2548,7 @@ impl<'a> UpscalePump<'a> {
             }
         }
 
+        self.tick_dlna_position();
         let buffered = self.buffered_bytes();
         let mut snap = self.snapshot.lock().unwrap();
         snap.buffered_ms = ((buffered as u64 * 1000) / stream_bps.max(1)) as u32;
@@ -2716,6 +2799,7 @@ fn run_dsf_passthrough_reader<R: Read + Seek>(
                 false,
                 &mut dsf_dop_idx,
             );
+            let dlna_preroll_sec = dlna_preroll.len() as f64 / stream_bps.max(1) as f64;
             if !dlna_preroll.is_empty() {
                 live.push_bytes(&dlna_preroll);
             }
@@ -2768,11 +2852,30 @@ fn run_dsf_passthrough_reader<R: Read + Seek>(
             snapshot.lock().unwrap().status = PlaybackStatus::Playing;
             dlna_rx.update_playback_progress("PLAYING", start_sec.max(0.0), None);
 
+            let mut dlna_play_elapsed_sec = 0.0f64;
+            let mut dlna_last_tick = Instant::now();
+            let mut dlna_last_pos_report = Instant::now();
             let mut raw_buf = vec![0u8; 65_536];
             while remaining_bytes > 0 && !stop_flag.load(Ordering::SeqCst) {
                 loop {
                     if stop_flag.load(Ordering::SeqCst) {
                         break;
+                    }
+                    let dt = dlna_last_tick.elapsed().as_secs_f64();
+                    dlna_last_tick = Instant::now();
+                    let is_paused = matches!(snapshot.lock().unwrap().status, PlaybackStatus::Paused);
+                    if !is_paused {
+                        dlna_play_elapsed_sec += dt;
+                    }
+                    if dlna_last_pos_report.elapsed() >= Duration::from_millis(250) {
+                        dlna_last_pos_report = Instant::now();
+                        let pos = (start_sec.max(0.0) + dlna_play_elapsed_sec - dlna_preroll_sec).max(0.0);
+                        snapshot.lock().unwrap().position_sec = pos;
+                        dlna_rx.update_playback_progress(
+                            if is_paused { "PAUSED_PLAYBACK" } else { "PLAYING" },
+                            pos,
+                            None,
+                        );
                     }
                     let buffered = live.buffered_bytes();
                     snapshot.lock().unwrap().buffered_ms =
@@ -2797,6 +2900,22 @@ fn run_dsf_passthrough_reader<R: Read + Seek>(
                 }
                 remaining_bytes -= to_read as u64;
                 live.push_bytes(&raw_buf[..to_read]);
+                let dt = dlna_last_tick.elapsed().as_secs_f64();
+                dlna_last_tick = Instant::now();
+                let is_paused = matches!(snapshot.lock().unwrap().status, PlaybackStatus::Paused);
+                if !is_paused {
+                    dlna_play_elapsed_sec += dt;
+                }
+                if dlna_last_pos_report.elapsed() >= Duration::from_millis(250) {
+                    dlna_last_pos_report = Instant::now();
+                    let pos = (start_sec.max(0.0) + dlna_play_elapsed_sec - dlna_preroll_sec).max(0.0);
+                    snapshot.lock().unwrap().position_sec = pos;
+                    dlna_rx.update_playback_progress(
+                        if is_paused { "PAUSED_PLAYBACK" } else { "PLAYING" },
+                        pos,
+                        None,
+                    );
+                }
                 let buffered = live.buffered_bytes();
                 snapshot.lock().unwrap().buffered_ms =
                     ((buffered as u64 * 1000) / stream_bps) as u32;
@@ -2814,7 +2933,7 @@ fn run_dsf_passthrough_reader<R: Read + Seek>(
                     (st, pos)
                 });
                 if let Ok(Some(sec)) = pos_res {
-                    let total_pos = start_sec.max(0.0) + sec;
+                    let total_pos = (start_sec.max(0.0) + sec - dlna_preroll_sec).max(0.0);
                     snapshot.lock().unwrap().position_sec = total_pos;
                     dlna_rx.update_playback_progress("PLAYING", total_pos, None);
                 }
@@ -3409,7 +3528,9 @@ fn run_upscale_worker(
                         snap.capture_device_id = resolved_id.to_string();
                     }
                     if dev_fallback.is_empty() && !resolved_name.is_empty() {
-                        snap.file_name = if loop_flag {
+                        snap.file_name = if roo_output::is_process_loopback_id(device_id) {
+                            format!("{} (App)", resolved_name)
+                        } else if loop_flag {
                             format!("{} (Loopback)", resolved_name)
                         } else {
                             resolved_name.to_string()
@@ -3484,6 +3605,17 @@ mod tests {
         assert_eq!(cfg_pcm8x.dsd_mode, "");
         assert_eq!(RealtimeDspPipeline::compute_rates(44_100, &cfg_pcm8x), (352_800, 0, 8, false));
         assert_eq!(RealtimeDspPipeline::compute_rates(48_000, &cfg_pcm8x), (384_000, 0, 8, false));
+
+        assert_eq!(TargetFormat::Pcm768k.label(), "PCM 16x (705.6 / 768 kHz)");
+        assert!(!TargetFormat::Pcm768k.is_dsd());
+        assert!(!TargetFormat::Pcm768k.is_native_dsd());
+        assert!(!TargetFormat::Pcm768k.is_dop());
+        let cfg_pcm16x = TargetFormat::Pcm768k.to_dsp_config(true, false, AiRestoreModel::FlashSr, 2, false, "precise-linear", -3.0, 5, false, DitherType::Gauss, true, Vec::new(), 0.0, None);
+        assert!(cfg_pcm16x.enabled);
+        assert_eq!(cfg_pcm16x.target_rate, 768_000);
+        assert_eq!(cfg_pcm16x.dsd_mode, "");
+        assert_eq!(RealtimeDspPipeline::compute_rates(44_100, &cfg_pcm16x), (705_600, 0, 16, false));
+        assert_eq!(RealtimeDspPipeline::compute_rates(48_000, &cfg_pcm16x), (768_000, 0, 16, false));
 
         let cfg_dsd_dop = TargetFormat::Dsd64Dop.to_dsp_config(true, false, AiRestoreModel::FlashSr, 4, false, "poly-ext2", -3.0, 5, false, DitherType::Gauss, true, Vec::new(), 0.0, None);
         assert!(cfg_dsd_dop.enabled);

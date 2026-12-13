@@ -585,8 +585,8 @@ pub fn build_smooth_min_filter(fs_out: f64, src_rate: f64) -> FirFilter {
 ///
 /// 演算法特點：
 /// - 超高階 Kaiser 窗多相 Sinc 濾波器（單側 640 輸入取樣點，總跨度 1,281 階，As = 175 dB）
-/// - 截止頻率 0.4875 * fs_in（44.1kHz 下約 21.50 kHz），0–20.8 kHz 通帶延伸極致平坦（< ±0.0001 dB）
-/// - 超窄過渡帶（~400 Hz），於奈奎斯特點（22.05 kHz）即達 -170 dB 以上磚牆級完全抑鏡
+/// - 截止頻率 0.4830 * fs_in（44.1kHz 下約 21.30 kHz），0–20.8 kHz 通帶延伸極致平坦（< ±0.01 dB）
+/// - 切趾過渡帶於奈奎斯特點（22.05 kHz）前即達 -175 dB 磚牆級完全抑鏡，同時過濾 CD 母帶混疊毛邊
 /// - 嚴格線性相位對稱，高頻空氣感、空間殘響與微細節分離度最高
 pub fn build_poly_ext2_filter(fs_out: f64, src_rate: f64) -> FirFilter {
     let ratio = fs_out / src_rate;
@@ -595,7 +595,7 @@ pub fn build_poly_ext2_filter(fs_out: f64, src_rate: f64) -> FirFilter {
 
     let as_db = 175.0;
     let beta = 0.1102 * (as_db - 8.7);
-    let fc = (0.4875 * src_rate).min(0.492 * fs_out);
+    let fc = (0.4830 * src_rate).min(0.490 * fs_out);
     let l_in = 640i32;
     let l = (l_in as f64 * ratio).round().max(16.0) as i32;
 
@@ -765,6 +765,25 @@ pub fn build_hq_poly_sinc_gauss_long_filter(fs_out: f64, src_rate: f64) -> FirFi
 ///   在 21.0 kHz（奈奎斯特前）即切入 -177 dB 深度阻帶，徹底抹除 CD 母帶殘留的預響鈴與混疊毛躁
 pub fn build_hq_poly_sinc_gauss_xla_filter(fs_out: f64, src_rate: f64) -> FirFilter {
     build_gaussian_sinc_filter(fs_out, src_rate, 0.465, 512, 0.165)
+}
+
+/// 高斯短階，線性相位 (Gauss Short, Linear Phase — 仿 HQPlayer poly-sinc-gauss-short)
+///
+/// 演算法特點：
+/// - 單側 96 輸入取樣點（193 階輸入寬度），純高斯窗 sigma = 0.19 * L（窗邊緣衰減約 -120 dB）
+/// - 時域衝激響應緊湊收斂，振鈴極短且無截斷旁瓣，著重打擊樂、人聲與爵士樂的瞬態活生感
+pub fn build_hq_poly_sinc_gauss_short_filter(fs_out: f64, src_rate: f64) -> FirFilter {
+    build_gaussian_sinc_filter(fs_out, src_rate, 0.468, 96, 0.19)
+}
+
+/// 高斯長階，最小相位 (Gauss Minimum Phase — poly-sinc-gauss-mp)
+///
+/// 演算法特點：
+/// - 與 `poly-sinc-gauss-long` 具備相同的 0–20 kHz 平坦頻響與 -140 dB 奈奎斯特阻帶抑制
+/// - 經 Cepstrum 最小相位轉換，預振鈴 (Pre-ringing) 完全歸零，消除數位高音冷硬感
+pub fn build_hq_poly_sinc_gauss_mp_filter(fs_out: f64, src_rate: f64) -> FirFilter {
+    let lin = build_hq_poly_sinc_gauss_long_filter(fs_out, src_rate);
+    crate::phase::linear_to_minimum_phase(&lin)
 }
 
 pub fn build_gauss_filter(fs_out: f64, src_rate: f64, minimum_phase: bool) -> FirFilter {

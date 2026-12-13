@@ -450,7 +450,7 @@ mod tests {
 
         // 5. Registry checks
         let list = REGISTRY.list();
-        assert_eq!(list.len(), 10);
+        assert_eq!(list.len(), 12);
         let ids: Vec<&str> = list.iter().map(|d| d.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -459,7 +459,9 @@ mod tests {
                 "precise-min",
                 "smooth-linear",
                 "smooth-min",
+                "gauss-short",
                 "gauss-long",
+                "gauss-mp",
                 "gauss-xla",
                 "poly-ext2",
                 "poly-ext3",
@@ -1113,6 +1115,60 @@ mod tests {
         assert!(db_nyq < -135.0, "Nyquist (22.05kHz) attenuation should be < -135dB, got {}", db_nyq);
         assert!(db_23k < -140.0, "23kHz stopband should be < -140dB, got {}", db_23k);
         assert!(db_30k < -140.0, "30kHz stopband should be < -140dB, got {}", db_30k);
+    }
+
+    #[test]
+    fn test_gauss_short_and_gauss_mp_filters() {
+        let src_rate = 44100.0;
+        let fs_out = 176400.0;
+
+        let eval_db = |f: &FirFilter, freq_hz: f64| -> f64 {
+            let s_g = f.s as f64;
+            let norm = f.ratio * s_g;
+            let w = 2.0 * std::f64::consts::PI * freq_hz / (fs_out * s_g);
+            let mut re = 0.0;
+            let mut im = 0.0;
+            for (j, &a) in f.h[..f.taps].iter().enumerate() {
+                let ang = w * j as f64;
+                re += a * ang.cos();
+                im -= a * ang.sin();
+            }
+            let mag = (re * re + im * im).sqrt() / norm;
+            20.0 * mag.max(1e-12).log10()
+        };
+
+        // 1) poly-sinc-gauss-short
+        let fs_short = REGISTRY.build_filter(fs_out, src_rate, "gauss-short").expect("gauss-short filter");
+        let fs_long = REGISTRY.build_filter(fs_out, src_rate, "gauss-long").expect("gauss-long filter");
+        assert!(!fs_short.minimum_phase);
+        assert!(fs_short.taps < fs_long.taps, "gauss-short taps ({}) must be < gauss-long ({})", fs_short.taps, fs_long.taps);
+        assert!(fs_short.poly_phases.is_some());
+        let db1k_s = eval_db(&fs_short, 1000.0);
+        let db20k_s = eval_db(&fs_short, 20000.0);
+        let db23k_s = eval_db(&fs_short, 23000.0);
+        println!("gauss-short (taps={}): 1kHz={:.4}dB, 20kHz={:.4}dB, 23kHz={:.2}dB", fs_short.taps, db1k_s, db20k_s, db23k_s);
+        assert!(db1k_s.abs() < 0.01);
+        assert!(db20k_s > -1.0);
+        assert!(db23k_s < -110.0, "23kHz stopband got {} dB", db23k_s);
+
+        // 2) poly-sinc-gauss-mp
+        let fs_mp = REGISTRY.build_filter(fs_out, src_rate, "gauss-mp").expect("gauss-mp filter");
+        assert!(fs_mp.minimum_phase);
+        assert!(fs_mp.poly_phases.is_some());
+        let peak_idx = fs_mp.h[..fs_mp.taps]
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .map(|(i, _)| i)
+            .unwrap();
+        assert!(peak_idx < fs_mp.taps / 4, "minimum-phase peak should be near causal start, peak_idx={} / {}", peak_idx, fs_mp.taps);
+        let db1k_mp = eval_db(&fs_mp, 1000.0);
+        let db20k_mp = eval_db(&fs_mp, 20000.0);
+        let dbnyq_mp = eval_db(&fs_mp, 22050.0);
+        println!("gauss-mp (taps={}, peak_idx={}): 1kHz={:.4}dB, 20kHz={:.4}dB, 22.05kHz={:.2}dB", fs_mp.taps, peak_idx, db1k_mp, db20k_mp, dbnyq_mp);
+        assert!(db1k_mp.abs() < 0.02);
+        assert!(db20k_mp.abs() < 0.15);
+        assert!(dbnyq_mp < -130.0, "Nyquist attenuation got {} dB", dbnyq_mp);
     }
 
     #[test]
